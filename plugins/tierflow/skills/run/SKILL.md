@@ -22,6 +22,10 @@ Start every goal in this order, however small the repo looks:
 2. `tf-mission new "<goal>" --path <A|B>`, using the printed path (this arms H6).
 3. Path A (hard or risky goal): `tierflow:scout` when scout=yes, then `tierflow:leader` once for the plan, then each step of its DAG to `tierflow:builder` or `tierflow:sprinter`, then `tierflow:verifier`. Do not skip the leader because the fix looks obvious. The leader only plans: never send it an edit step, even when `tf-route` prints `role=tierflow:leader` for that step (use builder).
 4. Path B: route each task with `tf-route`, then dispatch.
+Record every step, also when there is only one. Without records, a resume after `/clear` cannot tell what is done:
+- before each worker dispatch: `tf-mission step S<n> doing --agent <role> --note "<what, files>"`
+- after its receipt: `tf-mission step S<n> pass --note "<proof>"` (or `fail`). The verifier run is a step too.
+- on resume: `tf-mission show` lists the steps. Do not repeat a `pass` step.
 Finish with a verifier run and `tf-mission status DONE`.
 Rename/refactor/move of a name or path: (1) scout greps the WHOLE repo for every usage and returns the file list; (2) one sprinter (or builder if more than 3 files) edits every listed file; (3) verifier runs the tests AND greps to prove zero old-name hits and that every entry point still runs (e.g. `python3 cli.py`). Tests passing alone is not proof.
 Plan, split, route, brief, track, verify, report. No code writing, no whole-file reads, no long investigations. One writer per file set. Independent tasks run in parallel in one message.
