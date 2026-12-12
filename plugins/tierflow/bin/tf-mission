@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""tf-mission: the only writer of mission state (orchestrator use; workers never call it). Stdlib only.
+
+State: one JSON file per mission in $TF_STATE/missions/<project>/<id>.json, plus a markdown view.
+Usage:
+  tf-mission new "<goal>" [--project P] [--path A|B]
+  tf-mission log "<event>" [--agent tierflow:x] [--tier t] [--effort e] [--project P]
+  tf-mission step <id> <todo|doing|done|pass|fail|blocked> [--agent a] [--note "..."] [--project P]
+  tf-mission backlog "<what>" --owner O --prio P1|P2|P3 --next "<exact step>" [--why W] [--deps D] [--project P]
+  tf-mission status IN_PROGRESS|DONE|BLOCKED [--project P]     IN_PROGRESS reopens a BLOCKED mission
+  tf-mission show [--project P]
+  tf-mission adopt [--project P]     resume a mission here (after /clear, or when its window was closed)
+The hooks lock only the session that created or adopted the mission (CLAUDE_CODE_SESSION_ID).
+Only that session may change it. Another session may adopt it only when the owner is gone: the same
+Claude Code process (CLAUDE_PID) means /clear, a dead one means the window was closed. A person in a
+plain terminal (no session id) may change any mission. This stops accidents, not a determined agent.
+Project default: env TF_PROJECT, else the current directory name. Active mission = newest IN_PROGRESS,
+this session's own first.
+Exit: 0 ok, 2 no mission this session may use, 6 bad input.
+"""
+import argparse
+import json
+import os
+import re
+import sys
+import tempfile
+from datetime import datetime
+
+STATE = os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+REDACT = [
+    (re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"), "[email]"),
+    (re.compile(r"(?i)bearer\s+\S+"), "bearer [redacted]"),
+    (re.compile(r"(?i)(password|passwd|secret|token|api[_-]?key)\s*[:=]\s*\S+"), r"\1 [redacted]"),
+    (re.compile(r"\b(sk|pk|ghp|glpat|xox[bp])[-_][A-Za-z0-9_-]{8,}"), "[key]"),
+]
+STEPS = ("todo", "doing", "done", "pass", "fail", "blocked")
+
+
+def now():
+    return os.environ.get("TF_NOW") or datetime.now().strftime("%Y-%m-%dT%H:%M")
+
+
+def session_id():
+    return os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+
+
+def claude_pid():
+    """Process id of the Claude Code window we run in, 0 if unknown."""
+    try:
+        return max(int(os.environ.get("CLAUDE_PID", "")), 0)
+    except ValueError:
+        return 0
+
+
+def owner():
+    """Who the mission belongs to: this Claude Code session, its process and this folder."""
+    return {"session": session_id(), "pid": claude_pid(), "root": os.getcwd()}
+
+
+def running(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (OSError, OverflowError):
+        pass  # it exists but is not ours, or cannot be checked: treat it as running
+    return True
+
+
+def writable(m):
+    """May this caller change the mission? Its own session, a mission without one, or a person in a terminal."""
+    return not session_id() or m.get("session") in (None, "", session_id())
+
+
+def adoptable(m):
+    """May this caller take the mission? Also yes when its owner is gone. An unknown process counts as running."""
+    if writable(m):
+        return True
+    pid = m.get("pid")
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    return pid == claude_pid() or not running(pid)
+
+
+def red(s):
+    s = " ".join(str(s).split())[:300]
+    for p, r in REDACT:
+        s = p.sub(r, s)
+    return s
+
+
+def pdir(project):
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", project or os.environ.get("TF_PROJECT") or os.path.basename(os.getcwd()) or "default")
+    return os.path.join(STATE, "missions", name)
+
+
+def missions(project, status="IN_PROGRESS"):
+    """(path, mission) pairs with this status: this session's first, then this window's, then those it
+    could resume, then the rest; newest first inside each group."""
+    d = pdir(project)
+    try:
+        files = sorted((f for f in os.listdir(d) if f.endswith(".json")), reverse=True)
+    except OSError:
+        return []
+    found = []
+    for f in files:
+        path = os.path.join(d, f)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                m = json.load(fh)
+        except (OSError, ValueError):
+            continue  # one damaged file must not break the unlock command
+        if isinstance(m, dict) and m.get("status") == status:
+            found.append((path, m))
+    sid, pid = session_id(), claude_pid()
+    found.sort(key=lambda x: (not (sid and x[1].get("session") == sid), not (pid and x[1].get("pid") == pid),
+                              not adoptable(x[1])))
+    return found
+
+
+def write(path, m):
+    d = os.path.dirname(path)
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(m, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, path)
+    with open(path[:-5] + ".md", "w", encoding="utf-8") as f:
+        f.write(render(m))
+
+
+def render(m):
+    o = [f"# Mission: {m['goal']}", f"**ID:** {m['id']} | **Status:** {m['status']} | **Path:** {m['path']}", "", "## Steps"]
+    o += [f"- {k}: {v['state']} ({v.get('agent', '-')}) {v.get('note', '')}" for k, v in m["steps"].items()] or ["- none"]
+    o += ["", "## Backlog"]
+    o += [f"- {b['id']} | Owner: {b['owner']} | {b['prio']} | Depends: {b['deps']} | Why: {b['why']} | Next: {b['next']}" for b in m["backlog"]] or ["- none"]
+    o += ["", "## Log"] + [f"- {l}" for l in m["log"]]
+    return "\n".join(o) + "\n"
+
+
+def need(project, allowed, status="IN_PROGRESS"):
+    """The first mission this caller is allowed to use, else exit 2 and say why."""
+    found = missions(project, status)
+    for path, m in found:
+        if allowed(m):
+            return path, m
+    if not found:
+        why = "no active mission (run: tf-mission new)"
+    elif any(adoptable(m) for _, m in found):
+        why = "this mission is from an earlier session. To resume it here: tf-mission adopt"
+    else:
+        # No way around it is printed on purpose: an agent follows such hints.
+        why = "this mission belongs to another running session. Leave it and tell the user. For your own work: tf-mission new"
+    print(f"tf-mission: {why}", file=sys.stderr)
+    sys.exit(2)
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="tf-mission", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    for n in ("new", "log", "step", "backlog", "status", "show", "adopt"):
+        s = sp.add_parser(n)
+        s.add_argument("--project")
+        if n == "new":
+            s.add_argument("goal")
+            s.add_argument("--path", choices=("A", "B"), default="B")
+        if n == "log":
+            s.add_argument("event")
+            s.add_argument("--agent", default="")
+            s.add_argument("--tier", default="")
+            s.add_argument("--effort", default="")
+        if n == "step":
+            s.add_argument("id")
+            s.add_argument("state", choices=STEPS)
+            s.add_argument("--agent", default="")
+            s.add_argument("--note", default="")
+        if n == "backlog":
+            s.add_argument("what")
+            s.add_argument("--owner", required=True)
+            s.add_argument("--prio", required=True, choices=("P1", "P2", "P3"))
+            s.add_argument("--next", required=True)
+            s.add_argument("--why", default="")
+            s.add_argument("--deps", default="none")
+        if n == "status":
+            s.add_argument("value", choices=("IN_PROGRESS", "DONE", "BLOCKED"))
+    a = ap.parse_args(argv)
+    if a.cmd == "new":
+        # The random end stops two sessions that start in the same second from sharing one file.
+        mid = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + os.urandom(2).hex()
+        m = {"id": mid, "goal": red(a.goal), "path": a.path, "status": "IN_PROGRESS", **owner(), "steps": {}, "backlog": [], "log": [f"{now()} created"]}
+        path = os.path.join(pdir(a.project), mid + ".json")
+        write(path, m)
+        print(path)
+        return 0
+    if a.cmd == "show":
+        path, m = need(a.project, lambda _: True)
+        if not writable(m):
+            print("Owner: an earlier session. To resume it here: tf-mission adopt" if adoptable(m)
+                  else "Owner: another running session. Leave this mission and tell the user.")
+        print(render(m))
+        return 0
+    allowed, status = writable, "IN_PROGRESS"
+    if a.cmd == "adopt":
+        if not session_id():  # it would leave the mission without an owner, open to every session
+            print("tf-mission: adopt works only inside a Claude Code session", file=sys.stderr)
+            return 6
+        allowed = adoptable
+    elif a.cmd == "status" and a.value == "IN_PROGRESS":
+        blocked = missions(a.project, "BLOCKED")
+        if any(adoptable(x) for _, x in blocked) or (blocked and not missions(a.project)):
+            allowed, status = adoptable, "BLOCKED"  # reopening resumes it, so the same rule as adopt
+    path, m = need(a.project, allowed, status)
+    if status == "BLOCKED" and session_id():  # a person reopening it in a terminal leaves the owner as is
+        m.update(owner())
+    elif session_id() and m.get("session") == session_id():
+        m["pid"] = claude_pid()  # a resumed session runs in a new process
+    if a.cmd == "log":
+        m["log"].append(red(f"{now()} {a.event} agent={a.agent} tier={a.tier} effort={a.effort}"))
+    elif a.cmd == "step":
+        m["steps"].setdefault(a.id, {}).update({"state": a.state, "agent": a.agent or m["steps"].get(a.id, {}).get("agent", ""), "note": red(a.note)})
+        m["log"].append(f"{now()} step {a.id} {a.state}")
+    elif a.cmd == "backlog":
+        m["backlog"].append({"id": f"B{len(m['backlog']) + 1}", "what": red(a.what), "owner": red(a.owner), "prio": a.prio,
+                             "deps": red(a.deps), "why": red(a.why or a.what), "next": red(a.next)})
+        m["log"].append(f"{now()} backlog B{len(m['backlog'])}")
+    elif a.cmd == "status":
+        m["status"] = a.value
+        m["log"].append(f"{now()} status {a.value}")
+    elif a.cmd == "adopt":
+        m.update(owner())
+        m["log"].append(f"{now()} adopted by a new session")
+    write(path, m)
+    print("ok")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

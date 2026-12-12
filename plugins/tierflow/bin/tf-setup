@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""tf-setup: choose a provider profile. Changes only ~/.claude/tierflow (never Claude settings). Stdlib only.
+
+Usage:
+  tf-setup show                              print current profile (warns on endpoint/alias mismatch)
+  tf-setup ping                              1-token call per tier model (finds 502/429/403 that --verify misses)
+  tf-setup detect                            rc 1 + fix when a custom ANTHROPIC_BASE_URL has unmapped aliases
+  tf-setup claude                            default: Claude models, no API (writes profile)
+  tf-setup gateway --base URL [--router M] [--fast M] [--main M] [--deep M] [--verify]
+                                             any OpenAI-compatible API (openrouter.ai, private gateway)
+  tf-setup 9router [--base URL] [--verify]   local 9router (default http://localhost:20128/v1)
+  tf-setup models                            list model ids from the profile's API (key from TF_KEY)
+  tf-setup combos                            print the 9router combos to create (dashboard only)
+  tf-setup env                               write ~/.claude/tierflow/apply-env.sh (you run it)
+  tf-setup dotenv                            write ~/.claude/tierflow/.env (no key); tf-launch needs none
+  tf-setup perms                             write ~/.claude/tierflow/permissions.json: allow-rules to merge yourself
+
+Key is never stored here: set TF_KEY in your environment or secret-tool (service TF_KEY).
+"""
+import argparse
+import shutil
+import json
+import os
+import stat
+import sys
+import urllib.error
+import urllib.request
+
+STATE = os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+PROFILE = os.path.join(STATE, "profile.json")
+ALIAS = {"fast": "haiku", "main": "sonnet", "deep": "sonnet"}
+ENVVAR = {"fast": "ANTHROPIC_DEFAULT_HAIKU_MODEL", "main": "ANTHROPIC_DEFAULT_SONNET_MODEL", "deep": "ANTHROPIC_DEFAULT_OPUS_MODEL"}
+NINE = "http://localhost:20128/v1"
+# Free-first fallback chains per tier for 9router. Names are examples: the real list comes from /models.
+COMBO_HINT = {
+    "tf-fast": "cheapest free chat model first (e.g. OpenCode Free), then a small paid model",
+    "tf-main": "free coding model first (e.g. Kiro/Claude free), then a mid-tier model",
+    "tf-deep": "strongest model you have access to first, then a free large model",
+}
+
+
+def load():
+    try:
+        with open(PROFILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {"name": "claude"}
+
+
+def save(p):
+    os.makedirs(STATE, exist_ok=True)
+    tmp = PROFILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(p, f, indent=2)
+    os.replace(tmp, PROFILE)
+
+
+def key():
+    k = (os.environ.get("TF_KEY") or os.environ.get("VK_ROUTE_KEY") or "").strip()  # VK_ROUTE_KEY: legacy fallback
+    if k:
+        return k
+    import subprocess
+    try:
+        out = subprocess.run(["secret-tool", "lookup", "service", "TF_KEY", "account", os.environ.get("USER", "")],
+                             capture_output=True, text=True, timeout=10)
+        if out.returncode == 0 and out.stdout.strip():
+            return out.stdout.strip()
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        pass
+    return ""
+
+
+def models(base):
+    k = key()
+    h = {"Authorization": "Bearer " + k} if k else {}
+    with urllib.request.urlopen(urllib.request.Request(base.rstrip("/") + "/models", headers=h), timeout=20) as r:
+        data = json.loads(r.read().decode()).get("data")
+    if not isinstance(data, list):
+        raise RuntimeError("no model list in reply: key missing or rejected")
+    return sorted(m["id"] for m in data)
+
+
+def verify(p):
+    """List models and check the chosen tier/router ids exist. No completion calls, no cost."""
+    try:
+        ids = set(models(p["base"]))
+    except Exception as e:
+        print(f"verify failed: {e} (set TF_KEY in your environment, e.g. export TF_KEY=...)", file=sys.stderr)
+        return 1
+    want = dict(p.get("tiers") or {})
+    if p.get("router_model"):
+        want["router"] = p["router_model"]
+    miss = {k: v for k, v in want.items() if v not in ids}
+    print(f"models={len(ids)}; " + ("all chosen models present" if not miss else f"missing: {miss}"))
+    return 1 if miss else 0
+
+
+def detect():
+    """Warn when Claude Code already talks to a custom endpoint but tier aliases are unmapped."""
+    base = os.environ.get("ANTHROPIC_BASE_URL", "").strip()
+    unset = [v for v in ENVVAR.values() if not os.environ.get(v, "").strip()]
+    if base and "anthropic.com" not in base and unset:
+        return (f"ANTHROPIC_BASE_URL={base} but {', '.join(unset)} are empty: the haiku/sonnet/opus aliases "
+                f"resolve to raw Claude ids your endpoint may reject (403). Use: tf-setup gateway --base {base.rstrip('/')}/v1 "
+                "--fast <m> --main <m> --deep <m> --verify, then: tf-setup env")
+    return ""
+
+
+def cmd_detect(_):
+    msg = detect()
+    print(msg or "ok: default Anthropic endpoint or aliases already mapped")
+    return 1 if msg else 0
+
+
+def cmd_ping(_):
+    """1-token completion per tier model: catches quota/502/403 that a model list cannot."""
+    p = load()
+    if not p.get("base") or not p.get("tiers"):
+        print("profile has no API tiers; nothing to ping (profile claude uses Claude models directly)")
+        return 0
+    k = key()
+    bad = 0
+    for tier, model in p["tiers"].items():
+        body = json.dumps({"model": model, "max_tokens": 5, "messages": [{"role": "user", "content": "hi"}]}).encode()
+        req = urllib.request.Request(p["base"].rstrip("/") + "/chat/completions", data=body,
+                                     headers={"Authorization": "Bearer " + k, "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                code, note = r.status, ""
+        except urllib.error.HTTPError as e:
+            code = e.code
+            note = " " + e.read().decode("utf-8", "replace")[:120].replace("\n", " ")
+        except Exception as e:
+            code, note = 0, " " + type(e).__name__
+        bad += code != 200
+        print(f"{tier}={model} -> {code}{note if code != 200 else ''}")
+    return 1 if bad else 0
+
+
+def cmd_show(_):
+    print(json.dumps(load(), indent=2))
+    msg = detect()
+    if msg and load().get("name") == "claude":
+        print("\nWARN: " + msg, file=sys.stderr)
+
+
+def cmd_claude(_):
+    save({"name": "claude", "tiers": ALIAS})
+    print("profile=claude. No API, key or env needed. fast=haiku main=sonnet deep=sonnet (high effort)")
+
+
+def cmd_api(a, name):
+    base = a.base or (NINE if name == "9router" else "")
+    if not base:
+        print("--base URL is required (e.g. https://openrouter.ai/api/v1)", file=sys.stderr)
+        return 2
+    p = {"name": name, "base": base.rstrip("/"), "tiers": {}}
+    for t in ("fast", "main", "deep"):
+        v = getattr(a, t)
+        if v:
+            p["tiers"][t] = v
+    if a.router or p["tiers"].get("fast"):
+        p["router_model"] = a.router or p["tiers"]["fast"]
+    save(p)
+    print(f"profile={name} base={p['base']} tiers={p['tiers'] or 'unset (list with: tf-setup models)'}")
+    print("Optional. Remove any time with: tf-setup claude")
+    return verify(p) if a.verify and p["tiers"] else 0
+
+
+def cmd_models(_):
+    p = load()
+    if not p.get("base"):
+        print("no API in profile; run: tf-setup gateway --base URL", file=sys.stderr)
+        return 2
+    try:
+        print("\n".join(models(p["base"])))
+    except Exception as e:
+        print(f"failed: {type(e).__name__}", file=sys.stderr)
+        return 1
+
+
+def cmd_combos(_):
+    p = load()
+    base = p.get("base") or NINE
+    try:
+        have = set(models(base))
+    except Exception:
+        have = set()
+    print("9router has no documented combo API: create these in Dashboard -> Combos -> Create New.")
+    print("Each combo = an ordered fallback list. Pick models you have connected (free first).\n")
+    for name, hint in COMBO_HINT.items():
+        print(f"  {name:8} {'[present]' if name in have else '[missing]'}  {hint}")
+    miss = [n for n in COMBO_HINT if n not in have]
+    print("\nThen: tf-setup 9router --fast tf-fast --main tf-main --deep tf-deep --verify")
+    return 1 if miss and have else 0
+
+
+def cmd_dotenv(_):
+    """Write a .env (no key). Load: set -a; source FILE; set +a. tf-launch needs no .env."""
+    p = load()
+    tiers = p.get("tiers") or {}
+    if p.get("name") == "claude" or not p.get("base"):
+        print("profile=claude: no .env needed")
+        return 0
+    root = p["base"].rsplit("/v1", 1)[0] if p["base"].endswith("/v1") else p["base"]
+    lines = ["# tierflow gateway profile. Load: set -a; source this; set +a  (or just run tf-launch)",
+             f"ANTHROPIC_BASE_URL={root}"]
+    lines += [f"{var}={tiers[t]}" for t, var in ENVVAR.items() if tiers.get(t)]
+    lines += ["CLAUDE_CODE_DISABLE_1M_CONTEXT=1", "CLAUDE_CODE_MAX_CONTEXT_TOKENS=200000",
+              "# Key: never here. Set TF_KEY in your shell or secret-tool; tf-launch passes it as the token."]
+    path = os.path.join(STATE, ".env")
+    os.makedirs(STATE, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(path, 0o600)
+    print(path)
+
+
+def cmd_env(_):
+    p = load()
+    tiers = p.get("tiers") or {}
+    lines = ["#!/usr/bin/env bash", "# Generated by tf-setup. Review, then: source this file (or paste into your shell profile).",
+             "# Maps Claude aliases to your API models so tierflow agents use them."]
+    if p.get("name") == "claude" or not p.get("base"):
+        lines.append("# profile=claude: nothing to export.")
+    else:
+        root = p["base"].rsplit("/v1", 1)[0] if p["base"].endswith("/v1") else p["base"]
+        lines.append(f'export ANTHROPIC_BASE_URL="{root}"')
+        lines.append('# export ANTHROPIC_AUTH_TOKEN="..."   # set your key in your own secret store, not here')
+        for t, var in ENVVAR.items():
+            if tiers.get(t):
+                lines.append(f'export {var}="{tiers[t]}"')
+        lines += ["# Gateway ids are unknown to Claude Code: no [1m] variants, assume a 200K window (raise if your models allow more).",
+                  "export CLAUDE_CODE_DISABLE_1M_CONTEXT=1", "export CLAUDE_CODE_MAX_CONTEXT_TOKENS=200000"]
+    path = os.path.join(STATE, "apply-env.sh")
+    os.makedirs(STATE, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(path, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+    print(path)
+    print("\n".join(lines))
+
+
+def cmd_perms(_):
+    home = os.path.abspath(os.path.expanduser(os.environ.get("TF_HOME") or os.path.dirname(os.path.dirname(os.path.realpath(__file__)))))
+    if "/plugins/cache/" in home:  # drop the version folder, so the rule still works after an update
+        home = os.path.dirname(home)
+    rules = {"permissions": {"allow": [
+        "Bash(tf-route:*)", "Bash(tf-mission:*)", "Bash(tf-setup show)", "Bash(tf-setup detect)",
+        f"Read(/{home}/**)",  # two slashes: Claude Code reads "/x" as relative to the settings file
+        "Agent(tierflow:scout)", "Agent(tierflow:sprinter)", "Agent(tierflow:builder)",
+        "Agent(tierflow:verifier)", "Agent(tierflow:leader)"]}}
+    path = os.path.join(STATE, "permissions.json")
+    os.makedirs(STATE, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(rules, f, indent=2)
+    src = os.path.join(os.path.dirname(os.path.realpath(__file__)), "apply-perms.template.sh")
+    script = os.path.join(STATE, "apply-perms.sh")
+    try:
+        shutil.copyfile(src, script)
+        os.chmod(script, 0o700)
+        print(script + "  (backs up your settings first; --restore undoes)")
+    except OSError:
+        pass
+    print(path)
+    print(json.dumps(rules, indent=2))
+    print("\nRun the script yourself, or merge the allow entries into your Claude settings (user or project) yourself; tf-setup never edits them."
+          "\nUnverified: whether auto mode honors these for agent spawns. Remove them to undo.")
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="tf-setup", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    for n in ("show", "ping", "detect", "claude", "models", "combos", "env", "dotenv", "perms"):
+        sp.add_parser(n)
+    for n in ("gateway", "9router"):
+        s = sp.add_parser(n)
+        s.add_argument("--base")
+        s.add_argument("--router")
+        s.add_argument("--fast")
+        s.add_argument("--main")
+        s.add_argument("--deep")
+        s.add_argument("--verify", action="store_true")
+    a = ap.parse_args(argv)
+    if a.cmd in ("gateway", "9router"):
+        return cmd_api(a, a.cmd)
+    return {"show": cmd_show, "ping": cmd_ping, "detect": cmd_detect, "claude": cmd_claude, "models": cmd_models, "combos": cmd_combos, "env": cmd_env, "dotenv": cmd_dotenv, "perms": cmd_perms}[a.cmd](a) or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

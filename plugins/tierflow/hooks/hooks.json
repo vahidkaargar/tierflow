@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Agent|Task", "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-hook.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" pre-agent", "timeout": 5 }] },
+      { "matcher": "Workflow", "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-hook.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" pre-workflow", "timeout": 5 }] },
+      { "matcher": "Edit|Write|Bash", "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-hook.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" pre-tool", "timeout": 5 }] }
+    ],
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-hook.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" session-start", "timeout": 5 }] }
+    ],
+    "SubagentStop": [
+      { "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-hook.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" subagent-stop", "timeout": 5 }] }
+    ]
+  }
+}

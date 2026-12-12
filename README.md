@@ -1,0 +1,167 @@
+# tierflow
+
+A Claude Code plugin that sends each part of a task to the cheapest agent that fits.
+
+`/tierflow:run <goal>` plans the work, routes each step to an agent (`scout` and `sprinter` on a fast model, `builder` and `verifier` on the main model, `leader` for hard planning), checks the result and reports. Progress is saved, so it survives `/clear`.
+
+It works with your normal Claude account. There is nothing to configure.
+
+## Requirements
+
+- Claude Code (tested with 2.1.337)
+- `python3` 3.9 or newer on your `PATH`
+- macOS or Linux. Windows is not supported.
+- Claude Code only. It does not install in claude.ai or Cowork.
+
+## Install
+
+Type these two commands inside Claude Code:
+
+```text
+/plugin marketplace add vahidkaargar/tierflow
+/plugin install tierflow@tierflow-kit
+```
+
+Then start a new session. Or run the same from a terminal:
+
+```bash
+claude plugin marketplace add vahidkaargar/tierflow
+```
+
+```bash
+claude plugin install tierflow@tierflow-kit
+```
+
+### Let Claude install it for you
+
+Paste this into Claude Code:
+
+```text
+Install the tierflow plugin for me.
+1. Run: python3 --version   (stop and tell me if it is missing or older than 3.9)
+2. Run: claude plugin marketplace add vahidkaargar/tierflow
+3. Run: claude plugin install tierflow@tierflow-kit
+4. Run: claude plugin list   and check that tierflow is listed and enabled.
+Do not change any other plugin or setting. If a command fails, show me the exact error and stop.
+At the end, tell me to start a new session and try /tierflow:doctor.
+```
+
+## First run
+
+1. Start a new session in your project folder.
+2. Run `/tierflow:doctor`. It checks the install and changes nothing.
+3. Run a small goal, for example:
+
+```text
+/tierflow:run add a --version flag and a test for it
+```
+
+If Claude Code asks you to trust the folder or to allow a command, read it and answer yourself.
+
+## What the plugin does on your machine
+
+It adds hooks. Please read this before you install.
+
+| Rule | When | Effect |
+|---|---|---|
+| Agents may not edit Claude settings files | Every session | Blocked |
+| The main session may not edit files or run writing commands itself | Only in the session that owns a running mission | Blocked |
+| Built-in named `Workflow` runs | Only in the session that owns a running mission | Blocked |
+| Generic agent types, wrong model names, untyped workflow scripts, verifier writes | Generic agents and models: during a mission. Verifier writes: whenever the verifier runs | Warning only |
+
+To turn the warnings into blocks:
+
+```bash
+echo block > ~/.claude/tierflow/hooks-mode
+```
+
+To get out of a mission, run `tf-mission status DONE` (see [Terminal commands](#terminal-commands-optional)), or ask Claude to close it.
+
+It stores missions and logs in `~/.claude/tierflow`.
+
+With the default profile, tierflow's own tools make no network calls.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `/tierflow:run <goal>` | Plan, route, build and verify a goal |
+| `/tierflow:doctor` | Health check with suggested fixes |
+| `/tierflow:setup` | Optional: use an external API or 9router |
+
+## Optional: other model providers
+
+Run `/tierflow:setup`. You do not need this with a normal Claude account.
+
+| Profile | For | What you need |
+|---|---|---|
+| `claude` (default) | Claude subscription or API | Nothing |
+| `gateway` | An OpenAI-compatible API, for example openrouter.ai | Base URL, model names, and your key in `TF_KEY` |
+| `9router` | Free providers through a local [9router](https://www.npmjs.com/package/9router) | 9router running, with combos `tf-fast`, `tf-main`, `tf-deep` |
+
+With `gateway` or `9router`, the text of your tasks is sent to that provider to choose a tier. Common secrets and email addresses are removed first, but do not rely on that for sensitive data.
+
+tierflow never stores your key and never edits your Claude settings. It writes a script that you read and run yourself.
+
+## Terminal commands (optional)
+
+Inside Claude Code, the `tf-*` tools work right after the plugin install. To use `tf-launch`, `tf-mission`, `tf-route` and `tf-setup` in your own terminal too, run the installer:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/vahidkaargar/tierflow/main/install.sh | bash -s -- --yes
+```
+
+This runs a script from the internet. Read [install.sh](install.sh) first if you prefer. It copies the kit to `~/.local/share/tierflow`, links the commands into `~/.local/bin` and installs the plugin if it is not installed.
+
+From a clone: `./install.sh`. Options: `--yes`, `--dry-run`, `--scope user|project`, `--no-hooks`, `--doctor`, `--uninstall`.
+
+## Update
+
+```bash
+claude plugin marketplace update tierflow-kit
+```
+
+```bash
+claude plugin update tierflow@tierflow-kit
+```
+
+If you used the installer, run it again too, so the terminal commands match the plugin.
+
+## Uninstall
+
+```bash
+claude plugin uninstall tierflow@tierflow-kit
+```
+
+```bash
+claude plugin marketplace remove tierflow-kit
+```
+
+If you used the installer, run `~/.local/share/tierflow/install.sh --uninstall` instead. Your missions and profile stay in `~/.claude/tierflow`.
+
+## Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| `/tierflow:run` is unknown | Start a new session, then check `claude plugin list` |
+| `tf-route: command not found` inside Claude Code | Check that the plugin is enabled and update Claude Code |
+| A terminal `claude` shows a login screen on a gateway | Start it with `tf-launch` |
+| Auto mode blocks `tf-route` or agent starts | Run `tf-setup perms`, review the file it writes, then run it. Or leave auto mode |
+| "this mission belongs to another running session" | Leave it. Start your own with a new goal |
+
+## Known limits
+
+- The hooks stop mistakes. They are not a security boundary: an agent that runs arbitrary code can get around them.
+- A mission that was not touched for 6 hours no longer blocks anything.
+- Two desktop windows on the same project have not been tested by hand.
+- Token savings depend on the task. Small tasks can cost more than doing them directly.
+
+## Development
+
+```bash
+bash tests/run.sh
+```
+
+## License
+
+[MIT](LICENSE)

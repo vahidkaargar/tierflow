@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""tf-launch: start Claude Code with the tierflow profile's environment. Stdlib only.
+
+Usage:
+  tf-launch [claude args...]     export profile env, set the auth token, exec claude
+  tf-launch --print              show the variables it would set (key redacted); start nothing
+
+Sets (gateway/9router profile only): ANTHROPIC_BASE_URL, ANTHROPIC_DEFAULT_{HAIKU,SONNET,OPUS}_MODEL,
+CLAUDE_CODE_DISABLE_1M_CONTEXT=1, CLAUDE_CODE_MAX_CONTEXT_TOKENS (default 200000, env TF_MAX_CONTEXT).
+Token: ANTHROPIC_AUTH_TOKEN stays as you set it; otherwise taken from TF_KEY, secret-tool (service TF_KEY),
+then VK_ROUTE_KEY. The key is never printed or written to disk. Profile claude: runs claude unchanged.
+Existing values in your environment win, so you can override any of these per launch.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+STATE = os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+ENVVAR = {"fast": "ANTHROPIC_DEFAULT_HAIKU_MODEL", "main": "ANTHROPIC_DEFAULT_SONNET_MODEL", "deep": "ANTHROPIC_DEFAULT_OPUS_MODEL"}
+
+
+def profile():
+    try:
+        with open(os.path.join(STATE, "profile.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {"name": "claude"}
+
+
+def token():
+    for v in ("TF_KEY", "VK_ROUTE_KEY"):
+        if os.environ.get(v, "").strip():
+            return os.environ[v].strip()
+    try:
+        out = subprocess.run(["secret-tool", "lookup", "service", "TF_KEY", "account", os.environ.get("USER", "")],
+                             capture_output=True, text=True, timeout=10)
+        if out.returncode == 0 and out.stdout.strip():
+            return out.stdout.strip()
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        pass
+    return ""
+
+
+def build(p):
+    env = {}
+    if p.get("name") in ("gateway", "9router") and p.get("base"):
+        base = p["base"].rstrip("/")
+        env["ANTHROPIC_BASE_URL"] = base[:-3] if base.endswith("/v1") else base
+        for t, var in ENVVAR.items():
+            if (p.get("tiers") or {}).get(t):
+                env[var] = p["tiers"][t]
+        env["CLAUDE_CODE_DISABLE_1M_CONTEXT"] = "1"
+        env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = os.environ.get("TF_MAX_CONTEXT", "200000")
+        if not os.environ.get("ANTHROPIC_AUTH_TOKEN", "").strip():
+            tok = token()
+            if tok:
+                env["ANTHROPIC_AUTH_TOKEN"] = tok
+    return {k: v for k, v in env.items() if k == "ANTHROPIC_AUTH_TOKEN" or not os.environ.get(k, "").strip()}
+
+
+def main(argv):
+    if argv and argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    p = profile()
+    env = build(p)
+    if argv and argv[0] == "--print":
+        print(f"profile={p.get('name')}")
+        for k, v in env.items():
+            print(f"{k}={'<redacted>' if 'TOKEN' in k else v}")
+        if p.get("name") != "claude" and "ANTHROPIC_AUTH_TOKEN" not in env and not os.environ.get("ANTHROPIC_AUTH_TOKEN"):
+            print("WARN: no key found (set TF_KEY, or store it with secret-tool): Claude Code will show the login screen.", file=sys.stderr)
+        return 0
+    claude = shutil.which("claude")
+    if not claude:
+        print("tf-launch: claude CLI not found on PATH", file=sys.stderr)
+        return 1
+    os.environ.update(env)
+    os.execv(claude, [claude] + argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

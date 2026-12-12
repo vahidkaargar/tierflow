@@ -1,0 +1,10 @@
+{
+  "name": "tierflow",
+  "version": "1.1.0",
+  "author": { "name": "Vahid Kaargar", "url": "https://github.com/vahidkaargar" },
+  "homepage": "https://github.com/vahidkaargar/tierflow",
+  "repository": "https://github.com/vahidkaargar/tierflow",
+  "license": "MIT",
+  "description": "Token-efficient orchestration: /tierflow:run routes tasks to tierflow:* agents by cost tier. /tierflow:setup adds an optional external API or free 9router.",
+  "keywords": ["orchestration", "routing", "tokens", "agents"]
+}

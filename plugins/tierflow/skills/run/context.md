@@ -1,0 +1,3 @@
+# Context mode
+`context`: run `tf-ctx` (session token breakdown) if present, else ask the app for usage; print one line on the biggest part. `context audit`: compare what loads (plugins, skills, agents, MCP) with 30-day use from `~/.claude/projects/*/*.jsonl`; propose cuts with measured savings. Rare is not unneeded: never cut safety hooks, secret stores, graph tools or security skills. Never edit settings; write one backup-first script for the human.
+Budget: worker reports max ~15 lines; no polling; context > ~250k: finish the step, update the mission, tell the human `/compact` or `/clear` and re-run. Mission DONE: suggest `/clear`.

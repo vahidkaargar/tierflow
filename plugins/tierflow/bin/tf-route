@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""tf-route: pick a cost tier, agent role and effort for each task. Stdlib only.
+
+Usage:
+  tf-route "task 1" "task 2" ...     one line per task: tier= role= effort= src=
+  tf-route --mission "goal"          path= scout= tier= role= effort= src=
+  tf-route --check                   verify the profile's API and tier models (gateway/9router)
+  tf-route --dry-run "task"          show redacted text only
+
+Tiers: fast (read-only/mechanical) main (default engineering) deep (hard/security/plan).
+Roles: scout, sprinter (fast) | builder, verifier (main) | leader (deep).
+
+Profile (~/.claude/tierflow/profile.json, env TF_STATE overrides the dir):
+  claude   : rules only, no network, no key (default when no profile exists).
+  gateway  : OpenAI-compatible API. 9router : same, local. Router model picks the tier; rules
+             still win; any error falls back to main/medium. Key: env TF_KEY, else secret-tool.
+Env: TF_BASE, TF_ROUTER_MODEL override the profile. Test seam: TF_FAKE=<chat completion json>.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+
+STATE = os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+TIERS = ("fast", "main", "deep")
+EFFORTS = ("low", "medium", "high")
+MAX_TASKS, MAX_CHARS = 12, 400
+ROLE = {"fast": "tierflow:sprinter", "main": "tierflow:builder", "deep": "tierflow:leader"}
+TIMEOUT = int(os.environ.get("TF_TIMEOUT", "25"))
+
+READ = re.compile(r"(?i)\b(summari[sz]e|explain|list|find|what|which|why|how|where|show|read|review|describe|map|analy[sz]e|compare|question|risk|assess|evaluate|check|tell)\b")
+WRITE = re.compile(r"(?i)\b(edit|write|create|add|fix|implement|refactor|rename|change|update|delete|remove|install|run|build|commit|migrate|patch)\b")
+HARD = re.compile(r"(?i)\b(security|auth|vulnerab\w*|authenticat\w*|authoriz\w*|sql injection|race[- ]conditions?|deadlocks?|"
+                  r"architecture|cross[- ]repo\w*|across repos\w*|migration plan)\b")
+MECH = re.compile(r"(?i)\b(rename|typo|format|constant|docblock|comment|bump|sync)\b")
+BUG = re.compile(r"(?i)\b(bug|crash\w*|broken|fail\w*)\b")
+# A plan is asked for, not just mentioned: "draft a plan", "design a limiter", not "add a plan field".
+PLAN = re.compile(r"(?i)(^\s*(?:plan|blueprint)\b|\b(?:plan|design)\s+(?:a|an|the|how)\b(?!\s+of\b)|"
+                  r"\b(?:make|write|draft|create|propose|prepare)\s+(?:a|an|the)\s+(?:[\w-]+\s+){0,2}?(?:plan|blueprint|roadmap|strategy|design|dag)\b)")
+VISION = re.compile(r"(?i)\b(image|screenshot|png|jpe?g|photo|diagram)\b")
+LONG = re.compile(r"(?i)\b(1[5-9]\d|[2-9]\d\d)\s?k\s*(tokens?|input|context)|\b[1-9]\d?m\s*tokens?")
+
+REDACT = [
+    (re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"), "[email]"),
+    (re.compile(r"(?i)bearer\s+\S+"), "bearer [redacted]"),
+    (re.compile(r"(?i)(password|passwd|secret|token|api[_-]?key)\s*[:=]\s*\S+"), r"\1 [redacted]"),
+    (re.compile(r"(?i)\bkey\s*[:=]\s*\S+"), "key [redacted]"),
+    (re.compile(r"\b(sk|pk|ghp|glpat|xox[bp])[-_][A-Za-z0-9_-]{8,}"), "[key]"),
+    (re.compile(r"\b[A-Za-z0-9+_-]{32,}={0,2}"), "[blob]"),
+    (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"), "[ip]"),
+]
+
+SYSTEM = (
+    "Route coding sub-tasks to a cost tier. fast = read-only questions, lookups, summaries, renames, "
+    "formatting, one-file trivial edits. main = default: features, bug fixes, tests, multi-file edits. "
+    "deep = hard debugging, security review, architecture, big refactor (rare, costly). "
+    "Effort low=trivial, medium=default, high=subtle or risky. Unsure: main+medium. "
+    'Reply JSON only: {"routes":[{"i":1,"tier":"main","effort":"medium","reason":"<=8 words"}]} one per task.'
+)
+MISSION_SYSTEM = (
+    "Triage a coding mission. path A = complex (several files, unclear cause, design, security/money/auth, "
+    "migration). path B = direct (clear target, 1-3 files). scout=true when targets are unknown. "
+    "tier = leader tier on path A (deep only if truly hard, else main) or the worker tier on path B. "
+    'Reply JSON only: {"path":"A","scout":true,"tier":"main","effort":"medium","reason":"<=10 words"}'
+)
+
+
+def redact(text, n=MAX_CHARS):
+    text = " ".join(text.split())[:n]
+    for pat, rep in REDACT:
+        text = pat.sub(rep, text)
+    return text
+
+
+def profile():
+    p = {"name": "claude"}
+    try:
+        with open(os.path.join(STATE, "profile.json"), encoding="utf-8") as f:
+            p.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+    if os.environ.get("TF_BASE"):
+        p["base"] = os.environ["TF_BASE"]
+        if p["name"] == "claude":
+            p["name"] = "gateway"
+    if os.environ.get("TF_ROUTER_MODEL"):
+        p["router_model"] = os.environ["TF_ROUTER_MODEL"]
+    p["base"] = (p.get("base") or "").rstrip("/")
+    return p
+
+
+def key():
+    k = (os.environ.get("TF_KEY") or os.environ.get("VK_ROUTE_KEY") or "").strip()  # VK_ROUTE_KEY: legacy fallback
+    if k:
+        return k
+    for cmd in (["security", "find-generic-password", "-s", "TF_KEY", "-a", os.environ.get("USER", ""), "-w"],
+                ["secret-tool", "lookup", "service", "TF_KEY", "account", os.environ.get("USER", "")]):
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            continue
+        if out.returncode == 0 and out.stdout.strip():
+            return out.stdout.strip()
+    raise RuntimeError("TF_KEY missing (env, Keychain, secret-tool)")
+
+
+def chat(p, system, user, max_tokens):
+    fake = os.environ.get("TF_FAKE")
+    if fake:
+        with open(fake, encoding="utf-8") as f:
+            return json.load(f)["choices"][0]["message"]["content"] or ""
+    if not p["base"] or not p.get("router_model"):
+        raise RuntimeError("no router configured")
+    body = {"model": p["router_model"], "stream": False, "max_tokens": max_tokens, "temperature": 0,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+    req = urllib.request.Request(p["base"] + "/chat/completions", data=json.dumps(body).encode(),
+                                 headers={"Authorization": "Bearer " + key(), "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+        return json.loads(r.read().decode())["choices"][0]["message"]["content"] or ""
+
+
+def ask_json(p, system, user, max_tokens):
+    """One retry: routers sometimes answer in prose."""
+    for _ in (1, 2):
+        m = re.search(r"\{.*\}", chat(p, system, user, max_tokens), re.S)
+        if m:
+            try:
+                return json.loads(m.group(0))
+            except ValueError:
+                pass
+    raise ValueError("no JSON")
+
+
+def rules(task):
+    """Offline routing. Returns (tier, effort, role, reason)."""
+    if VISION.search(task):
+        return "main", "medium", "session", "vision: run in session, not an agent"
+    if LONG.search(task):
+        return "main", "medium", "session", "long input: run in session"
+    ro = READ.search(task) and not WRITE.search(task)
+    if PLAN.search(task):
+        return "deep", "high", "tierflow:leader", "plan/design asked"
+    if ro and HARD.search(task):
+        return "fast", "high", "tierflow:scout", "hard read-only question"  # a question, not a plan: scout answers it
+    if ro:
+        return "fast", "low", "tierflow:scout", "read-only"
+    if MECH.search(task) and not BUG.search(task):
+        return "fast", "low", "tierflow:sprinter", "mechanical"
+    if HARD.search(task):
+        return "deep", "high", "tierflow:leader", "hard task"
+    return "main", "medium", "tierflow:builder", "default"
+
+
+def pick(task, tier, effort):
+    """Router tier + rules: rules for vision/long/read-only always win."""
+    rt, re_, rrole, why = rules(task)
+    if rrole in ("session", "tierflow:scout") or PLAN.search(task):
+        return rt, re_, rrole, why  # rules win: vision/long, read-only questions, explicit plan asks
+    if tier not in TIERS or effort not in EFFORTS:
+        return rt, re_, rrole, why
+    role = ROLE[tier]
+    if tier == "fast" and WRITE.search(task) and not MECH.search(task):
+        tier, effort, role = "main", "medium", ROLE["main"]
+    return tier, effort, role, None
+
+
+def out(i, tier, role, effort, src, reason):
+    pre = f"{i} " if i else ""
+    print(f'{pre}tier={tier} role={role} effort={effort} src={src} reason="{reason[:60]}"')
+
+
+def route(tasks, p):
+    routed, src = {}, "rules"
+    if p["name"] != "claude" or os.environ.get("TF_FAKE"):
+        try:
+            data = ask_json(p, SYSTEM, "\n".join(f"{i}. {t}" for i, t in enumerate(tasks, 1)), 400 + 100 * len(tasks))
+            src = "router"
+            for r in data.get("routes", []):
+                i = int(r.get("i", 0))
+                if 1 <= i <= len(tasks):
+                    routed[i] = (str(r.get("tier", "")).lower(), str(r.get("effort", "")).lower(), str(r.get("reason", "")))
+        except Exception as e:
+            print(f"tf-route: router fallback ({type(e).__name__}); using rules", file=sys.stderr)
+    for i, t in enumerate(tasks, 1):
+        rt = routed.get(i)
+        if rt:
+            tier, eff, role, why = pick(t, rt[0], rt[1])
+            out(i, tier, role, eff, "router", why or rt[2])
+        else:
+            tier, eff, role, why = rules(t)
+            out(i, tier, role, eff, "rules", why)
+    return 0
+
+
+def mission(goal, p):
+    r = {}
+    src = "rules"
+    if p["name"] != "claude" or os.environ.get("TF_FAKE"):
+        try:
+            r, src = ask_json(p, MISSION_SYSTEM, goal, 600), "router"
+        except Exception as e:
+            print(f"tf-route: router fallback ({type(e).__name__}); using rules", file=sys.stderr)
+    path = str(r.get("path", "")).upper()
+    tier, eff = str(r.get("tier", "")).lower(), str(r.get("effort", "")).lower()
+    if path not in ("A", "B") or tier not in TIERS or eff not in EFFORTS:
+        t, e, _, _ = rules(goal)
+        mechanical = (t, e) == ("fast", "low")  # a typo near "auth" needs no planner
+        path, scout, tier, eff, src = ("A" if t == "deep" or (HARD.search(goal) and not mechanical) else "B"), True, t, e, "rules"
+        scout = path == "A"
+    else:
+        scout = bool(r.get("scout", path == "A"))
+    role = ROLE[tier] if path == "B" else "tierflow:leader"
+    print(f'path={path} scout={"yes" if scout else "no"} tier={tier} role={role} effort={eff} src={src}')
+    return 0
+
+
+def check(p):
+    if p["name"] == "claude":
+        print("profile=claude: no API needed. tiers: fast=haiku main=sonnet deep=sonnet (high effort)")
+        base = os.environ.get("ANTHROPIC_BASE_URL", "").strip()
+        unset = [v for v in ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL") if not os.environ.get(v, "").strip()]
+        if base and "anthropic.com" not in base and unset:
+            print("WARN: custom ANTHROPIC_BASE_URL with unmapped aliases (agents may 403). Run: tf-setup detect", file=sys.stderr)
+            return 1
+        return 0
+    if not p["base"]:
+        print("tf-route: profile has no base URL", file=sys.stderr)
+        return 1
+    try:
+        req = urllib.request.Request(p["base"] + "/models", headers={"Authorization": "Bearer " + (key() if p["name"] != "9router" or os.environ.get("TF_KEY") else "x")})
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+            ids = {m["id"] for m in json.loads(r.read().decode())["data"]}
+    except Exception as e:
+        print(f"tf-route: check failed ({type(e).__name__})", file=sys.stderr)
+        return 1
+    want = {t: (p.get("tiers") or {}).get(t) for t in TIERS}
+    want["router"] = p.get("router_model")
+    missing = [f"{k}={v}" for k, v in want.items() if v and v not in ids]
+    print(f"profile={p['name']} models={len(ids)}" + (f" missing: {' '.join(missing)}" if missing else " all tiers present"))
+    return 1 if missing else 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    dry = "--dry-run" in argv
+    args = [a for a in argv if a != "--dry-run"]
+    p = profile()
+    if args and args[0] == "--check":
+        return check(p)
+    if args and args[0] == "--mission":
+        goal = redact(" ".join(args[1:]) or sys.stdin.read())
+        if dry:
+            print(goal)
+            return 0
+        return mission(goal, p)
+    tasks = [redact(t) for t in args if t.strip()]
+    if not tasks or len(tasks) > MAX_TASKS:
+        print(f'usage: tf-route "task" [...] (1-{MAX_TASKS} tasks)', file=sys.stderr)
+        return 6
+    if dry:
+        print("\n".join(f"{i}. {t}" for i, t in enumerate(tasks, 1)))
+        return 0
+    return route(tasks, p)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
