@@ -1,0 +1,502 @@
+#!/usr/bin/env python3
+"""tf-cloud: split a mission's steps between this machine and Claude Code cloud sessions. Stdlib only.
+
+Usage:
+  tf-cloud check                 cloud=yes|no mode= reason= (rc 0 yes, 1 no). No network.
+  tf-cloud mode auto|on|off      auto (default): use cloud when it works and the user said yes for the
+                                 mission (tf-mission cloud on). on: standing yes. off: never.
+  tf-cloud split [--project P]   one line per step that can start now: <id> local|cloud|wait why=...
+  tf-cloud brief <id>            print the self-contained brief a cloud session gets
+  tf-cloud dispatch <id> [--dry-run]   start a cloud session for the step and record it
+  tf-cloud poll                  find the draft PR of each cloud step (gh), mark it done
+  tf-cloud stage <id>            worktree with the base branch plus the step's PR merged, for the verifier
+  tf-cloud land <id>             after verifier PASS and the user's yes: merge the PR, update this checkout
+  tf-cloud unstage <id>          remove the step's worktree
+  tf-cloud nudge <id> "<msg>"    send a follow-up to the step's cloud session (for example: rebase)
+
+Only steps with a write set (--files) and no machine needs go to the cloud. Merges are serial: one staged
+step at a time, verified here on the merged result, merged only on the user's yes.
+Env: TF_CLOUD_CMD (launcher, default "claude --cloud"), TF_GH (default gh), TF_CLOUD_MAX (parallel cloud
+sessions, default 3), TF_LOCAL_MAX (parallel local workers, default 5), TF_STATE.
+Exit: 0 ok, 1 cloud not available, 2 no mission, 3 step not eligible, 4 launch or GitHub call failed,
+5 merged but this checkout was not updated, 6 bad input.
+"""
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+
+STATE = os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+HERE = os.path.dirname(os.path.realpath(__file__))
+EDIT_ROLES = ("", "tierflow:builder", "tierflow:sprinter")
+SESSION_RE = re.compile(r"\b((?:session|cse)_[A-Za-z0-9]+)\b")
+URL_RE = re.compile(r"https://claude\.ai/code/[^\s\"']+")
+GITHUB_RE = re.compile(r"github\.com[:/]([\w.-]+)/([\w.-]+?)(?:\.git)?/?$")
+PROVIDERS = ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
+
+
+def out(*cmd, cwd=None, timeout=30):
+    """(rc, stdout) of a command. Never raises: a missing program is rc 127."""
+    try:
+        p = subprocess.run(cmd, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout + ("\n" + p.stderr if p.returncode else "")).strip()
+    except FileNotFoundError:
+        return 127, f"{cmd[0]}: not found"
+    except subprocess.TimeoutExpired:
+        return 124, f"{cmd[0]}: timed out"
+
+
+def git(*args, cwd=None):
+    return out("git", *args, cwd=cwd)
+
+
+def mission_cmd(*args):
+    rc, o = out(sys.executable, "-I", os.path.join(HERE, "tf-mission"), *args)
+    return rc, o
+
+
+def load(project):
+    args = ["show", "--json"] + (["--project", project] if project else [])
+    rc, o = mission_cmd(*args)
+    if rc:
+        print(o, file=sys.stderr)
+        sys.exit(2)
+    try:
+        return json.loads(o[o.index("{"):])
+    except ValueError:
+        print("tf-cloud: could not read the mission", file=sys.stderr)
+        sys.exit(2)
+
+
+def record(project, sid, state, **fields):
+    args = ["step", sid, state] + (["--project", project] if project else [])
+    for k, v in fields.items():
+        args += ["--" + k.replace("_", "-"), str(v)]
+    rc, o = mission_cmd(*args)
+    if rc:
+        print(o, file=sys.stderr)
+    return rc
+
+
+def mode():
+    try:
+        with open(os.path.join(STATE, "cloud-mode")) as f:
+            v = f.read(16).strip().lower()
+    except OSError:
+        v = ""
+    return v if v in ("on", "off") else "auto"
+
+
+def split_list(s):
+    return [x.strip() for x in str(s or "").split(",") if x.strip() and x.strip().lower() != "none"]
+
+
+def repo():
+    """(owner, name, branch, problem). problem is '' when cloud sessions can start from this checkout."""
+    rc, top = git("rev-parse", "--show-toplevel")
+    if rc:
+        return "", "", "", "not a git repository"
+    rc, url = git("config", "--get", "remote.origin.url")  # as written: insteadOf rewrites stay out
+    m = GITHUB_RE.search(url.strip()) if not rc else None
+    if not m:
+        return "", "", "", "origin is not a GitHub repository (cloud sessions clone from GitHub)"
+    rc, branch = git("symbolic-ref", "--short", "-q", "HEAD")
+    if rc or not branch:
+        return m.group(1), m.group(2), "", "detached HEAD: switch to a branch"
+    rc, ahead = git("rev-list", "--count", "@{u}..HEAD")
+    if rc:
+        return m.group(1), m.group(2), branch, f"branch {branch} is not on GitHub: push it first (cloud clones what is pushed)"
+    if ahead.strip() != "0":
+        return m.group(1), m.group(2), branch, f"{ahead.strip()} commit(s) on {branch} are not pushed: push first"
+    return m.group(1), m.group(2), branch, ""
+
+
+def launcher():
+    cmd = os.environ.get("TF_CLOUD_CMD")
+    return shlex.split(cmd) if cmd else ["claude", "--cloud"]
+
+
+def gh():
+    return shlex.split(os.environ.get("TF_GH") or "gh")
+
+
+def check():
+    """(ok, mode, reason, (owner, name, branch))."""
+    md = mode()
+    if md == "off":
+        return False, md, "cloud-mode is off (tf-cloud mode auto)", ("", "", "")
+    for v in PROVIDERS:
+        if os.environ.get(v, "").strip() not in ("", "0", "false"):
+            return False, md, f"{v} is set: cloud sessions need a claude.ai account", ("", "", "")
+    if not shutil.which(launcher()[0]):
+        return False, md, f"{launcher()[0]} not found", ("", "", "")
+    if not shutil.which(gh()[0]):
+        return False, md, f"{gh()[0]} not found: needed to find and merge the cloud PRs", ("", "", "")
+    o, n, b, problem = repo()
+    return not problem, md, problem or "ok", (o, n, b)
+
+
+def slots(steps):
+    loc = sum(1 for s in steps.values() if s.get("state") == "doing" and s.get("where") != "cloud")
+    cld = sum(1 for s in steps.values() if s.get("state") == "doing" and s.get("where") == "cloud")
+    return int(os.environ.get("TF_LOCAL_MAX", "5")) - loc, int(os.environ.get("TF_CLOUD_MAX", "3")) - cld
+
+
+def overlaps(a, b):
+    """Two write sets touch the same path. A folder ('src/') covers everything under it."""
+    for x in a:
+        for y in b:
+            x2, y2 = x.rstrip("/"), y.rstrip("/")
+            if x2 == y2 or x2.startswith(y2 + "/") or y2.startswith(x2 + "/"):
+                return True
+    return False
+
+
+def dirty(paths):
+    """Paths with changes git does not have pushed: uncommitted, untracked or ignored."""
+    if not paths:
+        return []
+    rc, o = git("status", "--porcelain", "--ignored", "--", *paths)
+    return [] if rc else [line[3:] for line in o.splitlines() if line.strip()]
+
+
+def plan(m, cloud_ok):
+    """Decide each step that can start now. Returns [(id, 'local'|'cloud'|'wait', why)].
+
+    Order of rules, first match wins:
+      deps not passed -> wait; write set overlaps work in flight -> wait;
+      forced where, read-only role, machine needs, no write set, files git lacks, deps whose files are
+      not pushed -> local; small step (sprinter) or one other steps wait on -> local while a local slot
+      is free; else cloud while a cloud slot is free; else local; else wait.
+    Steps others wait on stay local because a cloud result needs a PR, a check and a merge first.
+    """
+    steps = m.get("steps", {})
+    loc_free, cld_free = slots(steps)
+    busy = [split_list(s.get("files")) for s in steps.values() if s.get("state") in ("doing", "done")]
+    waited_on = {d for s in steps.values() if s.get("state") in ("todo", "fail") for d in split_list(s.get("deps"))}
+    rows = []
+    for sid, s in steps.items():
+        if s.get("state") not in ("todo", "fail"):
+            continue
+        files = split_list(s.get("files"))
+        deps = split_list(s.get("deps"))
+        unmet = [d for d in deps if steps.get(d, {}).get("state") != "pass"]
+        if unmet:
+            rows.append((sid, "wait", "deps " + ",".join(unmet)))
+            continue
+        if files and any(overlaps(files, b) for b in busy):
+            rows.append((sid, "wait", "files overlap work in flight"))
+            continue
+        why = local_reason(s, files, deps, steps, cloud_ok)
+        small = s.get("agent") == "tierflow:sprinter"
+        if not why and (small or sid in waited_on) and loc_free > 0:
+            why = "small step" if small else "other steps wait on it"
+        if not why and cld_free > 0:
+            rows.append((sid, "cloud", "independent, no machine needs"))
+            cld_free -= 1
+        elif loc_free > 0:
+            rows.append((sid, "local", why or "cloud slots full"))
+            loc_free -= 1
+        else:
+            rows.append((sid, "wait", "no free slot"))
+            continue
+        busy.append(files)
+    return rows
+
+
+def local_reason(s, files, deps, steps, cloud_ok):
+    """Why this step must run here, or '' when the cloud can take it."""
+    if s.get("where") == "local":
+        return "marked local"
+    if not cloud_ok:
+        return "cloud not available"
+    forced = s.get("where") == "cloud"
+    if s.get("agent", "") not in EDIT_ROLES:
+        return "read-only or checking role"
+    if split_list(s.get("needs")) and not forced:
+        return "needs " + ",".join(split_list(s.get("needs")))
+    if not files:
+        return "no write set (--files)"
+    local_only = dirty(files)
+    if local_only:
+        return "files not in git: " + ",".join(local_only[:3])
+    dep_files = [f for d in deps if steps.get(d, {}).get("where") != "cloud" for f in split_list(steps[d].get("files"))]
+    if dirty(dep_files):
+        return "a local dep is not committed and pushed"
+    return ""
+
+
+def cloud_allowed(m):
+    """Mode on is a standing yes; auto needs the user's yes for this mission."""
+    md = mode()
+    return md == "on" or (md == "auto" and m.get("cloud") == "on")
+
+
+def branch_for(m, sid, attempt=None):
+    """tf/<mission>/<step>, with -r<n> from the second attempt on, so a retry never reuses a closed PR's branch."""
+    n = attempt or int(m["steps"][sid].get("attempt") or 1)
+    return f"tf/{m['id']}/{sid}" + (f"-r{n}" if n > 1 else "")
+
+
+def brief(m, sid, base, attempt=None):
+    s = m["steps"][sid]
+    mid = m["id"]
+    branch = branch_for(m, sid, attempt)
+    files = split_list(s.get("files"))
+    lines = [
+        f"TierFlow cloud step {sid} of mission {mid}. This message is your whole brief: plan files on the",
+        "author's machine are not in the repository, so do not look for them.",
+        f"Mission goal: {m.get('goal', '')}",
+        f"This step: {s.get('note', '') or '(see details)'}",
+    ]
+    if s.get("detail"):
+        lines.append(f"Details: {s['detail']}")
+    lines += [
+        f"Edit only these paths: {', '.join(files)}. Other steps change other files at the same time,",
+        "so never edit anything else. If the step cannot be done inside these paths, stop and report RESULT: ESCALATE.",
+    ]
+    if s.get("accept"):
+        lines.append(f"Acceptance, run before you push and report each rc: {s['accept']}")
+    lines += [
+        "If a check needs Docker, services or hardware you do not have, do not fake it: list it under ASSUMED.",
+        f"Git: start from branch {base}. Work on branch {branch} (if your environment requires another",
+        f"branch name, use that). Commit, push, and open a DRAFT pull request into {base} titled",
+        f'"[tf {mid} {sid}] <short summary>". Never merge it and never push to {base}.',
+        "Pull request body: first these lines with the literal keys, then nothing else needed:",
+        f"STEP: {sid} | RESULT: done|partial|failed|ESCALATE",
+        "FILES: <path:lines>",
+        "CMDS: <cmd> -> rc=<n>",
+        "VERIFIED: <what raw output proves>",
+        "ASSUMED: <not proven>",
+        "OPEN: <follow-ups or none>",
+        f"TF-STEP: {mid}/{sid}",
+    ]
+    return "\n".join(lines)
+
+
+def step_or_die(m, sid):
+    if sid not in m.get("steps", {}):
+        print(f"tf-cloud: no step {sid} in mission {m.get('id')}", file=sys.stderr)
+        sys.exit(6)
+    return m["steps"][sid]
+
+
+def find_pr(owner, name, s, mid, sid):
+    """The step's PR as a dict, or None. By branch first, then by the title marker."""
+    branch = s.get("branch") or f"tf/{mid}/{sid}"
+    rc, o = out(*gh(), "api", f"repos/{owner}/{name}/pulls?head={owner}:{branch}&state=all&per_page=5")
+    try:
+        prs = json.loads(o) if not rc else []
+        prs = sorted((x for x in prs if isinstance(x, dict)), key=lambda x: (x.get("state") != "open", -int(x.get("number") or 0)))
+    except (ValueError, TypeError):
+        prs = []
+    if not prs:
+        q = f'repo:{owner}/{name} is:pr in:title "[tf {mid} {sid}]"'
+        rc, o = out(*gh(), "api", "-X", "GET", "search/issues", "-f", f"q={q}")
+        try:
+            items = json.loads(o).get("items", []) if not rc else []
+        except (ValueError, AttributeError):
+            items = []
+        if not items:
+            return None
+        newest = max(items, key=lambda x: int(x.get("number") or 0))
+        rc, o = out(*gh(), "api", f"repos/{owner}/{name}/pulls/{newest['number']}")
+        try:
+            prs = [json.loads(o)] if not rc else []
+        except ValueError:
+            prs = []
+    return prs[0] if prs and isinstance(prs[0], dict) else None
+
+
+def worktree(m, sid):
+    return os.path.join(STATE, "worktrees", re.sub(r"[^A-Za-z0-9._-]", "_", f"{m['id']}-{sid}"))
+
+
+def pr_number(s):
+    g = re.search(r"/pull/(\d+)", s.get("pr", ""))
+    return g.group(1) if g else ""
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="tf-cloud", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    for n in ("check", "mode", "split", "brief", "dispatch", "poll", "stage", "land", "unstage", "nudge"):
+        s = sp.add_parser(n)
+        s.add_argument("--project")
+        if n == "mode":
+            s.add_argument("value", choices=("auto", "on", "off"))
+        if n in ("brief", "dispatch", "stage", "land", "unstage", "nudge"):
+            s.add_argument("id")
+        if n == "dispatch":
+            s.add_argument("--dry-run", action="store_true")
+        if n == "nudge":
+            s.add_argument("message")
+    a = ap.parse_args(argv)
+    p = a.project
+
+    if a.cmd == "mode":
+        os.makedirs(STATE, exist_ok=True)
+        with open(os.path.join(STATE, "cloud-mode"), "w") as f:
+            f.write(a.value + "\n")
+        print(f"cloud-mode={a.value}")
+        return 0
+    ok, md, reason, (owner, name, base) = check()
+    if a.cmd == "check":
+        print(f"cloud={'yes' if ok else 'no'} mode={md} reason={reason}" + (f" repo={owner}/{name} base={base}" if ok else ""))
+        return 0 if ok else 1
+
+    m = load(p)
+    steps = m.get("steps", {})
+    if a.cmd == "split":
+        allowed = cloud_allowed(m)
+        head = f"cloud={'yes' if ok else 'no'} mode={md} mission-yes={m.get('cloud', 'not asked')} reason={reason}"
+        if ok and md == "auto" and m.get("cloud") is None:
+            head += " ask=once (then: tf-mission cloud on|off)"
+        print(head)
+        for sid, where, why in plan(m, ok and allowed):
+            print(f"{sid} {where} why={why}")
+        return 0
+    if a.cmd == "brief":
+        step_or_die(m, a.id)
+        print(brief(m, a.id, base or "<base branch>"))
+        return 0
+    if a.cmd == "dispatch":
+        step_or_die(m, a.id)
+        if not ok:
+            print(f"tf-cloud: cloud not available: {reason}. Run {a.id} here.", file=sys.stderr)
+            return 1
+        if not cloud_allowed(m):
+            print("tf-cloud: the user has not said yes to cloud steps for this mission. Ask once, then: tf-mission cloud on",
+                  file=sys.stderr)
+            return 3
+        row = next((r for r in plan(m, True) if r[0] == a.id), None)
+        if not row or row[1] != "cloud":
+            print(f"tf-cloud: {a.id} is not a cloud step now: {row[2] if row else 'not startable (state)'}", file=sys.stderr)
+            return 3
+        attempt = int(steps[a.id].get("attempt") or 0) + (1 if steps[a.id].get("session") else 0) or 1
+        text = brief(m, a.id, base, attempt)
+        if a.dry_run:
+            print(" ".join(shlex.quote(x) for x in launcher()) + " <brief>")
+            print(text)
+            return 0
+        rc, o = out(*launcher(), text, timeout=180)
+        sess = SESSION_RE.search(o)
+        if rc or not sess:
+            print(f"tf-cloud: launch failed (rc={rc}): {o[-400:]}. Run {a.id} here.", file=sys.stderr)
+            mission_cmd("log", f"cloud launch failed for {a.id} rc={rc}", *(["--project", p] if p else []))
+            return 4
+        url = URL_RE.search(o)
+        record(p, a.id, "doing", agent=steps[a.id].get("agent") or "tierflow:builder", where="cloud",
+               cloud_session=sess.group(1), branch=branch_for(m, a.id, attempt), attempt=attempt, pr="", merged="", verify="",
+               note=f"cloud {url.group(0) if url else sess.group(1)}")
+        print(f"{a.id} cloud session={sess.group(1)}" + (f" url={url.group(0)}" if url else ""))
+        return 0
+    if a.cmd == "nudge":
+        s = step_or_die(m, a.id)
+        if not s.get("session"):
+            print(f"tf-cloud: {a.id} has no cloud session", file=sys.stderr)
+            return 3
+        rc, o = out(*launcher()[:1], "-p", a.message, "--cloud", s["session"], timeout=60)
+        print(o if not rc else f"tf-cloud: send failed (rc={rc}): {o[-300:]}")
+        return 0 if not rc else 4
+    if not owner:  # poll, stage, land need GitHub
+        print(f"tf-cloud: {reason}", file=sys.stderr)
+        return 1
+    if a.cmd == "poll":
+        found = False
+        for sid, s in steps.items():
+            if s.get("where") != "cloud" or s.get("state") not in ("doing", "done"):
+                continue
+            found = True
+            pr = find_pr(owner, name, s, m["id"], sid)
+            if not pr:
+                print(f"{sid} cloud running (no PR yet) session={s.get('session', '-')}")
+                continue
+            merged = bool(pr.get("merged_at"))
+            line = f"{sid} cloud pr={pr.get('html_url')} state={'merged' if merged else pr.get('state')}"
+            receipt = re.search(r"RESULT:\s*(\w+)", pr.get("body") or "")
+            line += f" result={receipt.group(1) if receipt else '?'}"
+            print(line)
+            head = pr.get("head", {}).get("ref", s.get("branch", ""))
+            if pr.get("state") == "closed" and not merged:
+                record(p, sid, "fail", pr=pr.get("html_url", ""), branch=head, note="cloud PR closed without merge")
+            elif merged and s.get("merged") != "yes":
+                record(p, sid, "done", pr=pr.get("html_url", ""), branch=head, merged="yes",
+                       note=f"merged outside tierflow; verify, then tf-cloud land {sid} to update this checkout")
+            elif s.get("state") == "doing" or s.get("pr") != pr.get("html_url"):
+                record(p, sid, "done", pr=pr.get("html_url", ""), branch=head,
+                       note=f"cloud PR ready, result={receipt.group(1) if receipt else '?'}; next: tf-cloud stage {sid}")
+        if not found:
+            print("no cloud steps in flight")
+        return 0
+    s = step_or_die(m, a.id)
+    wt = worktree(m, a.id)
+    if a.cmd == "unstage":
+        rc, o = git("worktree", "remove", "--force", wt)
+        print("ok" if not rc else o)
+        return 0 if not rc else 4
+    if a.cmd == "stage":
+        if s.get("state") != "done" or not s.get("branch"):
+            print(f"tf-cloud: {a.id} has no finished cloud PR yet (run tf-cloud poll)", file=sys.stderr)
+            return 3
+        others = [x for x in steps if x != a.id and os.path.isdir(worktree(m, x))]
+        if others:
+            print(f"tf-cloud: merges are one at a time: {others[0]} is staged. Land or unstage it first.", file=sys.stderr)
+            return 3
+        for args in (("fetch", "origin", base, s["branch"]),):
+            rc, o = git(*args)
+            if rc:
+                print(f"tf-cloud: {o[-300:]}", file=sys.stderr)
+                return 4
+        if os.path.isdir(wt):
+            git("worktree", "remove", "--force", wt)
+        rc, o = git("worktree", "add", "--detach", wt, f"origin/{base}")
+        if rc:
+            print(f"tf-cloud: {o[-300:]}", file=sys.stderr)
+            return 4
+        rc, o = git("-c", "user.name=tierflow", "-c", "user.email=tierflow@localhost", "merge", "--no-ff", "--no-commit",
+                    f"origin/{s['branch']}", cwd=wt)
+        if rc:
+            git("merge", "--abort", cwd=wt)
+            git("worktree", "remove", "--force", wt)
+            print(f"tf-cloud: {a.id} conflicts with {base}. Ask its session to rebase: tf-cloud nudge {a.id} \"rebase onto {base}\"",
+                  file=sys.stderr)
+            return 4
+        print(f"staged {a.id} at {wt}")
+        print(f"verifier: cd {wt} and run: {s.get('accept') or '<acceptance commands>'}")
+        print(f"then: tf-mission step {a.id} done --verify pass|fail --note \"<proof>\"; on pass ask the user, then: tf-cloud land {a.id}")
+        return 0
+    if a.cmd == "land":
+        if s.get("verify") != "pass":
+            print(f"tf-cloud: {a.id} is not verified here (tf-mission step {a.id} done --verify pass after the verifier)", file=sys.stderr)
+            return 3
+        num = pr_number(s)
+        if not num:
+            print(f"tf-cloud: {a.id} has no PR (run tf-cloud poll)", file=sys.stderr)
+            return 3
+        if s.get("merged") != "yes":
+            # GitHub refuses to merge a draft, and REST cannot undraft: gh pr ready does (no-op when ready)
+            out(*gh(), "pr", "ready", num, "--repo", f"{owner}/{name}")
+            rc, o = out(*gh(), "api", "-X", "PUT", f"repos/{owner}/{name}/pulls/{num}/merge",
+                        "-f", f"merge_method={os.environ.get('TF_MERGE_METHOD', 'squash')}", timeout=60)
+            if rc:
+                print(f"tf-cloud: merge failed: {o[-300:]}", file=sys.stderr)
+                return 4
+            record(p, a.id, "done", merged="yes", note="merged on GitHub")
+        git("worktree", "remove", "--force", wt)
+        rc, o = git("pull", "--ff-only", "origin", base)
+        if rc:
+            print(f"tf-cloud: merged, but this checkout was not updated: {o[-300:]}", file=sys.stderr)
+            return 5
+        record(p, a.id, "pass", note=f"merged PR #{num} and pulled")
+        print(f"landed {a.id} (PR #{num}). Next: tf-cloud split")
+        return 0
+    return 6
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,28 @@
+# Cloud steps (local + cloud split)
+Only when `tf-cloud check` prints `cloud=yes`. Otherwise everything stays local, as before.
+
+## Record steps so they can be split
+Give every edit step its write set and needs when you plan it (from the leader's DAG or your own split):
+```
+tf-mission step S3 todo --agent tierflow:builder --note "<what>" --files "src/api/,tests/test_api.py" \
+  --deps "S1" --needs "docker" --accept "pytest -q tests/test_api.py" --detail "<plan text the worker needs>"
+```
+- `--files`: the only paths the step may edit (a folder covers everything below). No write set = local.
+- `--needs`: machine needs a cloud VM lacks (docker, services, hostd, e2e, gpu, big-mutation, local-data). Any value = local.
+- `--detail`: plan details from files not in git (for example an uncommitted plan folder). A cloud session sees only what is pushed plus its brief.
+- `--where local|cloud`: force it. `cloud` overrides needs, never deps or file overlap.
+
+## Loop
+1. `tf-cloud split` prints each step that can start now: `S3 cloud|local|wait why=...`. It applies the rules: deps passed, no file overlap with work in flight, no machine needs, files and local deps committed and pushed, small steps and steps others wait on stay local, cloud slots (TF_CLOUD_MAX, default 3) then local slots (TF_LOCAL_MAX, default 5).
+2. Header says `ask=once`: mode auto needs the user's yes once per mission. Put it in your one batched question: "N steps can run in the cloud. Each pushes a branch tf/<mission>/<step> and opens a draft PR on GitHub; nothing merges without you." Record the answer: `tf-mission cloud on|off`. Mode `on` (`tf-cloud mode on`) is the user's standing yes; `off` turns cloud off.
+3. `local` rows: dispatch as usual (`tf-mission step ... doing`, Agent tool). `cloud` rows: `tf-cloud dispatch S3` (it records the session; rc 4 = launch failed: run the step locally). Same message, in parallel.
+4. When local work is idle, or a worker returns, run `tf-cloud poll` once (no loops). It marks steps with a PR `done`.
+5. Merges are one at a time: `tf-cloud stage S3` makes a worktree with the base plus the PR merged. Dispatch `tierflow:verifier` with that path and the acceptance commands; checks that need Docker or services run here. Then `tf-mission step S3 done --verify pass|fail --note "<proof>"`.
+6. Merge is the user's call: ask with `wrap_up` (batch several), then `tf-cloud land S3`. It merges the PR, pulls this checkout and marks S3 `pass`. rc 5 = merged but this checkout has local commits: tell the user. On FAIL or conflict: `tf-cloud nudge S3 "<fix hint or rebase onto base>"`, `tf-cloud unstage S3`, poll later.
+7. After every receipt or landing, run `tf-cloud split` again: finished steps free slots and unlock deps.
+
+## Rules
+- The base branch must be pushed (`push first` in the reason). Pushing is the user's call: ask, do not push.
+- Never merge a cloud PR without the verifier PASS here and the user's yes. Never edit a cloud branch from here.
+- A cloud step's files stay locked until it lands. Do not dispatch an overlapping local step.
+- Show `tf-cloud brief S3` to the user when they ask what a cloud step got.

@@ -6,9 +6,14 @@ Usage:
   tf-mission new "<goal>" [--project P] [--path A|B]
   tf-mission log "<event>" [--agent tierflow:x] [--tier t] [--effort e] [--project P]
   tf-mission step <id> <todo|doing|done|pass|fail|blocked> [--agent a] [--note "..."] [--project P]
+             [--files "a.py,src/x/"] [--deps "S1,S2"] [--needs "docker,services"] [--accept "cmd"]
+             [--detail "plan text a cloud worker needs"] [--where auto|local|cloud] [--verify pass|fail]
+             [--cloud-session ID] [--branch B] [--pr URL] [--merged yes] [--attempt N]
+             The extra fields feed tf-cloud (local/cloud split). Given fields replace old ones; others stay.
   tf-mission backlog "<what>" --owner O --prio P1|P2|P3 --next "<exact step>" [--why W] [--deps D] [--project P]
   tf-mission status IN_PROGRESS|DONE|BLOCKED [--project P]     IN_PROGRESS reopens a BLOCKED mission
-  tf-mission show [--project P]
+  tf-mission show [--project P] [--json]
+  tf-mission cloud on|off [--project P]   the user's yes (or no) to cloud steps for this mission
   tf-mission adopt [--project P]     resume a mission here (after /clear, or when its window was closed)
 The hooks lock only the session that created or adopted the mission (CLAUDE_CODE_SESSION_ID).
 Only that session may change it. Another session may adopt it only when the owner is gone: the same
@@ -34,6 +39,11 @@ REDACT = [
     (re.compile(r"\b(sk|pk|ghp|glpat|xox[bp])[-_][A-Za-z0-9_-]{8,}"), "[key]"),
 ]
 STEPS = ("todo", "doing", "done", "pass", "fail", "blocked")
+# Step fields for the local/cloud split: option name -> (key, max length). Lists are comma separated.
+FIELDS = {"files": ("files", 600), "deps": ("deps", 200), "needs": ("needs", 200), "accept": ("accept", 600),
+          "detail": ("detail", 4000), "where": ("where", 8), "verify": ("verify", 8),
+          "cloud_session": ("session", 120), "branch": ("branch", 200), "pr": ("pr", 300), "merged": ("merged", 8),
+          "attempt": ("attempt", 4)}
 
 
 def now():
@@ -82,8 +92,8 @@ def adoptable(m):
     return pid == claude_pid() or not running(pid)
 
 
-def red(s):
-    s = " ".join(str(s).split())[:300]
+def red(s, n=300):
+    s = " ".join(str(s).split())[:n]
     for p, r in REDACT:
         s = p.sub(r, s)
     return s
@@ -131,11 +141,18 @@ def write(path, m):
 
 def render(m):
     o = [f"# Mission: {m['goal']}", f"**ID:** {m['id']} | **Status:** {m['status']} | **Path:** {m['path']}", "", "## Steps"]
-    o += [f"- {k}: {v['state']} ({v.get('agent', '-')}) {v.get('note', '')}" for k, v in m["steps"].items()] or ["- none"]
+    o += [f"- {k}: {v['state']} ({v.get('agent', '-')}) {v.get('note', '')}" + extra(v) for k, v in m["steps"].items()] or ["- none"]
     o += ["", "## Backlog"]
     o += [f"- {b['id']} | Owner: {b['owner']} | {b['prio']} | Depends: {b['deps']} | Why: {b['why']} | Next: {b['next']}" for b in m["backlog"]] or ["- none"]
     o += ["", "## Log"] + [f"- {l}" for l in m["log"]]
     return "\n".join(o) + "\n"
+
+
+def extra(v):
+    """The split fields of a step, for the markdown view. The long detail is left to --json."""
+    keys = ("where", "files", "deps", "needs", "accept", "verify", "session", "branch", "pr", "merged")
+    parts = [f"{k}={v[k]}" for k in keys if v.get(k)]
+    return f" [{'; '.join(parts)}]" if parts else ""
 
 
 def need(project, allowed, status="IN_PROGRESS"):
@@ -158,7 +175,7 @@ def need(project, allowed, status="IN_PROGRESS"):
 def main(argv):
     ap = argparse.ArgumentParser(prog="tf-mission", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
-    for n in ("new", "log", "step", "backlog", "status", "show", "adopt"):
+    for n in ("new", "log", "step", "backlog", "status", "show", "adopt", "cloud"):
         s = sp.add_parser(n)
         s.add_argument("--project")
         if n == "new":
@@ -174,6 +191,13 @@ def main(argv):
             s.add_argument("state", choices=STEPS)
             s.add_argument("--agent", default="")
             s.add_argument("--note", default="")
+            for f in FIELDS:
+                choices = {"where": ("auto", "local", "cloud"), "verify": ("pass", "fail", ""), "merged": ("yes", "")}.get(f)
+                s.add_argument("--" + f.replace("_", "-"), dest=f, choices=choices)
+        if n == "show":
+            s.add_argument("--json", action="store_true")
+        if n == "cloud":
+            s.add_argument("value", choices=("on", "off"))
         if n == "backlog":
             s.add_argument("what")
             s.add_argument("--owner", required=True)
@@ -197,7 +221,7 @@ def main(argv):
         if not writable(m):
             print("Owner: an earlier session. To resume it here: tf-mission adopt" if adoptable(m)
                   else "Owner: another running session. Leave this mission and tell the user.")
-        print(render(m))
+        print(json.dumps(m, indent=2, ensure_ascii=False) if a.json else render(m))
         return 0
     allowed, status = writable, "IN_PROGRESS"
     if a.cmd == "adopt":
@@ -217,7 +241,11 @@ def main(argv):
     if a.cmd == "log":
         m["log"].append(red(f"{now()} {a.event} agent={a.agent} tier={a.tier} effort={a.effort}"))
     elif a.cmd == "step":
-        m["steps"].setdefault(a.id, {}).update({"state": a.state, "agent": a.agent or m["steps"].get(a.id, {}).get("agent", ""), "note": red(a.note)})
+        st = m["steps"].setdefault(a.id, {})
+        st.update({"state": a.state, "agent": a.agent or st.get("agent", ""), "note": red(a.note)})
+        for f, (key, n) in FIELDS.items():
+            if getattr(a, f) is not None:
+                st[key] = red(getattr(a, f), n)
         m["log"].append(f"{now()} step {a.id} {a.state}")
     elif a.cmd == "backlog":
         m["backlog"].append({"id": f"B{len(m['backlog']) + 1}", "what": red(a.what), "owner": red(a.owner), "prio": a.prio,
@@ -226,6 +254,9 @@ def main(argv):
     elif a.cmd == "status":
         m["status"] = a.value
         m["log"].append(f"{now()} status {a.value}")
+    elif a.cmd == "cloud":
+        m["cloud"] = a.value
+        m["log"].append(f"{now()} cloud {a.value}")
     elif a.cmd == "adopt":
         m.update(owner())
         m["log"].append(f"{now()} adopted by a new session")
