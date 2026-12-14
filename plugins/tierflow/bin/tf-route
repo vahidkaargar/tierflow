@@ -6,6 +6,10 @@ Usage:
   tf-route --mission "goal"          path= scout= tier= role= effort= src=
   tf-route --check                   verify the profile's API and tier models (gateway/9router)
   tf-route --dry-run "task"          show redacted text only
+  Flags for model tiers (only when on, see tf-setup model-tiers):
+  --role <name>   force the role (for example verifier), still prints its model
+  --size s|m|l    size hint; default from the task text (paths, "all", "every")
+  --fails N       checks that failed on this task: the model goes up one tier per failure (max opus)
 
 Tiers: fast (read-only/mechanical) main (default engineering) deep (hard/security/plan).
 Roles: scout, sprinter (fast) | builder, verifier (main) | leader (deep).
@@ -15,6 +19,8 @@ Profile (~/.claude/tierflow/profile.json, env TF_STATE overrides the dir):
   gateway  : OpenAI-compatible API. 9router : same, local. Router model picks the tier; rules
              still win; any error falls back to main/medium. Key: env TF_KEY, else secret-tool.
 Env: TF_BASE, TF_ROUTER_MODEL override the profile. Test seam: TF_FAKE=<chat completion json>.
+Model tiers ($TF_STATE/models.json, env TF_TIERS=off|duet|custom overrides the mode): when on, each line also
+prints model=<haiku|sonnet|opus> kind=<plan|review|impl|verify|mech>. Pass that model to the Agent tool.
 """
 import json
 import os
@@ -29,6 +35,10 @@ EFFORTS = ("low", "medium", "high")
 MAX_TASKS, MAX_CHARS = 12, 400
 ROLE = {"fast": "tierflow:sprinter", "main": "tierflow:builder", "deep": "tierflow:leader"}
 TIMEOUT = int(os.environ.get("TF_TIMEOUT", "25"))
+MODELS = ("haiku", "sonnet", "opus")  # the only values the Agent tool takes; ordered cheap -> strong
+KINDS = ("plan", "review", "impl", "verify", "mech")
+DUET = {"plan": "opus", "review": "opus", "impl": "sonnet", "verify": "sonnet", "mech": "haiku"}
+ROLES = ("tierflow:scout", "tierflow:sprinter", "tierflow:builder", "tierflow:verifier", "tierflow:leader")
 
 READ = re.compile(r"(?i)\b(summari[sz]e|explain|list|find|what|which|why|how|where|show|read|review|describe|map|analy[sz]e|compare|question|risk|assess|evaluate|check|tell)\b")
 WRITE = re.compile(r"(?i)\b(edit|write|create|add|fix|implement|refactor|rename|change|update|delete|remove|install|run|build|commit|migrate|patch)\b")
@@ -40,6 +50,12 @@ BUG = re.compile(r"(?i)\b(bug|crash\w*|broken|fail\w*)\b")
 PLAN = re.compile(r"(?i)(^\s*(?:plan|blueprint)\b|\b(?:plan|design)\s+(?:a|an|the|how)\b(?!\s+of\b)|"
                   r"\b(?:make|write|draft|create|propose|prepare)\s+(?:a|an|the)\s+(?:[\w-]+\s+){0,2}?(?:plan|blueprint|roadmap|strategy|design|dag)\b)")
 VISION = re.compile(r"(?i)\b(image|screenshot|png|jpe?g|photo|diagram)\b")
+SPEC = re.compile(r"(?i)\b(specs?|specification|rfc)\b")
+REVIEW = re.compile(r"(?i)\b(review|audit|critique)\b")
+TESTRUN = re.compile(r"(?i)(\brun\b.{0,20}\b(tests?|suite|lint\w*|checks?)\b|\b(pytest|npm test|jest|vitest|phpunit|lint\w*)\b|"
+                     r"\b(summari[sz]e|tail)\b.{0,15}\blogs?\b|\blog summar\w*)")
+PATHS = re.compile(r"[\w.-]+/[\w./-]*|\b[\w-]+\.(?:py|ts|tsx|js|php|dart|go|rs|java|kt|rb|md|json|ya?ml|sh)\b")
+WIDE = re.compile(r"(?i)\b(all|every|whole|entire|across|codebase|repo-wide)\b")
 LONG = re.compile(r"(?i)\b(1[5-9]\d|[2-9]\d\d)\s?k\s*(tokens?|input|context)|\b[1-9]\d?m\s*tokens?")
 
 REDACT = [
@@ -166,9 +182,67 @@ def pick(task, tier, effort):
     return tier, effort, role, None
 
 
-def out(i, tier, role, effort, src, reason):
+def model_map():
+    """The model per task kind, or None when model tiers are off (the default: role files pick the model)."""
+    cfg = {}
+    try:
+        with open(os.path.join(STATE, "models.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        pass
+    mode = (os.environ.get("TF_TIERS") or (cfg.get("mode") if isinstance(cfg, dict) else "") or "off").strip().lower()
+    if mode not in ("duet", "custom"):
+        return None
+    m = dict(DUET)
+    if mode == "custom" and isinstance(cfg.get("map"), dict):
+        m.update({k: v for k, v in cfg["map"].items() if k in KINDS and v in MODELS})
+    return m
+
+
+def size(task, hint=""):
+    if hint in ("s", "m", "l"):
+        return hint
+    n = len(set(PATHS.findall(task)))
+    return "l" if n > 3 or WIDE.search(task) else ("m" if n > 1 else "s")
+
+
+def kind(task, role, effort, sz):
+    """What sort of work this is, for the model pick: plan/spec/review (strong), impl/verify (main), mech (cheap)."""
+    if role == "tierflow:leader" or (role == "tierflow:builder" and SPEC.search(task) and not BUG.search(task)):
+        return "plan"
+    if role == "tierflow:scout":
+        return "review" if effort == "high" or REVIEW.search(task) else "mech"
+    if role == "tierflow:verifier":
+        if REVIEW.search(task):
+            return "review"
+        return "mech" if TESTRUN.search(task) and sz != "l" else "verify"
+    if role == "tierflow:sprinter":
+        return "impl" if sz == "l" else "mech"  # a wide mechanical change needs more care than a cheap model gives
+    if role == "tierflow:builder" and TESTRUN.search(task) and not BUG.search(task) and sz == "s":
+        return "mech"  # "run the tests", "fix the lint": mechanical
+    return "impl"
+
+
+def model_for(task, role, effort, opts):
+    """(model, kind) or (None, None) when tiers are off or the work stays in the session."""
+    mm = model_map()
+    if not mm or role == "session":
+        return None, None
+    k = kind(task, role, effort, size(task, opts.get("size", "")))
+    base = MODELS.index(mm[k])
+    return MODELS[min(base + max(opts.get("fails", 0), 0), len(MODELS) - 1)], k
+
+
+OPTS = {}
+
+
+def out(i, tier, role, effort, src, reason, task=""):
     pre = f"{i} " if i else ""
-    print(f'{pre}tier={tier} role={role} effort={effort} src={src} reason="{reason[:60]}"')
+    if OPTS.get("role"):
+        role = OPTS["role"]
+    model, k = model_for(task, role, effort, OPTS)
+    mdl = f" model={model} kind={k}" if model else ""
+    print(f'{pre}tier={tier} role={role} effort={effort}{mdl} src={src} reason="{reason[:60]}"')
 
 
 def route(tasks, p):
@@ -187,10 +261,10 @@ def route(tasks, p):
         rt = routed.get(i)
         if rt:
             tier, eff, role, why = pick(t, rt[0], rt[1])
-            out(i, tier, role, eff, "router", why or rt[2])
+            out(i, tier, role, eff, "router", why or rt[2], t)
         else:
             tier, eff, role, why = rules(t)
-            out(i, tier, role, eff, "rules", why)
+            out(i, tier, role, eff, "rules", why, t)
     return 0
 
 
@@ -212,11 +286,16 @@ def mission(goal, p):
     else:
         scout = bool(r.get("scout", path == "A"))
     role = ROLE[tier] if path == "B" else "tierflow:leader"
-    print(f'path={path} scout={"yes" if scout else "no"} tier={tier} role={role} effort={eff} src={src}')
+    model, k = model_for(goal, role, eff, OPTS)
+    mdl = f" model={model} kind={k}" if model else ""
+    print(f'path={path} scout={"yes" if scout else "no"} tier={tier} role={role} effort={eff}{mdl} src={src}')
     return 0
 
 
 def check(p):
+    mm = model_map()
+    if mm:
+        print("model-tiers=on " + " ".join(f"{k}={mm[k]}" for k in KINDS) + " (one tier up per failed check)")
     if p["name"] == "claude":
         print("profile=claude: no API needed. tiers: fast=haiku main=sonnet deep=sonnet (high effort)")
         base = os.environ.get("ANTHROPIC_BASE_URL", "").strip()
@@ -247,7 +326,21 @@ def main(argv):
         print(__doc__.strip())
         return 0
     dry = "--dry-run" in argv
-    args = [a for a in argv if a != "--dry-run"]
+    args, it = [], iter(a for a in argv if a != "--dry-run")
+    for a in it:
+        if a in ("--role", "--size", "--fails"):
+            v = next(it, "")
+            if a == "--role" and v.replace("tierflow:", "") in [r.split(":")[1] for r in ROLES]:
+                OPTS["role"] = "tierflow:" + v.replace("tierflow:", "")
+            elif a == "--size" and v in ("s", "m", "l"):
+                OPTS["size"] = v
+            elif a == "--fails" and v.isdigit():
+                OPTS["fails"] = min(int(v), 9)
+            else:
+                print(f"tf-route: bad {a} value", file=sys.stderr)
+                return 6
+        else:
+            args.append(a)
     p = profile()
     if args and args[0] == "--check":
         return check(p)

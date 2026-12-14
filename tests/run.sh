@@ -310,6 +310,9 @@ cat > "$CL/fake-gh" <<'GH'
 #!/bin/sh
 # fake gh api: PR lookup reads $CL/pr.json; merge merges the branch into main of the bare repo
 case "$*" in
+  *"/labels"*) echo "$*" > "$CL/label-args"; echo '[]';;
+  *"pulls?state=open"*) echo "$*" > "$CL/open-args"; cat "$CL/open.json" 2>/dev/null || echo '[]';;
+  *"pulls/41"*) echo '{"number":41,"state":"open","draft":true,"title":"held one","base":{"ref":"main"},"head":{"ref":"v2/X"},"body":"GATE: M3-Z1"}';;
   *"/merge"*) b="$(cat "$CL/pr-branch")"; rm -rf "$CL/m"; git clone -q "$CL/bare.git" "$CL/m" && cd "$CL/m" \
               && git merge -q --no-ff -m merge "origin/$b" && git push -q origin main && echo '{"merged":true}';;
   "pr ready"*) echo "$*" > "$CL/ready-args";;
@@ -434,5 +437,128 @@ MW status DONE >/dev/null
 has "$(cat "$D/plugins/tierflow/skills/run/SKILL.md")" "tf-cloud check" "orchestrator checks for cloud"
 has "$(S perms)" "Bash(tf-cloud split:*)" "perms allow read-only tf-cloud"
 case "$(S perms)" in *"tf-cloud dispatch"*|*"tf-cloud:*"*) echo "FAIL: perms must not pre-allow dispatch/land"; exit 1;; *) ok;; esac
+
+# 1.3.0: lean cloud briefs and the worker-verified marker
+MW new "lean" >/dev/null
+MW cloud on >/dev/null
+MW step L1 todo --agent tierflow:builder --note "lean step" --files src/a.py --accept "python3 -c 1" >/dev/null
+b="$(inW C brief L1)"
+has "$b" "never the full suite" "lean brief: targeted tests"
+has "$b" "tail -n 40" "lean brief: tailed output"
+has "$b" "do not watch the PR" "lean brief: no PR watching"
+has "$b" "WORKER-VERIFIED: yes|no" "brief asks for the worker-verified key"
+case "$(TF_CLOUD_LEAN=0 inW C brief L1)" in *"tail -n 40"*) echo "FAIL: TF_CLOUD_LEAN=0 keeps lean lines"; exit 1;; *) ok;; esac
+has "$(TF_CLOUD_LEAN=0 inW C brief L1)" "WORKER-VERIFIED" "marker stays without lean"
+lid="$(cd "$W" && python3 -I "$D/plugins/tierflow/bin/tf-mission" show --json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+MW step L1 doing --where cloud --branch "tf/$lid/L1" --cloud-session session_01L --attempt 1 >/dev/null
+printf '[{"number":9,"html_url":"https://github.com/acme/app/pull/9","state":"open","draft":true,"merged_at":null,"head":{"ref":"tf/%s/L1"},"body":"STEP: L1 | RESULT: done\\nWORKER-VERIFIED: yes"}]' "$lid" > "$CL/pr.json"
+has "$(inW C poll)" "worker-verified=yes" "poll reads the worker-verified key"
+has "$(MW show)" "wverified=yes" "poll records worker-verified on the step"
+printf '[{"number":9,"html_url":"https://github.com/acme/app/pull/9","state":"open","merged_at":null,"head":{"ref":"tf/%s/L1"},"labels":[{"name":"tf:verified"}],"body":"RESULT: done"}]' "$lid" > "$CL/pr.json"
+has "$(inW C poll)" "worker-verified=yes" "the tf:verified label counts"
+has "$(inW C verified '#12')" "PR #12 worker-verified=yes" "verified marks a PR by number"
+has "$(cat "$CL/label-args")" "issues/12/labels" "verified adds the label"
+has "$(cat "$CL/label-args")" "labels[]=tf:verified" "verified uses the tf:verified label"
+has "$(inW C verified L1 no)" "L1 PR #9 worker-verified=no" "verified marks a step and its PR"
+has "$(cat "$CL/label-args")" "DELETE" "no removes the label"
+has "$(MW show)" "wverified=no" "step records worker-verified=no"
+has "$(MW show)" "L1: done" "verified keeps the step state"
+rc=0; out="$(cd "$TF_STATE" && C verified '#3' 2>&1)" || rc=$?; eq "$rc" "1" "verified needs a GitHub repo"
+
+# 1.3.0: tf-bridge (read-only status for a remote orchestrator)
+BR(){ python3 -I "$D/plugins/tierflow/bin/tf-bridge" "$@" 2>&1; }
+MW step L2 done --agent tierflow:builder --where cloud --pr https://github.com/acme/app/pull/10 --verify pass >/dev/null
+MW step L3 todo --agent tierflow:builder --files src/b.py --deps L1 >/dev/null
+MW step L4 fail --agent tierflow:builder --note "rc=1" >/dev/null
+MW step L5 todo --agent tierflow:builder --files src/d.py >/dev/null
+printf '%s' '[{"number":10,"html_url":"https://github.com/acme/app/pull/10","state":"open","draft":true,"title":"L2","base":{"ref":"main"},"head":{"ref":"x"},"labels":[{"name":"tf:verified"}],"body":"RESULT: done"},
+ {"number":41,"html_url":"https://github.com/acme/app/pull/41","state":"open","draft":true,"title":"held one","base":{"ref":"main"},"head":{"ref":"v2/X"},"body":"STEP: X | RESULT: done\nGATE: M3-Z1,M3-Z2"},
+ {"number":42,"html_url":"https://github.com/acme/app/pull/42","state":"open","draft":false,"title":"free one","base":{"ref":"main"},"head":{"ref":"v2/Y"},"labels":[],"body":"WORKER-VERIFIED: yes"},
+ {"number":43,"html_url":"https://github.com/acme/app/pull/43","state":"open","draft":true,"title":"held by label","base":{"ref":"main"},"head":{"ref":"v2/Z"},"labels":[{"name":"tf:held"}],"body":null}]' > "$CL/open.json"
+r="$(inW BR report)"
+lines="$(printf '%s\n' "$r" | wc -l | tr -d ' ')"
+[ "$lines" -le 10 ] && ok || { echo "FAIL: report has $lines lines"; exit 1; }
+has "$r" "done 2 fail 1" "report counts states"
+has "$r" "PR open 4: draft 3, wver 2, held 2" "report counts PRs"
+has "$r" "HELD: #41 M3-Z1,M3-Z2, #43 held" "report names held PRs and gates"
+has "$r" "READY: L2(#10), #42" "report names merge-ready items"
+has "$r" "BLOCK: L4 fail" "report names blocked steps"
+has "$r" "DECIDE: merge READY?" "report asks for merge decisions"
+has "$r" "FREE: L4 local, L5 cloud" "report names what is free to start"
+case "$r" in *"L3 "*"FREE"*|*"FREE"*"L3"*) echo "FAIL: a step with unmet deps shows as free"; exit 1;; *) ok;; esac
+while IFS= read -r l; do [ "${#l}" -le 120 ] || { echo "FAIL: report line too long: $l"; exit 1; }; done <<< "$r"; ok
+st="$(inW BR status)"
+has "$st" "L2 done cloud pr=#10 verify=pass wver=yes gate=-" "status line per task"
+has "$st" "L3 todo local pr=- verify=- wver=- gate=L1" "status shows the gate dependency"
+has "$st" "L1 done cloud pr=#9 verify=- wver=no" "status shows worker-verified"
+has "$st" "#41 draft v2/X->main wver=no gate=M3-Z1,M3-Z2 result=done" "status lists open PRs"
+[ -f "$TF_STATE/bridge/app.txt" ] && ok || { echo "FAIL: status file not saved"; exit 1; }
+eq "$(cd "$W" && TF_GH=/nonexistent python3 -I "$D/plugins/tierflow/bin/tf-bridge" status --cached)" "$st" "cached status needs no gh"
+has "$(inW BR prs --base main)" "#42 open v2/Y->main wver=yes" "prs lists open PRs"
+has "$(cat "$CL/open-args")" "base=main" "prs filters by base"
+has "$(inW BR pr 41)" "gate=M3-Z1" "pr shows one PR"
+has "$(TF_GH=/nonexistent inW BR report)" "PR gh failed" "report says when gh fails"
+rc=0; inW BR prs --repo 'bad repo' >/dev/null 2>&1 || rc=$?; eq "$rc" "6" "bad --repo rejected"
+rc=0; inW BR prs --base 'x;rm' >/dev/null 2>&1 || rc=$?; eq "$rc" "6" "bad --base rejected"
+has "$(inW BR log -n 1)" "merge" "log shows recent commits"
+has "$(cd "$TF_STATE" && BR report)" "M none active" "report without a mission"
+snap(){ ( cd "$W" && git status --porcelain; cat "$TF_STATE"/missions/app/*.json ); }
+before="$(snap)"
+inW BR report >/dev/null; inW BR status >/dev/null
+after="$(snap)"
+eq "$after" "$before" "the bridge changes no mission and no file in the repo"
+out="$(printf '{"session_id":"s1","cwd":"%s","tool_name":"Bash","tool_input":{"command":"tf-bridge report"}}' "$W" | python3 -I "$H" pre-tool 2>&1)"
+eq "$out" "" "H6 allows tf-bridge"
+has "$(S perms)" "Bash(tf-bridge:*)" "perms allow the read-only bridge"
+case "$(S perms)" in *"tf-cloud verified"*) echo "FAIL: perms must not pre-allow labels"; exit 1;; *) ok;; esac
+BS="$(cat "$D/plugins/tierflow/skills/bridge/SKILL.md")"
+has "$BS" "10 lines max" "bridge skill caps replies"
+has "$BS" "Never implement" "bridge skill never implements"
+has "$BS" "Never open a transcript" "bridge skill reads no transcripts"
+has "$BS" "deploy" "bridge skill never deploys"
+MW status DONE >/dev/null
 unset GIT_CONFIG_GLOBAL TF_CLOUD_CMD TF_GH
+
+# 1.3.0: model tiers (off by default: no model= and no Opus)
+case "$(R 'fix login bug')" in *model=*) echo "FAIL: model printed with tiers off"; exit 1;; *) ok;; esac
+T(){ TF_TIERS=duet R "$@"; }
+has "$(T 'draft a plan to migrate auth')" "model=opus kind=plan" "duet: plan on opus"
+has "$(T 'write the spec for the cache API')" "model=opus kind=plan" "duet: spec on opus"
+has "$(T 'security review of auth')" "model=opus kind=review" "duet: review on opus"
+has "$(T 'fix login bug')" "model=sonnet kind=impl" "duet: implementation on sonnet"
+has "$(T 'rename FOO to BAR')" "model=haiku kind=mech" "duet: mechanical on haiku"
+has "$(T 'run the tests in tests/api')" "model=haiku kind=mech" "duet: test run on haiku"
+has "$(T 'fix the lint errors')" "model=haiku kind=mech" "duet: lint fix on haiku"
+has "$(T 'summarize foo.py')" "model=haiku kind=mech" "duet: easy lookup on haiku"
+has "$(T 'rename FOO to BAR across the whole repo')" "model=sonnet kind=impl" "duet: wide mechanical change on sonnet"
+has "$(T --size l 'rename FOO to BAR')" "model=sonnet" "size hint moves mech up"
+has "$(T --fails 1 'fix login bug')" "model=opus" "one failed check: one tier up"
+has "$(T --fails 1 'rename FOO to BAR')" "model=sonnet" "mech goes up one tier, not two"
+has "$(T --fails 5 'rename FOO to BAR')" "model=opus" "escalation stops at opus"
+has "$(T --role verifier 'run pytest tests/test_api.py')" "role=tierflow:verifier effort=medium model=haiku kind=mech" "verifier test run on haiku"
+has "$(T --role verifier 'check S3 acceptance')" "model=sonnet kind=verify" "verifier judgement on sonnet"
+has "$(T --role verifier 'review the diff of S3')" "model=opus kind=review" "verifier review on opus"
+has "$(T --mission 'migrate auth design across repos')" "model=opus" "mission leader on opus"
+has "$(T 'check the screenshot')" "role=session" "vision stays in session"
+case "$(T 'check the screenshot')" in *model=*) echo "FAIL: session work got a model"; exit 1;; *) ok;; esac
+has "$(TF_TIERS=duet R --check)" "model-tiers=on plan=opus" "check shows the tier map"
+rc=0; R --size x 'a' >/dev/null 2>&1 || rc=$?; eq "$rc" "6" "bad --size rejected"
+rc=0; R --role boss 'a' >/dev/null 2>&1 || rc=$?; eq "$rc" "6" "unknown --role rejected"
+has "$(S model-tiers duet)" "plan=opus" "setup turns duet on"
+has "$(R 'fix login bug')" "model=sonnet" "saved duet mode used without env"
+has "$(TF_TIERS=off R 'fix login bug')" "role=tierflow:builder" "TF_TIERS=off still routes"
+case "$(TF_TIERS=off R 'fix login bug')" in *model=*) echo "FAIL: TF_TIERS=off keeps models"; exit 1;; *) ok;; esac
+has "$(S model-tiers custom --review sonnet --mech sonnet)" "review=sonnet" "custom map"
+has "$(R 'security review of auth')" "model=sonnet kind=review" "custom review model used"
+has "$(R 'rename FOO to BAR')" "model=sonnet kind=mech" "custom mech model used"
+printf '{"mode":"custom","map":{"plan":"gpt-9","impl":"opus"}}' > "$TF_STATE/models.json"
+has "$(R 'draft a plan to migrate auth')" "model=opus kind=plan" "unknown model names are ignored"
+has "$(R 'fix login bug')" "model=opus kind=impl" "valid custom value kept"
+rc=0; S model-tiers custom --plan gpt >/dev/null 2>&1 || rc=$?; eq "$rc" "2" "setup rejects a non-Claude alias"
+has "$(S model-tiers off)" "model-tiers=off" "setup turns tiers off"
+case "$(R 'draft a plan to migrate auth')" in *model=*) echo "FAIL: off keeps models"; exit 1;; *) ok;; esac
+has "$(cat "$D/plugins/tierflow/skills/run/SKILL.md")" "pass that \`model\`" "orchestrator passes the printed model"
+eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$D/plugins/tierflow/.claude-plugin/plugin.json")" "1.3.0" "plugin version"
+eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"][0]["version"])' "$D/.claude-plugin/marketplace.json")" "1.3.0" "marketplace version"
+has "$(grep '^CMDS=' "$D/install.sh")" "tf-bridge" "installer links tf-bridge"
 echo "all $n checks passed"

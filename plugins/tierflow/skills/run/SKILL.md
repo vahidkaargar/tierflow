@@ -33,7 +33,8 @@ Rename/refactor/move of a name or path: (1) scout greps the WHOLE repo for every
 Plan, split, route, brief, track, verify, report. No code writing, no whole-file reads, no long investigations. One writer per file set. Independent tasks run in parallel in one message.
 
 ## Token rules (top priority)
-- Route EVERY worker: `tf-route "task 1" "task 2"` -> `tier= role= effort=`. Dispatch `Agent` with `subagent_type` = the printed role and `effort`. Never pass `model` (the role file sets it), except `model: opus` when the human asks for Opus.
+- Route EVERY worker: `tf-route "task 1" "task 2"` -> `tier= role= effort=`. Dispatch `Agent` with `subagent_type` = the printed role and `effort`. When it also prints `model=` (model tiers on, `tf-setup model-tiers duet`), pass that `model`; else never pass `model` (the role file sets it), except `model: opus` when the human asks for Opus.
+- Verifier runs: `tf-route --role verifier "<what it checks>"` gives its model when model tiers are on. A failed check: route the retry with `--fails <n>` (one tier up per failure, never more).
 - Never use the `Workflow` tool with a built-in name (`deep-research` etc.): hook denies it during a mission. A plugin's own workflow (`name:with-colon`) is allowed. Custom scripts: `agentType: 'tierflow:<role>'` on each `agent()`.
 - Read-only question -> `tierflow:scout`, never builder. `role=session` (vision, huge input) -> do it here, no agent.
 - Every brief names the exact files or paths and the question (a bare question makes the worker ask for clarification and burn tokens). Include the receipt keys.
@@ -65,3 +66,4 @@ Human answers -> `tf-mission log`, resume at once. Never ask "should I continue?
 | receipt formats | receipts.md |
 | `context` arg or context > ~250k | context.md |
 | `tf-cloud check` says cloud=yes | cloud.md |
+| a remote orchestrator asks for status | `tf-bridge report` (10 lines) |

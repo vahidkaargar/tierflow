@@ -21,6 +21,12 @@ tf-mission step S3 todo --agent tierflow:builder --note "<what>" --files "src/ap
 6. Merge is the user's call: ask with `wrap_up` (batch several), then `tf-cloud land S3`. It merges the PR, pulls this checkout and marks S3 `pass`. rc 5 = merged but this checkout has local commits: tell the user. On FAIL or conflict: `tf-cloud nudge S3 "<fix hint or rebase onto base>"`, `tf-cloud unstage S3`, poll later.
 7. After every receipt or landing, run `tf-cloud split` again: finished steps free slots and unlock deps.
 
+## Lean defaults
+Cloud slots default to 3 (`TF_CLOUD_MAX`). Briefs ask for targeted tests only, output through `tail -n 40`, a 15-line PR
+body, and an end to the session once the draft PR is open (no PR or CI watching). `TF_CLOUD_LEAN=0` drops those lines.
+The worker writes `WORKER-VERIFIED: yes|no` in the PR body (and the label `tf:verified` when gh works there); `tf-cloud poll`
+records it on the step. A local session that ran the checks marks a PR itself: `tf-cloud verified <step|#PR> [yes|no]`.
+
 ## Rules
 - The base branch must be pushed (`push first` in the reason). Pushing is the user's call: ask, do not push.
 - Never merge a cloud PR without the verifier PASS here and the user's yes. Never edit a cloud branch from here.

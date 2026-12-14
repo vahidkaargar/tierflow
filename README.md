@@ -89,6 +89,7 @@ With the default profile, tierflow's own tools make no network calls. Cloud step
 | `/tierflow:run <goal>` | Plan, route, build and verify a goal |
 | `/tierflow:doctor` | Health check with suggested fixes |
 | `/tierflow:setup` | Optional: use an external API or 9router |
+| `/tierflow:bridge` | Read-only status session for a remote orchestrator, such as Claude Duet |
 
 ## Cloud steps (optional)
 
@@ -115,6 +116,39 @@ tf-cloud mode auto   # default: use it when it works, ask once per goal
 
 `tf-cloud check` says whether it works here and why not. The usual reason is an unpushed branch: cloud sessions clone what is on GitHub, so push first. Parallel cloud sessions: `TF_CLOUD_MAX` (default 3).
 
+Cloud briefs are lean by default: the worker runs only the tests for its own files, tails long output, keeps the PR body short and ends its session once the draft PR is open, without watching CI. Set `TF_CLOUD_LEAN=0` to drop those lines.
+
+The worker also writes `WORKER-VERIFIED: yes|no` in the PR body (and adds the label `tf:verified` when it can). `tf-cloud poll` records it. A local session that ran the checks itself marks a PR with `tf-cloud verified <step|#PR> [yes|no]`.
+
+## Model tiers (optional)
+
+By default each agent's role file picks its model, and nothing uses Opus. To pick the model by the kind of work instead:
+
+```bash
+tf-setup model-tiers duet    # plan, specs and review: opus. implementation: sonnet. test runs, lint fixes, log summaries: haiku
+tf-setup model-tiers custom --review sonnet   # change any kind: --plan --review --impl --verify --mech
+tf-setup model-tiers off     # back to the default
+```
+
+With tiers on, `tf-route` prints `model=` and `kind=` for each task, and the orchestrator passes that model to the subagent. A wide mechanical change (many files, "across the repo") gets Sonnet instead of Haiku. When a check fails, the retry goes up one tier per failure (`tf-route --fails 1 "<task>"`), never past Opus. Opus costs the most, so `duet` is worth it when plans and reviews decide most of the outcome.
+
+## Bridge mode for a remote orchestrator (Claude Duet)
+
+A remote orchestrator, such as Claude Duet, works best as a manager that asks short questions. Bridge mode gives it a cheap session that answers them without reading transcripts or logs.
+
+1. On the machine with the project, start Claude Code on Sonnet in the project folder (for remote access: `claude remote-control`).
+2. Run `/tierflow:bridge`. The session loads nothing and replies "Bridge ready."
+3. The orchestrator asks; the bridge answers in 10 lines or fewer from these read-only commands:
+
+| Command | Prints |
+|---|---|
+| `tf-bridge report` | 10 lines max: state counts, merge-ready, held, blocked, decisions needed, free to start |
+| `tf-bridge status` | One line per task (state, local or cloud, PR, local verify, worker verified, gate) and per open PR. Saved to `~/.claude/tierflow/bridge/<project>.txt`; `--cached` prints the saved copy |
+| `tf-bridge prs [--base B]`, `tf-bridge pr <N>` | Open PRs, one line each |
+| `tf-bridge log -n 5` | Recent commits |
+
+Add `--repo owner/name` to read another repository's PRs. For a PR held on another item, put `GATE: <ids>` in its body or add the label `tf:held`. The bridge never edits, merges, deploys or starts cloud sessions; it sends such requests back to the orchestrator.
+
 ## Optional: other model providers
 
 Run `/tierflow:setup`. You do not need this with a normal Claude account.
@@ -131,7 +165,7 @@ tierflow never stores your key and never edits your Claude settings. It writes a
 
 ## Terminal commands (optional)
 
-Inside Claude Code, the `tf-*` tools work right after the plugin install. To use `tf-launch`, `tf-mission`, `tf-route`, `tf-setup` and `tf-cloud` in your own terminal too, run the installer:
+Inside Claude Code, the `tf-*` tools work right after the plugin install. To use `tf-launch`, `tf-mission`, `tf-route`, `tf-setup`, `tf-cloud` and `tf-bridge` in your own terminal too, run the installer:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/vahidkaargar/tierflow/main/install.sh | bash -s -- --yes

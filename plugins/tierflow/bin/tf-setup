@@ -14,6 +14,8 @@ Usage:
   tf-setup env                               write ~/.claude/tierflow/apply-env.sh (you run it)
   tf-setup dotenv                            write ~/.claude/tierflow/.env (no key); tf-launch needs none
   tf-setup perms                             write ~/.claude/tierflow/permissions.json: allow-rules to merge yourself
+  tf-setup model-tiers off|duet|show         model per task kind for subagents (off: role files decide)
+  tf-setup model-tiers custom [--plan M] [--review M] [--impl M] [--verify M] [--mech M]   M: haiku|sonnet|opus
 
 Key is never stored here: set TF_KEY in your environment or secret-tool (service TF_KEY).
 """
@@ -241,6 +243,37 @@ def cmd_env(_):
     print("\n".join(lines))
 
 
+TIER_KINDS = ("plan", "review", "impl", "verify", "mech")
+DUET = {"plan": "opus", "review": "opus", "impl": "sonnet", "verify": "sonnet", "mech": "haiku"}
+
+
+def cmd_model_tiers(a):
+    path = os.path.join(STATE, "models.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            cur = json.load(f)
+    except (OSError, ValueError):
+        cur = {}
+    if not isinstance(cur, dict):
+        cur = {}
+    if a.value != "show":
+        cur = {"mode": a.value}
+        if a.value == "custom":
+            cur["map"] = {k: getattr(a, k) or DUET[k] for k in TIER_KINDS}
+        os.makedirs(STATE, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cur, f, indent=2)
+        os.replace(tmp, path)
+    md = cur.get("mode", "off")
+    if md not in ("duet", "custom"):
+        print("model-tiers=off: each role file picks its model (fast=haiku, main=sonnet, deep=sonnet)")
+        return 0
+    mm = dict(DUET, **{k: v for k, v in (cur.get("map") or {}).items() if k in TIER_KINDS} if md == "custom" else {})
+    print(f"model-tiers={md} " + " ".join(f"{k}={mm[k]}" for k in TIER_KINDS) + ". tf-route prints model=; a failed check moves it up one tier.")
+    return 0
+
+
 def cmd_perms(_):
     home = os.path.abspath(os.path.expanduser(os.environ.get("TF_HOME") or os.path.dirname(os.path.dirname(os.path.realpath(__file__)))))
     if "/plugins/cache/" in home:  # drop the version folder, so the rule still works after an update
@@ -249,6 +282,7 @@ def cmd_perms(_):
         "Bash(tf-route:*)", "Bash(tf-mission:*)", "Bash(tf-setup show)", "Bash(tf-setup detect)",
         # read-only tf-cloud commands only: dispatch, stage, land and nudge still ask
         "Bash(tf-cloud check)", "Bash(tf-cloud split:*)", "Bash(tf-cloud brief:*)", "Bash(tf-cloud poll:*)",
+        "Bash(tf-bridge:*)", "Bash(tf-setup model-tiers show)",  # tf-bridge only reads
         f"Read(/{home}/**)",  # two slashes: Claude Code reads "/x" as relative to the settings file
         "Agent(tierflow:scout)", "Agent(tierflow:sprinter)", "Agent(tierflow:builder)",
         "Agent(tierflow:verifier)", "Agent(tierflow:leader)"]}}
@@ -283,7 +317,13 @@ def main(argv):
         s.add_argument("--main")
         s.add_argument("--deep")
         s.add_argument("--verify", action="store_true")
+    s = sp.add_parser("model-tiers")
+    s.add_argument("value", choices=("off", "duet", "custom", "show"))
+    for k in TIER_KINDS:
+        s.add_argument("--" + k, choices=("haiku", "sonnet", "opus"))
     a = ap.parse_args(argv)
+    if a.cmd == "model-tiers":
+        return cmd_model_tiers(a)
     if a.cmd in ("gateway", "9router"):
         return cmd_api(a, a.cmd)
     return {"show": cmd_show, "ping": cmd_ping, "detect": cmd_detect, "claude": cmd_claude, "models": cmd_models, "combos": cmd_combos, "env": cmd_env, "dotenv": cmd_dotenv, "perms": cmd_perms}[a.cmd](a) or 0
