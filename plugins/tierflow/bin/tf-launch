@@ -4,6 +4,7 @@
 Usage:
   tf-launch [claude args...]     export profile env, set the auth token, exec claude
   tf-launch --print              show the variables it would set (key redacted); start nothing
+  tf-launch --lean [claude args] lean start (session budget policy): no MCP servers, skills or plugins; see tf-budget lean
 
 Sets (gateway/9router profile only): ANTHROPIC_BASE_URL, ANTHROPIC_DEFAULT_{HAIKU,SONNET,OPUS}_MODEL,
 CLAUDE_CODE_DISABLE_1M_CONTEXT=1, CLAUDE_CODE_MAX_CONTEXT_TOKENS (default 200000, env TF_MAX_CONTEXT).
@@ -60,6 +61,15 @@ def build(p):
     return {k: v for k, v in env.items() if k == "ANTHROPIC_AUTH_TOKEN" or not os.environ.get(k, "").strip()}
 
 
+def lean_args():
+    try:
+        out = subprocess.run([sys.executable, "-I", os.path.join(os.path.dirname(os.path.abspath(__file__)), "tf-budget"), "lean", "--json"],
+                             capture_output=True, text=True, timeout=10)
+        return json.loads(out.stdout) if out.returncode == 0 else []
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
+
+
 def main(argv):
     if argv and argv[0] in ("-h", "--help"):
         print(__doc__.strip())
@@ -73,6 +83,8 @@ def main(argv):
         if p.get("name") != "claude" and "ANTHROPIC_AUTH_TOKEN" not in env and not os.environ.get("ANTHROPIC_AUTH_TOKEN"):
             print("WARN: no key found (set TF_KEY, or store it with secret-tool): Claude Code will show the login screen.", file=sys.stderr)
         return 0
+    if argv and argv[0] == "--lean":
+        argv = argv[1:] + lean_args()
     claude = shutil.which("claude")
     if not claude:
         print("tf-launch: claude CLI not found on PATH", file=sys.stderr)

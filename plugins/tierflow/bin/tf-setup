@@ -284,6 +284,7 @@ def cmd_perms(_):
         "Bash(tf-cloud check)", "Bash(tf-cloud split:*)", "Bash(tf-cloud brief:*)", "Bash(tf-cloud poll:*)",
         "Bash(tf-bridge:*)", "Bash(tf-setup model-tiers show)",  # tf-bridge only reads
         "Bash(tf-coord:*)",  # tf-coord writes only under <repo>/.tierflow
+        "Bash(tf-budget:*)",  # tf-budget writes only its policy and log under the tierflow state folder
         f"Read(/{home}/**)",  # two slashes: Claude Code reads "/x" as relative to the settings file
         "Agent(tierflow:scout)", "Agent(tierflow:sprinter)", "Agent(tierflow:builder)",
         "Agent(tierflow:verifier)", "Agent(tierflow:leader)"]}}

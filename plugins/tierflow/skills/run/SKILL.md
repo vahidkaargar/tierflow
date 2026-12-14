@@ -67,3 +67,10 @@ Human answers -> `tf-mission log`, resume at once. Never ask "should I continue?
 | `context` arg or context > ~250k | context.md |
 | `tf-cloud check` says cloud=yes | cloud.md |
 | a remote orchestrator asks for status | `tf-bridge report` (10 lines) |
+
+## Session budget (policy on by default; `tf-budget show`)
+A new session or subagent loads a big fixed context before it works. So:
+- Reuse first: `tf-budget check session [--parallel --free N]`. `REUSE`: send the work to a running session. Start one only on `SPAWN` (parallel work, none free), and start it lean: `tf-launch --lean`.
+- Subagent only for big read-heavy work with a short result: `tf-budget check subagent --read-heavy --result-lines N`. `ALLOW model=haiku`: narrow brief, ask for 30 lines or fewer. `INLINE`: do it here. Never one per small step.
+- Batch: `tf-budget batch` groups related items; one session takes a chain in a row.
+- Keep the brief and any CLAUDE.md short. `tf-budget off` turns the policy off.

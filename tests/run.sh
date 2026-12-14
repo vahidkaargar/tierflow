@@ -644,7 +644,46 @@ has "$(cat "$D/plugins/tierflow/skills/coord/leader.md")" "<id> <pick|ok> [note]
 has "$(grep '^CMDS=' "$D/install.sh")" "tf-coord" "installer links tf-coord"
 unset TF_COORD_DIR
 
-eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$D/plugins/tierflow/.claude-plugin/plugin.json")" "1.4.0" "plugin version"
-eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"][0]["version"])' "$D/.claude-plugin/marketplace.json")" "1.4.0" "marketplace version"
+# 1.5.0: session budget policy (tf-budget): reuse, subagent gate, batching, lean start, token log
+B(){ python3 -I "$D/plugins/tierflow/bin/tf-budget" "$@" 2>&1; }
+has "$(B show)" '"enabled": true' "budget policy is on by default"
+has "$(B check session)" "REUSE" "no parallel need reuses a session"
+has "$(B check session --parallel --free 1)" "REUSE" "a free session is reused"
+rc=0; out="$(B check session --parallel --free 0)" || rc=$?; eq "$rc" "10" "no free session spawns (rc 10)"; has "$out" "SPAWN" "spawn verdict"
+has "$(B check subagent --read-heavy --result-lines 20)" "ALLOW model=haiku" "big read, short result: haiku subagent"
+rc=0; out="$(B check subagent --result-lines 5)" || rc=$?; eq "$rc" "11" "small step: no subagent (rc 11)"; has "$out" "INLINE" "inline verdict"
+rc=0; out="$(B check subagent --read-heavy --result-lines 500)" || rc=$?; eq "$rc" "11" "long result: no subagent"
+has "$(B check subagent --read-heavy --result-lines 20 --tier deep)" "model=deep" "a named tier is kept"
+bt="$(printf 'api: a\napi: b\napi: c\nui: d\nlone item\n' | B batch --max 2)"
+has "$bt" "S1 api: a; b" "batch chains related items"
+has "$bt" "S2 api: c" "batch splits at the cap"
+has "$bt" "ui: d" "batch keeps groups apart"
+has "$bt" "misc: lone item" "batch puts the rest in misc"
+FH="$TF_STATE/home"; mkdir -p "$FH/.claude"
+args="$(HOME="$FH" B lean --args)"
+has "$args" "--strict-mcp-config" "lean drops MCP servers"
+has "$args" "--disable-slash-commands" "lean drops skills"
+printf '{"enabledPlugins":{"a@x":true,"b@x":true}}' > "$FH/.claude/settings.json"
+has "$(HOME="$FH" B lean --keep a@x --args)" '"b@x":false' "lean turns a plugin off"
+case "$(HOME="$FH" B lean --keep a@x --args)" in *'"a@x"'*) echo "FAIL: kept plugin switched off"; exit 1;; *) ok;; esac
+case "$(HOME="$FH" B lean --keep-mcp --args)" in *strict-mcp*) echo "FAIL: keep-mcp"; exit 1;; *) ok;; esac
+has "$(printf '{"usage":{"input_tokens":2,"cache_creation_input_tokens":37139,"cache_read_input_tokens":13763},"total_cost_usd":0.01}' | B record before)" "50904 input tokens" "record sums a start"
+printf '{"usage":{"input_tokens":2,"cache_creation_input_tokens":17732,"cache_read_input_tokens":17501}}' | B record after >/dev/null
+has "$(B report)" "saved 15669 tokens per start (31%)" "report shows the saving"
+rc=0; echo 'nope' | B record x >/dev/null || rc=$?; eq "$rc" "2" "record refuses non-json"
+has "$(B off)" "policy=off" "policy can be switched off"
+has "$(B check subagent --result-lines 5)" "ALLOW policy=off" "off allows everything"
+eq "$(B lean --args)" "" "off gives no lean flags"
+B on >/dev/null
+has "$(python3 -I "$D/plugins/tierflow/bin/tf-launch" --help)" "tf-launch --lean" "launch documents --lean"
+has "$(S perms)" "Bash(tf-budget:*)" "perms allow tf-budget"
+out="$(printf '{"session_id":"s1","cwd":"%s","tool_name":"Bash","tool_input":{"command":"tf-budget check session"}}' "$TF_STATE" | python3 -I "$H" pre-tool 2>&1)"
+eq "$out" "" "hook allows tf-budget"
+has "$(grep '^CMDS=' "$D/install.sh")" "tf-budget" "installer links tf-budget"
+for sk in coord bridge run; do has "$(cat "$D/plugins/tierflow/skills/$sk/SKILL.md")" "tf-budget check session" "$sk skill carries the budget policy"; done
+has "$(cat "$D/README.md")" "Session budget policy" "README documents the policy"
+
+eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$D/plugins/tierflow/.claude-plugin/plugin.json")" "1.5.0" "plugin version"
+eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"][0]["version"])' "$D/.claude-plugin/marketplace.json")" "1.5.0" "marketplace version"
 has "$(grep '^CMDS=' "$D/install.sh")" "tf-bridge" "installer links tf-bridge"
 echo "all $n checks passed"
