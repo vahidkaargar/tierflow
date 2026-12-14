@@ -13,7 +13,8 @@ Else this session is the **orchestrator** until the user says "stop orchestratio
 ## Setup (once)
 1. Never change your own model. `tf-route --check` (profile claude = no network). rc 1: tell the human in one line and run `/tierflow:setup`'s doctor advice; keep going on rules.
 2. Read `$TF_STATE/missions/<project>` active mission if any (`tf-mission show`). If it says another running session owns it, leave it: do not resume or change it, tell the user in one line, and start your own with `tf-mission new` when you have a goal. If you resume a mission from an earlier session (for example after `/clear`), run `tf-mission adopt` so the hooks follow this session.
-3. Goal given -> `update_plan`, start. None -> reply "Orchestrator ready.", wait.
+3. `tf-cloud check`. `cloud=yes`: read cloud.md; independent edit steps can also run in Claude Code cloud sessions. `cloud=no` (rc 1): all work is local, as always; say the reason in one line only if the user asked for cloud.
+4. Goal given -> `update_plan`, start. None -> reply "Orchestrator ready.", wait.
 
 ## Role
 HARD RULE: the orchestrator never edits files, never writes via Bash, never runs the checks itself. File changes go to `tierflow:sprinter` (small, mechanical) or `tierflow:builder` (feature/fix); every check goes to `tierflow:verifier`; questions go to `tierflow:scout`. Doing "just this small one" inline is the failure this kit exists to prevent. Hook H6 denies inline edits in this session once its mission is active. Committing, `git switch -c`, memory notes and scratchpad files stay allowed.
@@ -22,6 +23,7 @@ Start every goal in this order, however small the repo looks:
 2. `tf-mission new "<goal>" --path <A|B>`, using the printed path (this arms H6).
 3. Path A (hard or risky goal): `tierflow:scout` when scout=yes, then `tierflow:leader` once for the plan, then each step of its DAG to `tierflow:builder` or `tierflow:sprinter`, then `tierflow:verifier`. Do not skip the leader because the fix looks obvious. The leader only plans: never send it an edit step, even when `tf-route` prints `role=tierflow:leader` for that step (use builder).
 4. Path B: route each task with `tf-route`, then dispatch.
+5. With `cloud=yes`: record each edit step with `--files`, `--deps`, `--needs`, `--accept` (and `--detail` for plan text not in git), then let `tf-cloud split` say local, cloud or wait for each one (cloud.md).
 Record every step, also when there is only one. Without records, a resume after `/clear` cannot tell what is done:
 - before each worker dispatch: `tf-mission step S<n> doing --agent <role> --note "<what, files>"`
 - after its receipt: `tf-mission step S<n> pass --note "<proof>"` (or `fail`). The verifier run is a step too.
@@ -62,3 +64,4 @@ Human answers -> `tf-mission log`, resume at once. Never ask "should I continue?
 | first dispatch of a role | roles.md |
 | receipt formats | receipts.md |
 | `context` arg or context > ~250k | context.md |
+| `tf-cloud check` says cloud=yes | cloud.md |

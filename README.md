@@ -12,6 +12,7 @@ It works with your normal Claude account. There is nothing to configure.
 - `python3` 3.9 or newer on your `PATH`
 - macOS or Linux. Windows is not supported.
 - Claude Code only. It does not install in claude.ai or Cowork.
+- Optional, for [cloud steps](#cloud-steps-optional): a GitHub repository, `git`, the GitHub CLI `gh` (signed in), and a Claude plan with [cloud sessions](https://code.claude.com/docs/en/claude-code-on-the-web)
 
 ## Install
 
@@ -79,7 +80,7 @@ To get out of a mission, run `tf-mission status DONE` (see [Terminal commands](#
 
 It stores missions and logs in `~/.claude/tierflow`.
 
-With the default profile, tierflow's own tools make no network calls.
+With the default profile, tierflow's own tools make no network calls. Cloud steps are the exception: they start Claude Code cloud sessions and call GitHub, and only after you said yes for that mission (see [Cloud steps](#cloud-steps-optional)).
 
 ## Commands
 
@@ -88,6 +89,31 @@ With the default profile, tierflow's own tools make no network calls.
 | `/tierflow:run <goal>` | Plan, route, build and verify a goal |
 | `/tierflow:doctor` | Health check with suggested fixes |
 | `/tierflow:setup` | Optional: use an external API or 9router |
+
+## Cloud steps (optional)
+
+When cloud sessions work from your repository, tierflow splits a goal's steps between this machine and [Claude Code cloud sessions](https://code.claude.com/docs/en/claude-code-on-the-web). Without them, nothing changes: every step runs here, as before.
+
+How it decides, for each step that can start:
+
+| Stays here | Goes to the cloud |
+|---|---|
+| Needs Docker, services, e2e runs, a GPU or local data | An independent edit step with a known set of files |
+| Other steps wait on it (a cloud result needs a PR, a check and a merge first) | Nothing waits on it |
+| Small mechanical steps, checks and questions | Builder-sized work |
+| Its files, or the files of a local step it depends on, are not committed and pushed | Its files and its dependencies are on GitHub |
+
+Steps that would edit the same files never run at the same time. A cloud step gets one self-contained brief (plan details included, so an uncommitted plan folder is fine), works on a branch `tf/<mission>/<step>` and opens a draft PR. Back here, tierflow checks the PR merged onto your branch in a separate worktree, one at a time, runs the checks the cloud could not run, and merges only when you say yes.
+
+You are asked once per goal whether cloud steps may run. To change that:
+
+```bash
+tf-cloud mode on     # standing yes: do not ask
+tf-cloud mode off    # never use the cloud
+tf-cloud mode auto   # default: use it when it works, ask once per goal
+```
+
+`tf-cloud check` says whether it works here and why not. The usual reason is an unpushed branch: cloud sessions clone what is on GitHub, so push first. Parallel cloud sessions: `TF_CLOUD_MAX` (default 3).
 
 ## Optional: other model providers
 
@@ -105,7 +131,7 @@ tierflow never stores your key and never edits your Claude settings. It writes a
 
 ## Terminal commands (optional)
 
-Inside Claude Code, the `tf-*` tools work right after the plugin install. To use `tf-launch`, `tf-mission`, `tf-route` and `tf-setup` in your own terminal too, run the installer:
+Inside Claude Code, the `tf-*` tools work right after the plugin install. To use `tf-launch`, `tf-mission`, `tf-route`, `tf-setup` and `tf-cloud` in your own terminal too, run the installer:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/vahidkaargar/tierflow/main/install.sh | bash -s -- --yes
@@ -148,6 +174,7 @@ If you used the installer, run `~/.local/share/tierflow/install.sh --uninstall` 
 | A terminal `claude` shows a login screen on a gateway | Start it with `tf-launch` |
 | Auto mode blocks `tf-route` or agent starts | Run `tf-setup perms`, review the file it writes, then run it. Or leave auto mode |
 | "this mission belongs to another running session" | Leave it. Start your own with a new goal |
+| Cloud steps never start | Run `tf-cloud check`. Push your branch, install and sign in to `gh`, or check that your plan has cloud sessions |
 
 ## Known limits
 

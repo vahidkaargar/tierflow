@@ -14,7 +14,7 @@ TF_HOME="${TF_HOME:-$HOME/.local/share/tierflow}"
 TF_BIN="${TF_BIN:-$HOME/.local/bin}"
 TF_STATE="${TF_STATE:-$HOME/.claude/tierflow}"
 MKT="tierflow-kit"; PLUGIN="tierflow@$MKT"
-CMDS=(tf-route tf-setup tf-mission tf-launch)
+CMDS=(tf-route tf-setup tf-mission tf-launch tf-cloud)
 SCOPE=user; YES=0; DRY=0; HOOKS=1; MIGRATE=0; ACTION=install
 
 say(){ printf '[tierflow] %s\n' "$*"; }
@@ -65,6 +65,7 @@ do_doctor(){
   [ -x "$TF_BIN/tf-route" ] && "$TF_BIN/tf-route" --check || true
   [ -x "$TF_BIN/tf-setup" ] && "$TF_BIN/tf-setup" detect || true
   [ -x "$TF_BIN/tf-launch" ] && "$TF_BIN/tf-launch" --print || true
+  [ -x "$TF_BIN/tf-cloud" ] && "$TF_BIN/tf-cloud" check || true
   say "TIPS: terminal 'claude' with a gateway shows the login screen unless the token is set: use tf-launch."
   say "TIPS: auto mode may block tf-route/agent spawns or answer HTTP 400 on a gateway: Shift+Tab to leave auto mode, or run: tf-setup perms"
   say "TIPS: first run in a new folder asks 'trust this folder' and 'read outside working directories': answer yourself."
@@ -107,7 +108,7 @@ do_install(){
     say "manual: in Claude Code run: /plugin marketplace add $TF_HOME   then   /plugin install $PLUGIN"
   fi
   # 4. smoke test, no network
-  [ "$DRY" = 1 ] || { "$TF_BIN/tf-route" --help >/dev/null && "$TF_BIN/tf-mission" --help >/dev/null && "$TF_BIN/tf-setup" --help >/dev/null && "$TF_BIN/tf-launch" --help >/dev/null || warn "smoke test failed"; }
+  [ "$DRY" = 1 ] || { "$TF_BIN/tf-route" --help >/dev/null && "$TF_BIN/tf-mission" --help >/dev/null && "$TF_BIN/tf-setup" --help >/dev/null && "$TF_BIN/tf-launch" --help >/dev/null && "$TF_BIN/tf-cloud" --help >/dev/null || warn "smoke test failed"; }
   case ":$PATH:" in *":$TF_BIN:"*) ;; *) warn "$TF_BIN not on PATH. Add: export PATH=\"$TF_BIN:\$PATH\"";; esac
   say "done. Default profile = Claude models (no setup). Restart Claude Code, then /tierflow:run <goal>."
   say "Optional: /tierflow:setup to add an external API (e.g. openrouter.ai) or free 9router."

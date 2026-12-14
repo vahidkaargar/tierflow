@@ -295,4 +295,144 @@ if grep -l '^model: opus' "$A"/*.md >/dev/null; then echo "FAIL: an agent still 
 if grep -l '^omitClaudeMd: true' "$A"/*.md >/dev/null; then echo "FAIL: an agent still skips CLAUDE.md"; exit 1; fi; ok
 for r in scout leader builder; do has "$(grep '^tools:' "$A/$r.md")" "mcp__codebase-memory-mcp__search_graph" "$r has the code graph"; done
 has "$(grep '^tools:' "$A/builder.md")" "mcp__context7__query-docs" "builder has Context7"
+# cloud split: a local "GitHub" (bare repo behind a github.com URL), a fake cloud launcher and a fake gh
+C(){ python3 -I "$D/plugins/tierflow/bin/tf-cloud" "$@" 2>&1; }
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t GIT_CONFIG_GLOBAL="$TF_STATE/gitconfig"
+CL="$TF_STATE/cl"; mkdir -p "$CL"; B="$CL/bare.git"; W="$CL/app"
+git config --global url."$B".insteadOf https://github.com/acme/app.git
+git config --global init.defaultBranch main
+git init -q --bare "$B"; git init -q "$W"
+( cd "$W" && mkdir -p src tests && echo a > src/a.py && echo b > src/b.py && echo t > tests/t.py && printf '_plan/\n' > .gitignore \
+  && git add -A && git commit -qm init && git remote add origin https://github.com/acme/app.git && git push -qu origin main )
+printf '#!/bin/sh\nprintf "%%s\\n" "$@" > "%s/launch-args"\necho "Created cloud session."\necho "Session ID: session_01FAKE"\necho "View: https://claude.ai/code/session_01FAKE?from=cli"\n' "$CL" > "$CL/fake-claude"
+printf '#!/bin/sh\nexit 3\n' > "$CL/bad-claude"
+cat > "$CL/fake-gh" <<'GH'
+#!/bin/sh
+# fake gh api: PR lookup reads $CL/pr.json; merge merges the branch into main of the bare repo
+case "$*" in
+  *"/merge"*) b="$(cat "$CL/pr-branch")"; rm -rf "$CL/m"; git clone -q "$CL/bare.git" "$CL/m" && cd "$CL/m" \
+              && git merge -q --no-ff -m merge "origin/$b" && git push -q origin main && echo '{"merged":true}';;
+  "pr ready"*) echo "$*" > "$CL/ready-args";;
+  *"pulls?head="*) cat "$CL/pr.json" 2>/dev/null || echo '[]';;
+  *search/issues*) echo '{"items":[]}';;
+  *) echo '{}';;
+esac
+GH
+chmod +x "$CL/fake-claude" "$CL/bad-claude" "$CL/fake-gh"
+export CL TF_CLOUD_CMD="$CL/fake-claude" TF_GH="$CL/fake-gh"
+inW(){ ( cd "$W" && "$@" ); }
+
+# availability
+has "$(inW C check)" "cloud=yes mode=auto" "cloud available with a pushed GitHub branch"
+has "$(inW C check)" "repo=acme/app base=main" "check names repo and base"
+has "$(cd "$TF_STATE" && C check || true)" "not a git repository" "no repo: no cloud"
+( cd "$W" && echo x >> src/a.py && git commit -qam local )
+has "$(inW C check || true)" "not pushed: push first" "unpushed commits: no cloud"
+inW git push -q
+has "$(TF_CLOUD_CMD=/nonexistent/claude inW C check || true)" "not found" "no launcher: no cloud"
+has "$(CLAUDE_CODE_USE_BEDROCK=1 inW C check || true)" "claude.ai account" "third-party provider: no cloud"
+C mode off >/dev/null
+has "$(inW C check || true)" "cloud=no mode=off" "mode off"
+rc=0; inW C check >/dev/null || rc=$?; eq "$rc" "1" "check rc 1 when off"
+C mode auto >/dev/null
+
+# split rules
+MW(){ ( cd "$W" && python3 -I "$D/plugins/tierflow/bin/tf-mission" "$@" ); }
+mid="$(basename "$(MW new "build the api")" .json)"
+MW step S1 todo --agent tierflow:builder --note "api handler" --files src/a.py --accept "python3 -c 1" --detail "use plan section 2: handler returns 201" >/dev/null
+MW step S2 todo --agent tierflow:builder --note "b helper" --files src/b.py >/dev/null
+MW step S3 todo --agent tierflow:builder --note "e2e" --files tests/ --needs docker >/dev/null
+MW step S4 todo --agent tierflow:builder --note "uses api" --files src/c.py --deps S1 >/dev/null
+MW step S5 todo --agent tierflow:sprinter --note "typo" --files README.md >/dev/null
+MW step S6 todo --agent tierflow:verifier --note "check" >/dev/null
+MW step S7 todo --agent tierflow:builder --note "touches a too" --files src/ >/dev/null
+MW step S8 todo --agent tierflow:builder --note "plan file" --files _plan/x.md >/dev/null
+mkdir -p "$W/_plan"; echo p > "$W/_plan/x.md"
+out="$(inW C split)"
+has "$out" "ask=once" "auto mode asks once per mission"
+has "$out" "S1 local why=cloud not available" "no mission yes: local"
+MW cloud on >/dev/null
+out="$(inW C split)"
+has "$out" "S1 local why=other steps wait on it" "step others wait on stays local"
+has "$out" "S2 cloud why=independent" "independent step goes to cloud"
+has "$out" "S3 local why=needs docker" "machine needs stay local"
+has "$out" "S4 wait why=deps S1" "unmet deps wait"
+has "$out" "S5 local why=small step" "sprinter stays local"
+has "$out" "S6 local why=read-only or checking role" "verifier stays local"
+has "$out" "S7 wait why=files overlap" "overlapping write set waits"
+has "$out" "S8 local why=files not in git" "files git lacks stay local"
+has "$(TF_CLOUD_MAX=0 inW C split)" "S2 local why=cloud slots full" "cloud full falls back to local"
+MW step S3 todo --where cloud >/dev/null
+has "$(inW C split)" "S3 cloud" "where=cloud overrides needs"
+MW step S3 todo --where local >/dev/null
+has "$(inW C split)" "S3 local why=marked local" "where=local"
+
+# brief and dispatch
+b="$(inW C brief S1)"
+has "$b" "use plan section 2" "brief carries plan detail"
+has "$b" "Edit only these paths: src/a.py" "brief names the write set"
+has "$b" "Acceptance, run before you push" "brief carries acceptance"
+has "$b" "TF-STEP: $mid/S1" "brief carries the step marker"
+has "$b" "branch tf/$mid/S1" "brief names the branch"
+has "$b" "Never merge it" "brief forbids merge"
+rc=0; inW C dispatch S1 >/dev/null 2>&1 || rc=$?; eq "$rc" "3" "dispatch refuses a local step"
+has "$(inW C dispatch S2 --dry-run)" "fake-claude <brief>" "dry run shows the launcher"
+[ ! -f "$CL/launch-args" ] && ok || { echo "FAIL: dry run launched"; exit 1; }
+MW cloud off >/dev/null
+rc=0; inW C dispatch S2 >/dev/null 2>&1 || rc=$?; eq "$rc" "3" "no dispatch without the user's yes"
+MW cloud on >/dev/null
+rc=0; TF_CLOUD_CMD="$CL/bad-claude" inW C dispatch S2 >/dev/null 2>&1 || rc=$?; eq "$rc" "4" "failed launch rc 4"
+has "$(MW show)" "S2: todo" "failed launch leaves the step to run locally"
+has "$(inW C dispatch S2)" "S2 cloud session=session_01FAKE" "dispatch records the session"
+has "$(cat "$CL/launch-args")" "TF-STEP: $mid/S2" "launcher got the brief"
+has "$(MW show)" "S2: doing" "dispatched step is doing"
+has "$(MW show)" "where=cloud" "dispatched step is a cloud step"
+has "$(inW C split)" "S7 wait why=files overlap work in flight" "cloud step locks its files"
+
+# the cloud session pushes a branch and opens a PR
+( rm -rf "$CL/cs" && git clone -q "$B" "$CL/cs" && cd "$CL/cs" && git switch -qc "tf/$mid/S2" && echo b2 > src/b.py \
+  && git commit -qam S2 && git push -q origin "tf/$mid/S2" )
+has "$(inW C poll)" "S2 cloud running (no PR yet)" "poll before the PR"
+printf '[{"number":7,"html_url":"https://github.com/acme/app/pull/7","state":"open","merged_at":null,"head":{"ref":"tf/%s/S2"},"body":"STEP: S2 | RESULT: done"}]' "$mid" > "$CL/pr.json"
+echo "tf/$mid/S2" > "$CL/pr-branch"
+has "$(inW C poll)" "result=done" "poll reads the PR receipt"
+has "$(MW show)" "S2: done" "PR marks the step done"
+rc=0; inW C land S2 >/dev/null 2>&1 || rc=$?; eq "$rc" "3" "no landing before a local verify"
+has "$(inW C stage S2)" "staged S2" "stage makes a worktree"
+eq "$(cat "$TF_STATE/worktrees/$mid-S2/src/b.py")" "b2" "worktree holds the merged result"
+MW step S9 done --agent tierflow:builder --branch x >/dev/null
+mkdir -p "$TF_STATE/worktrees/$mid-S9"
+rc=0; inW C stage S2 >/dev/null 2>&1 || rc=$?; eq "$rc" "3" "one staged step at a time"
+rmdir "$TF_STATE/worktrees/$mid-S9"; MW step S9 pass >/dev/null
+MW step S2 done --verify pass --note "verifier PASS" >/dev/null
+has "$(inW C land S2)" "landed S2" "land merges and pulls"
+has "$(cat "$CL/ready-args")" "pr ready 7 --repo acme/app" "land takes the PR out of draft first"
+eq "$(cat "$W/src/b.py")" "b2" "this checkout has the cloud change"
+has "$(MW show)" "S2: pass" "landed step passes"
+[ ! -d "$TF_STATE/worktrees/$mid-S2" ] && ok || { echo "FAIL: worktree left behind"; exit 1; }
+MW step S1 pass >/dev/null
+has "$(inW C split)" "S4 cloud" "passed dep unlocks the next step"
+# a PR closed without merging fails the step, so the split offers it again
+MW step S4 doing --where cloud --branch "tf/$mid/S4" --cloud-session session_01OLD --attempt 1 >/dev/null
+printf '[{"number":8,"html_url":"https://github.com/acme/app/pull/8","state":"closed","merged_at":null,"head":{"ref":"tf/%s/S4"},"body":""}]' "$mid" > "$CL/pr.json"
+inW C poll >/dev/null
+has "$(MW show)" "S4: fail" "closed PR fails the step"
+has "$(inW C split)" "S4 cloud" "failed step can start again"
+inW C dispatch S4 >/dev/null
+has "$(MW show)" "branch=tf/$mid/S4-r2" "a retry gets a new branch"
+has "$(cat "$CL/launch-args")" "tf/$mid/S4-r2" "the retry brief names the new branch"
+case "$(MW show)" in *"pull/8"*) echo "FAIL: retry kept the closed PR"; exit 1;; *) ok;; esac
+MW status DONE >/dev/null
+
+# the orchestrator may run tf-cloud during its mission; tf-mission keeps old steps readable
+MW new "hook check" >/dev/null
+out="$(printf '{"session_id":"s1","cwd":"%s","tool_name":"Bash","tool_input":{"command":"tf-cloud land S2"}}' "$W" | python3 -I "$H" pre-tool 2>&1)"
+eq "$out" "" "H6 allows tf-cloud"
+out="$(printf '{"session_id":"s1","cwd":"%s","tool_name":"Bash","tool_input":{"command":"tf-cloud land S2; rm -rf x"}}' "$W" | python3 -I "$H" pre-tool 2>&1)"
+has "$out" '"deny"' "H6 still denies a chained write"
+MW status DONE >/dev/null
+has "$(cat "$D/plugins/tierflow/skills/run/SKILL.md")" "tf-cloud check" "orchestrator checks for cloud"
+has "$(S perms)" "Bash(tf-cloud split:*)" "perms allow read-only tf-cloud"
+case "$(S perms)" in *"tf-cloud dispatch"*|*"tf-cloud:*"*) echo "FAIL: perms must not pre-allow dispatch/land"; exit 1;; *) ok;; esac
+unset GIT_CONFIG_GLOBAL TF_CLOUD_CMD TF_GH
 echo "all $n checks passed"

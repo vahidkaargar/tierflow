@@ -247,6 +247,8 @@ def cmd_perms(_):
         home = os.path.dirname(home)
     rules = {"permissions": {"allow": [
         "Bash(tf-route:*)", "Bash(tf-mission:*)", "Bash(tf-setup show)", "Bash(tf-setup detect)",
+        # read-only tf-cloud commands only: dispatch, stage, land and nudge still ask
+        "Bash(tf-cloud check)", "Bash(tf-cloud split:*)", "Bash(tf-cloud brief:*)", "Bash(tf-cloud poll:*)",
         f"Read(/{home}/**)",  # two slashes: Claude Code reads "/x" as relative to the settings file
         "Agent(tierflow:scout)", "Agent(tierflow:sprinter)", "Agent(tierflow:builder)",
         "Agent(tierflow:verifier)", "Agent(tierflow:leader)"]}}
