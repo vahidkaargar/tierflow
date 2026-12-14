@@ -99,10 +99,10 @@ def write_like(cmd, git=GIT_ALL, exempt=scratch_path):
 
 
 def tf_command(cmd):
-    """A single tf-mission, tf-route, tf-cloud, tf-bridge or tf-coord call. Its quoted text may mention 'git push' without running it."""
+    """A single tf-mission, tf-route, tf-cloud, tf-bridge, tf-coord or tf-budget call. Its quoted text may mention 'git push' without running it."""
     bare = re.sub(r"'[^']*'|\"[^\"$`\\]*\"", "Q", cmd).strip()
     # A bare backslash or # can make the shell read the quotes differently from this check.
-    return bare.startswith(("tf-mission ", "tf-route ", "tf-cloud ", "tf-bridge ", "tf-coord ")) and not re.search(r"[;&|<>`$\\#\n]", bare)
+    return bare.startswith(("tf-mission ", "tf-route ", "tf-cloud ", "tf-bridge ", "tf-coord ", "tf-budget ")) and not re.search(r"[;&|<>`$\\#\n]", bare)
 
 
 def h1(inp, m):

@@ -183,6 +183,21 @@ The leader replies with one line per lead: `<id> <pick|ok> [note]`, where `ok` t
 
 **Sending leads is optional.** If the coordinator session has a tool that messages the leader's chat, it sends each flushed batch there. Otherwise batches go to `.tierflow/outbox.md` and the leader asks for them ("leads?" -> `tf-coord pull`). See [the leader guide](plugins/tierflow/skills/coord/leader.md).
 
+## Session budget policy (1.5, on by default)
+
+Every new session or subagent loads a large fixed context (system prompt, plugins, MCP tools, skills, CLAUDE.md) before it does anything. `tf-budget` keeps that cost down. The policy lives in `~/.claude/tierflow/budget.json`; `tf-budget off` switches it off.
+
+| Command | What it does |
+|---|---|
+| `tf-budget check session [--parallel] [--free N]` | `REUSE` (rc 0): send the work to a running session. `SPAWN` (rc 10) only for parallel work with no free session |
+| `tf-budget check subagent [--read-heavy] [--result-lines N]` | `ALLOW model=haiku` (rc 0) for big read-heavy work with a result of 30 lines or fewer; otherwise `INLINE` (rc 11) |
+| `tf-budget batch` | stdin items, grouped by `key:` or `key/`; one line per session, a chain in a row (6 items max) |
+| `tf-budget lean [--args] [--keep p1,p2]` | flags for a lean start: no MCP servers, no skills or slash commands, every plugin off except `--keep` |
+| `tf-launch --lean` | starts `claude` with those flags |
+| `tf-budget record before` or `after`, `tf-budget report` | logs a start's token count from `claude -p ... --output-format json`, and prints the saving |
+
+Measured once in a repository with its own CLAUDE.md, `claude -p "ok"` on Haiku: 50,904 input tokens (cache creation 37,139 + cache read 13,763 + 2) normally, 35,235 lean: 15,669 fewer (31%), and the call cost fell from $0.0076 to $0.0037. An interactive session with many plugins and MCP servers starts higher, so it saves more. The coordinator, bridge and run skills read the policy before they start a session or a subagent.
+
 ## Optional: other model providers
 
 Run `/tierflow:setup`. You do not need this with a normal Claude account.
@@ -199,7 +214,7 @@ tierflow never stores your key and never edits your Claude settings. It writes a
 
 ## Terminal commands (optional)
 
-Inside Claude Code, the `tf-*` tools work right after the plugin install. To use `tf-launch`, `tf-mission`, `tf-route`, `tf-setup`, `tf-cloud`, `tf-bridge` and `tf-coord` in your own terminal too, run the installer:
+Inside Claude Code, the `tf-*` tools work right after the plugin install. To use `tf-launch`, `tf-mission`, `tf-route`, `tf-setup`, `tf-cloud`, `tf-bridge`, `tf-coord` and `tf-budget` in your own terminal too, run the installer:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/vahidkaargar/tierflow/main/install.sh | bash -s -- --yes
