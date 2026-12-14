@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+"""tf-coord: coordinator mode. The coordinator session runs the work and asks the leader only for leads. Stdlib only.
+
+Roles: LEADER (a remote orchestrator such as Claude Duet) only decides. COORDINATOR (this session, on Sonnet)
+starts, retries, routes and orders work by rule and escalates the rest. WORKERS (subagents, cloud sessions,
+other Claude Code sessions) do the work.
+
+Usage:
+  tf-coord rules [init|show]          print the rules (init writes the default rules file)
+  tf-coord decide <kind> [text] [--attempt N]   SELF (rc 0) or LEAD (rc 10): may the coordinator decide this itself?
+  tf-coord did <kind> "<what>"        log a decision the coordinator made itself (one line)
+  tf-coord lead --kind K --ctx "..." --opt "A" --opt "B" [--rec N] [--due T] [--impact "..."]
+                [--detail "..." | --detail-file F] [--urgent]
+                                      queue a lead; prints its id, or "dup <id>" for a repeat
+  tf-coord show <id>                  the lead's compact block
+  tf-coord flush [--force]            the batch due for the leader now (printed and saved to the outbox),
+                                      or "WAIT <n>m" when the ping cap holds it back
+  tf-coord pull                       every unanswered lead, compact, for a leader that pulls
+  tf-coord answer "<id> <pick> [note]"   record the leader's one-line reply (several: one per line or ';')
+  tf-coord digest                     status in report_lines lines: work state, open leads, own decisions
+  tf-coord tail [-n N]                cap a worker's report or output from stdin: last N lines, each short
+
+Data lives in <repo>/.tierflow/ (a .gitignore inside keeps it out of git): coord-rules.json, leads.json,
+leads/<id>.md (full detail, never sent), outbox.md (batches for a leader that pulls), decisions.log.
+Env: TF_COORD_DIR (data folder), TF_STATE. Exit: 0 ok, 3 nothing due, 6 bad input, 10 lead needed.
+"""
+import argparse
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+KIND_RE = re.compile(r"^[a-z][a-z0-9-]{0,23}$")
+ID_RE = re.compile(r"^L\d{1,5}$")
+# The leader decides these, whatever the rules file says.
+ALWAYS_LEAD = ("deploy", "spec", "security", "gate-conflict")
+# Words that make any decision a lead: work near release, secrets or money is never routine.
+LEAD_WORDS = re.compile(r"(?i)\b(deploy\w*|release|production|prod|rollout|secret\w*|credential\w*|security|"
+                        r"vulnerab\w*|auth\w*|spec(?:ification)?|migrat\w* (?:the )?(?:prod|live) \w+|billing|payment\w*)\b")
+DEFAULT_RULES = {
+    "self": ["start", "retry", "route", "merge-order", "merge", "label", "rebase", "nudge", "requeue"],
+    "lead": ["deploy", "spec", "security", "gate-conflict", "gate-fail", "scope", "other"],
+    "ping_min": 30,        # at most one batch to the leader per this many minutes (urgent leads skip the wait)
+    "batch_max": 5,        # leads per batch; the rest wait for the next one
+    "dedup_hours": 24,     # the same lead (kind and context) inside this window is not queued again
+    "retry_max": 2,        # retries the coordinator may start itself before a failure becomes a lead
+    "report_lines": 5,     # digest length
+    "tail": 40,            # lines kept by tf-coord tail
+    "width": 160,          # characters per line sent to the leader
+}
+MAX_BLOCK_LINES, MAX_BLOCK_CHARS = 6, 1600  # about 400 tokens
+
+
+def _load(name, file):
+    loader = importlib.machinery.SourceFileLoader(name, os.path.join(HERE, file))
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+TFM = _load("tf_mission", "tf-mission")
+
+
+def short(text, n=160):
+    text = TFM.red(text, 2000)
+    return text if len(text) <= n else text[: n - 1] + "~"
+
+
+def die(msg, rc=6):
+    print("tf-coord: " + msg, file=sys.stderr)
+    sys.exit(rc)
+
+
+def home():
+    d = os.environ.get("TF_COORD_DIR")
+    if not d:
+        try:
+            top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=10)
+            root = top.stdout.strip() if top.returncode == 0 and top.stdout.strip() else os.getcwd()
+        except (OSError, subprocess.SubprocessError):
+            root = os.getcwd()
+        d = os.path.join(root, ".tierflow")
+    os.makedirs(os.path.join(d, "leads"), exist_ok=True)
+    gi = os.path.join(d, ".gitignore")
+    if not os.path.exists(gi):
+        with open(gi, "w", encoding="utf-8") as f:
+            f.write("*\n")
+    return d
+
+
+def rjson(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def wjson(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1)
+    os.replace(tmp, path)
+
+
+def rules(d):
+    r = dict(DEFAULT_RULES)
+    user = rjson(os.path.join(d, "coord-rules.json"), {})
+    if isinstance(user, dict):
+        for k, v in user.items():
+            if k in ("self", "lead") and isinstance(v, list):
+                r[k] = [x for x in v if isinstance(x, str) and KIND_RE.match(x)]
+            elif k in DEFAULT_RULES and isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+                r[k] = v
+    r["self"] = [k for k in r["self"] if k not in ALWAYS_LEAD]  # a rules file cannot hand these down
+    return r
+
+
+def decide(r, kind, text="", attempt=0):
+    if kind == "retry" and attempt > r["retry_max"]:
+        return "LEAD"
+    if kind in ALWAYS_LEAD or kind in r["lead"] or kind not in r["self"]:
+        return "LEAD"
+    return "LEAD" if LEAD_WORDS.search(text or "") else "SELF"
+
+
+def now():
+    return time.time()
+
+
+def leads_db(d):
+    db = rjson(os.path.join(d, "leads.json"), {})
+    if not isinstance(db, dict):
+        db = {}
+    db.setdefault("next", 1)
+    db.setdefault("leads", {})
+    db.setdefault("last_flush", 0)
+    return db
+
+
+def hhmm(t):
+    return time.strftime("%H:%M", time.localtime(t))
+
+
+def block(lead, width):
+    """The compact block the leader sees. Six lines at most, about 400 tokens at most."""
+    opts = " ".join(f"{i}) {o}{'*' if i == lead.get('rec') else ''}" for i, o in enumerate(lead["opts"], 1))
+    head = f"{lead['id']}|{lead['kind']}"
+    if lead.get("due"):
+        head += f"|due {lead['due']}"
+    if lead.get("impact"):
+        head += f"|{lead['impact']}"
+    lines = [short(head, width)] + [short(x, width) for x in lead["ctx"]] + [short(opts, width)]
+    lines.append(f"ref .tierflow/leads/{lead['id']}.md")
+    text = "\n".join(lines[:MAX_BLOCK_LINES])
+    return text[:MAX_BLOCK_CHARS]
+
+
+def key(kind, ctx):
+    norm = re.sub(r"\d{1,2}:\d{2}|\s+", " ", " ".join(ctx).lower()).strip()
+    return hashlib.sha256(f"{kind}|{norm}".encode()).hexdigest()[:16]
+
+
+def cmd_lead(d, r, a):
+    if not KIND_RE.match(a.kind):
+        die("--kind: lower-case word, like gate-fail")
+    ctx = [x for x in (a.ctx or "").split("\n") if x.strip()][:2]
+    if not ctx:
+        die("--ctx needed (one or two lines)")
+    opts = [short(o, 60) for o in (a.opt or []) if o.strip()][:4]
+    if len(opts) < 1:
+        die("at least one --opt")
+    rec = a.rec if a.rec is not None else 1
+    if not 1 <= rec <= len(opts):
+        die("--rec must name one of the options (1..%d)" % len(opts))
+    for v, name in ((a.due, "--due"), (a.impact, "--impact")):
+        if v and len(v) > 80:
+            die(f"{name}: 80 characters max")
+    db = leads_db(d)
+    k = key(a.kind, ctx)
+    for lead in db["leads"].values():
+        if lead["key"] == k and (lead["state"] == "open" or now() - lead["at"] < r["dedup_hours"] * 3600):
+            lead["seen"] = lead.get("seen", 1) + 1
+            wjson(os.path.join(d, "leads.json"), db)
+            print(f"dup {lead['id']}")
+            return 0
+    lid = f"L{db['next']}"
+    db["next"] += 1
+    lead = {"id": lid, "kind": a.kind, "ctx": [short(x, r["width"]) for x in ctx], "opts": opts, "rec": rec,
+            "due": short(a.due, 40) if a.due else "", "impact": short(a.impact, 60) if a.impact else "",
+            "urgent": bool(a.urgent), "state": "open", "sent": 0, "at": now(), "key": k}
+    detail = a.detail or ""
+    if a.detail_file:
+        try:
+            with open(a.detail_file, encoding="utf-8", errors="replace") as f:
+                detail = f.read(200000)
+        except OSError:
+            die("cannot read --detail-file")
+    for pat, rep in TFM.REDACT:  # the detail stays local, but secrets never belong in it
+        detail = pat.sub(rep, detail)
+    with open(os.path.join(d, "leads", lid + ".md"), "w", encoding="utf-8") as f:
+        f.write(f"# {lid} {a.kind}\n\n" + "\n".join(lead["ctx"]) + "\n\nOptions:\n"
+                + "\n".join(f"{i}. {o}{' (recommended)' if i == rec else ''}" for i, o in enumerate(opts, 1))
+                + ("\n\nDetail:\n" + detail if detail else "") + "\n")
+    db["leads"][lid] = lead
+    wjson(os.path.join(d, "leads.json"), db)
+    print(lid)
+    return 0
+
+
+def batch_text(leads, width):
+    head = f"LEADS {len(leads)} | reply one line each: <id> <pick|ok> [note]  (* = recommended, ok = take it)"
+    return "\n".join([head] + [block(x, width) for x in leads])
+
+
+def cmd_flush(d, r, force):
+    db = leads_db(d)
+    pend = sorted((x for x in db["leads"].values() if x["state"] == "open" and not x["sent"]),
+                  key=lambda x: (not x["urgent"], x["at"]))
+    if not pend:
+        print("none")
+        return 3
+    wait = r["ping_min"] * 60 - (now() - db["last_flush"])
+    if wait > 0 and not force and not any(x["urgent"] for x in pend):
+        print(f"WAIT {int(wait // 60) + 1}m ({len(pend)} queued)")
+        return 3
+    take = pend[: max(1, r["batch_max"])]
+    text = batch_text(take, r["width"])
+    t = now()
+    for x in take:
+        x["sent"] = t
+    db["last_flush"] = t
+    wjson(os.path.join(d, "leads.json"), db)
+    with open(os.path.join(d, "outbox.md"), "a", encoding="utf-8") as f:
+        f.write(f"\n## {time.strftime('%Y-%m-%d %H:%M', time.localtime(t))}\n{text}\n")
+    print(text)
+    return 0
+
+
+def cmd_pull(d, r):
+    db = leads_db(d)
+    open_ = sorted((x for x in db["leads"].values() if x["state"] == "open"), key=lambda x: x["at"])
+    if not open_:
+        print("LEADS 0")
+        return 0
+    take = open_[: max(1, r["batch_max"])]
+    t = now()
+    for x in take:
+        x["sent"] = x["sent"] or t
+    wjson(os.path.join(d, "leads.json"), db)
+    text = batch_text(take, r["width"])
+    if len(open_) > len(take):
+        text += f"\n+{len(open_) - len(take)} more"
+    print(text)
+    return 0
+
+
+def cmd_answer(d, text):
+    db = leads_db(d)
+    out, rc = [], 0
+    for line in re.split(r"[;\n]", text):
+        parts = line.strip().split(None, 2)
+        if not parts:
+            continue
+        lid = parts[0].upper()
+        if not ID_RE.match(lid) or lid not in db["leads"] or len(parts) < 2:
+            out.append(f"BAD {short(line, 40)} (want: <id> <pick|ok> [note])")
+            rc = 6
+            continue
+        lead = db["leads"][lid]
+        pick = parts[1].lower()
+        if pick == "ok":
+            pick = str(lead["rec"])
+        if pick.isdigit() and not 1 <= int(pick) <= len(lead["opts"]):
+            out.append(f"BAD {lid}: no option {pick}")
+            rc = 6
+            continue
+        note = short(parts[2], 200) if len(parts) > 2 else ""
+        lead.update(state="answered", pick=pick, note=note, answered=now())
+        chosen = lead["opts"][int(pick) - 1] if pick.isdigit() else pick
+        with open(os.path.join(d, "leads", lid + ".md"), "a", encoding="utf-8") as f:
+            f.write(f"\nLeader: {pick} ({chosen}){' - ' + note if note else ''}\n")
+        out.append(f"OK {lid} -> {short(chosen, 60)}{' | ' + note if note else ''}")
+    wjson(os.path.join(d, "leads.json"), db)
+    print("\n".join(out) or "nothing to record")
+    return rc
+
+
+def cmd_did(d, kind, what):
+    if not KIND_RE.match(kind):
+        die("kind: lower-case word")
+    with open(os.path.join(d, "decisions.log"), "a", encoding="utf-8") as f:
+        f.write(f"{time.strftime('%Y-%m-%d %H:%M')} {kind} {short(what, 160)}\n")
+    print("logged")
+    return 0
+
+
+def cmd_digest(d, r):
+    n = max(2, r["report_lines"])
+    lines = []
+    try:
+        br = _load("tf_bridge", "tf-bridge")
+        owner, name = br.where_repo(None)
+        prs, problem = br.open_prs(owner, name)
+        lines = br.report_lines(None, prs, problem)
+    except Exception as e:  # the digest still reports leads when work state cannot be read
+        lines = ["WORK unknown: " + short(e, 60)]
+    db = leads_db(d)
+    opn = [x for x in db["leads"].values() if x["state"] == "open"]
+    unsent = sum(1 for x in opn if not x["sent"])
+    try:
+        with open(os.path.join(d, "decisions.log"), encoding="utf-8") as f:
+            did = sum(1 for _ in f)
+    except OSError:
+        did = 0
+    tail = f"LEADS open {len(opn)} (unsent {unsent}) | self-decided {did}"
+    print("\n".join(lines[: n - 1] + [tail]))
+    return 0
+
+
+def cmd_tail(r, n):
+    n = max(1, min(n or r["tail"], 200))
+    data = sys.stdin.read().splitlines()
+    for line in data[-n:]:
+        print(short(line, r["width"]) if line.strip() else "")
+    if len(data) > n:
+        print(f"[{len(data) - n} earlier lines cut]")
+    return 0
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="tf-coord", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    s = sp.add_parser("rules")
+    s.add_argument("what", nargs="?", default="show", choices=("show", "init"))
+    s = sp.add_parser("decide")
+    s.add_argument("kind")
+    s.add_argument("text", nargs="?", default="")
+    s.add_argument("--attempt", type=int, default=0)
+    s = sp.add_parser("did")
+    s.add_argument("kind")
+    s.add_argument("what")
+    s = sp.add_parser("lead")
+    s.add_argument("--kind", required=True)
+    s.add_argument("--ctx", required=True)
+    s.add_argument("--opt", action="append")
+    s.add_argument("--rec", type=int)
+    s.add_argument("--due", default="")
+    s.add_argument("--impact", default="")
+    s.add_argument("--detail", default="")
+    s.add_argument("--detail-file", default="")
+    s.add_argument("--urgent", action="store_true")
+    s = sp.add_parser("show")
+    s.add_argument("id")
+    s = sp.add_parser("flush")
+    s.add_argument("--force", action="store_true")
+    sp.add_parser("pull")
+    s = sp.add_parser("answer")
+    s.add_argument("text")
+    sp.add_parser("digest")
+    s = sp.add_parser("tail")
+    s.add_argument("-n", type=int, default=0)
+    a = ap.parse_args(argv)
+    d = home()
+    r = rules(d)
+    if a.cmd == "rules":
+        if a.what == "init":
+            path = os.path.join(d, "coord-rules.json")
+            if os.path.exists(path):
+                print("rules file exists: " + path)
+            else:
+                wjson(path, DEFAULT_RULES)
+                print("wrote " + path)
+        print(f"self: {','.join(r['self'])}\nlead: {','.join(sorted(set(r['lead']) | set(ALWAYS_LEAD)))} + unknown kinds"
+              f"\nping_min={r['ping_min']} batch_max={r['batch_max']} dedup_hours={r['dedup_hours']}"
+              f" retry_max={r['retry_max']} report_lines={r['report_lines']} tail={r['tail']}")
+        return 0
+    if a.cmd == "decide":
+        if not KIND_RE.match(a.kind):
+            die("kind: lower-case word")
+        v = decide(r, a.kind, a.text, a.attempt)
+        print(v)
+        return 0 if v == "SELF" else 10
+    if a.cmd == "did":
+        return cmd_did(d, a.kind, a.what)
+    if a.cmd == "lead":
+        return cmd_lead(d, r, a)
+    if a.cmd == "show":
+        lid = a.id.upper()
+        db = leads_db(d)
+        if not ID_RE.match(lid) or lid not in db["leads"]:
+            die("no such lead")
+        print(block(db["leads"][lid], r["width"]))
+        return 0
+    if a.cmd == "flush":
+        return cmd_flush(d, r, a.force)
+    if a.cmd == "pull":
+        return cmd_pull(d, r)
+    if a.cmd == "answer":
+        return cmd_answer(d, a.text)
+    if a.cmd == "digest":
+        return cmd_digest(d, r)
+    return cmd_tail(r, a.n)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

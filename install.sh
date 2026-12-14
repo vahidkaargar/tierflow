@@ -14,7 +14,7 @@ TF_HOME="${TF_HOME:-$HOME/.local/share/tierflow}"
 TF_BIN="${TF_BIN:-$HOME/.local/bin}"
 TF_STATE="${TF_STATE:-$HOME/.claude/tierflow}"
 MKT="tierflow-kit"; PLUGIN="tierflow@$MKT"
-CMDS=(tf-route tf-setup tf-mission tf-launch tf-cloud tf-bridge)
+CMDS=(tf-route tf-setup tf-mission tf-launch tf-cloud tf-bridge tf-coord)
 SCOPE=user; YES=0; DRY=0; HOOKS=1; MIGRATE=0; ACTION=install
 
 say(){ printf '[tierflow] %s\n' "$*"; }
