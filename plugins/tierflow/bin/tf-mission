@@ -8,7 +8,7 @@ Usage:
   tf-mission step <id> <todo|doing|done|pass|fail|blocked> [--agent a] [--note "..."] [--project P]
              [--files "a.py,src/x/"] [--deps "S1,S2"] [--needs "docker,services"] [--accept "cmd"]
              [--detail "plan text a cloud worker needs"] [--where auto|local|cloud] [--verify pass|fail]
-             [--cloud-session ID] [--branch B] [--pr URL] [--merged yes] [--attempt N]
+             [--cloud-session ID] [--branch B] [--pr URL] [--merged yes] [--attempt N] [--worker-verified yes|no]
              The extra fields feed tf-cloud (local/cloud split). Given fields replace old ones; others stay.
   tf-mission backlog "<what>" --owner O --prio P1|P2|P3 --next "<exact step>" [--why W] [--deps D] [--project P]
   tf-mission status IN_PROGRESS|DONE|BLOCKED [--project P]     IN_PROGRESS reopens a BLOCKED mission
@@ -43,7 +43,7 @@ STEPS = ("todo", "doing", "done", "pass", "fail", "blocked")
 FIELDS = {"files": ("files", 600), "deps": ("deps", 200), "needs": ("needs", 200), "accept": ("accept", 600),
           "detail": ("detail", 4000), "where": ("where", 8), "verify": ("verify", 8),
           "cloud_session": ("session", 120), "branch": ("branch", 200), "pr": ("pr", 300), "merged": ("merged", 8),
-          "attempt": ("attempt", 4)}
+          "attempt": ("attempt", 4), "worker_verified": ("wverified", 4)}
 
 
 def now():
@@ -150,7 +150,7 @@ def render(m):
 
 def extra(v):
     """The split fields of a step, for the markdown view. The long detail is left to --json."""
-    keys = ("where", "files", "deps", "needs", "accept", "verify", "session", "branch", "pr", "merged")
+    keys = ("where", "files", "deps", "needs", "accept", "verify", "wverified", "session", "branch", "pr", "merged")
     parts = [f"{k}={v[k]}" for k in keys if v.get(k)]
     return f" [{'; '.join(parts)}]" if parts else ""
 
@@ -192,7 +192,7 @@ def main(argv):
             s.add_argument("--agent", default="")
             s.add_argument("--note", default="")
             for f in FIELDS:
-                choices = {"where": ("auto", "local", "cloud"), "verify": ("pass", "fail", ""), "merged": ("yes", "")}.get(f)
+                choices = {"where": ("auto", "local", "cloud"), "verify": ("pass", "fail", ""), "merged": ("yes", ""), "worker_verified": ("yes", "no", "")}.get(f)
                 s.add_argument("--" + f.replace("_", "-"), dest=f, choices=choices)
         if n == "show":
             s.add_argument("--json", action="store_true")

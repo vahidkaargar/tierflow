@@ -13,11 +13,14 @@ Usage:
   tf-cloud land <id>             after verifier PASS and the user's yes: merge the PR, update this checkout
   tf-cloud unstage <id>          remove the step's worktree
   tf-cloud nudge <id> "<msg>"    send a follow-up to the step's cloud session (for example: rebase)
+  tf-cloud verified <id|#PR> [yes|no]   the worker that ran the checks marks the PR (label tf:verified) and
+                                 the step (worker-verified), so tf-bridge can report it
 
 Only steps with a write set (--files) and no machine needs go to the cloud. Merges are serial: one staged
 step at a time, verified here on the merged result, merged only on the user's yes.
 Env: TF_CLOUD_CMD (launcher, default "claude --cloud"), TF_GH (default gh), TF_CLOUD_MAX (parallel cloud
-sessions, default 3), TF_LOCAL_MAX (parallel local workers, default 5), TF_STATE.
+sessions, default 3), TF_LOCAL_MAX (parallel local workers, default 5), TF_CLOUD_LEAN (default 1: briefs ask
+for targeted tests, tailed output, a short PR body and no PR watching; 0 drops those lines), TF_STATE.
 Exit: 0 ok, 1 cloud not available, 2 no mission, 3 step not eligible, 4 launch or GitHub call failed,
 5 merged but this checkout was not updated, 6 bad input.
 """
@@ -36,6 +39,8 @@ EDIT_ROLES = ("", "tierflow:builder", "tierflow:sprinter")
 SESSION_RE = re.compile(r"\b((?:session|cse)_[A-Za-z0-9]+)\b")
 URL_RE = re.compile(r"https://claude\.ai/code/[^\s\"']+")
 GITHUB_RE = re.compile(r"github\.com[:/]([\w.-]+)/([\w.-]+?)(?:\.git)?/?$")
+VERIFIED_LABEL = "tf:verified"
+WVER_RE = re.compile(r"(?im)^\s*WORKER-VERIFIED:\s*(yes|no)\b")
 PROVIDERS = ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
 
 
@@ -261,6 +266,11 @@ def brief(m, sid, base, attempt=None):
     ]
     if s.get("accept"):
         lines.append(f"Acceptance, run before you push and report each rc: {s['accept']}")
+    if os.environ.get("TF_CLOUD_LEAN", "1") != "0":
+        lines += [
+            "Lean run: read only the files you need. Run only the tests for these paths, never the full suite.",
+            "Pipe long output through tail -n 40. Keep the pull request body to the keys below (15 lines max).",
+        ]
     lines += [
         "If a check needs Docker, services or hardware you do not have, do not fake it: list it under ASSUMED.",
         f"Git: start from branch {base}. Work on branch {branch} (if your environment requires another",
@@ -273,9 +283,22 @@ def brief(m, sid, base, attempt=None):
         "VERIFIED: <what raw output proves>",
         "ASSUMED: <not proven>",
         "OPEN: <follow-ups or none>",
+        "WORKER-VERIFIED: yes|no  (yes only when every acceptance command passed here with rc=0)",
         f"TF-STEP: {mid}/{sid}",
+        f"If WORKER-VERIFIED is yes and gh works here, also add the label {VERIFIED_LABEL} to the pull request.",
     ]
+    if os.environ.get("TF_CLOUD_LEAN", "1") != "0":
+        lines.append("Once the draft pull request is open, stop and end the session: do not watch the PR, CI or reviews.")
     return "\n".join(lines)
+
+
+def worker_verified(pr):
+    """'yes' or 'no' from the PR's label or its WORKER-VERIFIED body line, '' when it says nothing."""
+    labels = [str(x.get("name", "")) for x in pr.get("labels") or [] if isinstance(x, dict)]
+    if VERIFIED_LABEL in labels:
+        return "yes"
+    g = WVER_RE.search(pr.get("body") or "")
+    return g.group(1).lower() if g else ""
 
 
 def step_or_die(m, sid):
@@ -312,6 +335,24 @@ def find_pr(owner, name, s, mid, sid):
     return prs[0] if prs and isinstance(prs[0], dict) else None
 
 
+def mark_pr(owner, name, reason, num, value, sid=""):
+    """Add (yes) or remove (no) the tf:verified label on PR num. GitHub creates the label on first use."""
+    if not owner:
+        print(f"tf-cloud: {reason}", file=sys.stderr)
+        return 1
+    if value == "yes":
+        rc, o = out(*gh(), "api", "-X", "POST", f"repos/{owner}/{name}/issues/{num}/labels", "-f", f"labels[]={VERIFIED_LABEL}")
+    else:
+        rc, o = out(*gh(), "api", "-X", "DELETE", f"repos/{owner}/{name}/issues/{num}/labels/{VERIFIED_LABEL.replace(':', '%3A')}")
+        if rc and "404" in o:  # the label was not there
+            rc = 0
+    if rc:
+        print(f"tf-cloud: label failed: {o[-300:]}", file=sys.stderr)
+        return 4
+    print(f"{sid + ' ' if sid else ''}PR #{num} worker-verified={value}")
+    return 0
+
+
 def worktree(m, sid):
     return os.path.join(STATE, "worktrees", re.sub(r"[^A-Za-z0-9._-]", "_", f"{m['id']}-{sid}"))
 
@@ -324,7 +365,7 @@ def pr_number(s):
 def main(argv):
     ap = argparse.ArgumentParser(prog="tf-cloud", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
-    for n in ("check", "mode", "split", "brief", "dispatch", "poll", "stage", "land", "unstage", "nudge"):
+    for n in ("check", "mode", "split", "brief", "dispatch", "poll", "stage", "land", "unstage", "nudge", "verified"):
         s = sp.add_parser(n)
         s.add_argument("--project")
         if n == "mode":
@@ -335,6 +376,9 @@ def main(argv):
             s.add_argument("--dry-run", action="store_true")
         if n == "nudge":
             s.add_argument("message")
+        if n == "verified":
+            s.add_argument("id")
+            s.add_argument("value", nargs="?", default="yes", choices=("yes", "no"))
     a = ap.parse_args(argv)
     p = a.project
 
@@ -349,8 +393,20 @@ def main(argv):
         print(f"cloud={'yes' if ok else 'no'} mode={md} reason={reason}" + (f" repo={owner}/{name} base={base}" if ok else ""))
         return 0 if ok else 1
 
+    if a.cmd == "verified":  # needs only a GitHub origin, not a working cloud setup
+        owner, name, _, reason = repo()
+        if re.fullmatch(r"#?\d+", a.id):
+            return mark_pr(owner, name, reason, a.id.lstrip("#"), a.value)
     m = load(p)
     steps = m.get("steps", {})
+    if a.cmd == "verified":
+        s = step_or_die(m, a.id)
+        record(p, a.id, s.get("state", "todo"), worker_verified=a.value, note=s.get("note", ""))
+        num = pr_number(s)
+        if not num:
+            print(f"{a.id} worker-verified={a.value} (no PR yet: the label is added when you run this after poll)")
+            return 0
+        return mark_pr(owner, name, reason, num, a.value, a.id)
     if a.cmd == "split":
         allowed = cloud_allowed(m)
         head = f"cloud={'yes' if ok else 'no'} mode={md} mission-yes={m.get('cloud', 'not asked')} reason={reason}"
@@ -420,6 +476,8 @@ def main(argv):
             line = f"{sid} cloud pr={pr.get('html_url')} state={'merged' if merged else pr.get('state')}"
             receipt = re.search(r"RESULT:\s*(\w+)", pr.get("body") or "")
             line += f" result={receipt.group(1) if receipt else '?'}"
+            wv = worker_verified(pr)
+            line += f" worker-verified={wv or '?'}"
             print(line)
             head = pr.get("head", {}).get("ref", s.get("branch", ""))
             if pr.get("state") == "closed" and not merged:
@@ -427,8 +485,8 @@ def main(argv):
             elif merged and s.get("merged") != "yes":
                 record(p, sid, "done", pr=pr.get("html_url", ""), branch=head, merged="yes",
                        note=f"merged outside tierflow; verify, then tf-cloud land {sid} to update this checkout")
-            elif s.get("state") == "doing" or s.get("pr") != pr.get("html_url"):
-                record(p, sid, "done", pr=pr.get("html_url", ""), branch=head,
+            elif s.get("state") == "doing" or s.get("pr") != pr.get("html_url") or (wv and s.get("wverified") != wv):
+                record(p, sid, "done", pr=pr.get("html_url", ""), branch=head, **({"worker_verified": wv} if wv else {}),
                        note=f"cloud PR ready, result={receipt.group(1) if receipt else '?'}; next: tf-cloud stage {sid}")
         if not found:
             print("no cloud steps in flight")

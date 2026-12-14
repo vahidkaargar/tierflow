@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""tf-bridge: short, read-only status for a remote orchestrator (for example Claude Duet). Stdlib only.
+
+A bridge session (Sonnet, /tierflow:bridge) answers status questions with these commands instead of reading
+transcripts, logs or diffs. Nothing here edits files, missions, branches or PRs.
+
+Usage:
+  tf-bridge report [--project P] [--repo O/N] [--base B]   10 lines max: state, merge-ready, held, blocked,
+                                                           decisions, free to start
+  tf-bridge status [--project P] [--repo O/N] [--base B]   one line per task and open PR; also saved to
+                                                           $TF_STATE/bridge/<project>.txt
+  tf-bridge status --cached [--project P]                  print the saved status file, no git or network
+  tf-bridge prs [--repo O/N] [--base B]                    one line per open PR (100 newest)
+  tf-bridge pr <N> [--repo O/N]                            one line for one PR
+  tf-bridge log [-n N]                                     last N commits on this branch, one line each (max 20)
+
+Per task: state, where (local/cloud), PR, verify (local verifier), wver (worker verified), gate.
+PR conventions it reads: label tf:verified or body line "WORKER-VERIFIED: yes|no"; body line "GATE: <ids>" or
+label tf:held for a PR held on another item; body line "RESULT: done|partial|failed|ESCALATE".
+Repo: --repo, else this checkout's GitHub origin. Env: TF_GH (default gh), TF_STATE.
+Exit: 0 ok, 6 bad input.
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+MAX_LINES, WIDTH, LIST = 10, 120, 5
+REPO_RE = re.compile(r"^[\w.-]+/[\w.-]+$")
+GATE_RE = re.compile(r"(?im)^\s*(?:GATE|HELD(?: FOR)?):\s*(.+)$")
+RESULT_RE = re.compile(r"(?im)^\s*(?:STEP:[^|\n]*\|\s*)?RESULT:\s*(\w+)")
+
+
+def _load(name, file):
+    """Use tf-mission and tf-cloud as modules, so the bridge reads state exactly as they write it."""
+    loader = importlib.machinery.SourceFileLoader(name, os.path.join(HERE, file))
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+TFM = _load("tf_mission", "tf-mission")
+TFC = _load("tf_cloud", "tf-cloud")
+
+
+def short(text, n=WIDTH):
+    text = " ".join(str(text).split())
+    return text if len(text) <= n else text[: n - 1] + "~"
+
+
+def few(items, n=LIST):
+    items = list(items)
+    return ", ".join(items[:n]) + (f" +{len(items) - n}" if len(items) > n else "")
+
+
+def where_repo(arg):
+    if arg:
+        if not REPO_RE.match(arg):
+            print("tf-bridge: --repo must be owner/name", file=sys.stderr)
+            sys.exit(6)
+        return arg.split("/", 1)
+    owner, name, _, _ = TFC.repo()
+    return (owner, name) if owner else ("", "")
+
+
+def pr_row(pr):
+    """Compact facts of one PR dict from the GitHub REST API."""
+    body = pr.get("body") or ""
+    labels = [str(x.get("name", "")) for x in pr.get("labels") or [] if isinstance(x, dict)]
+    gate = GATE_RE.search(body)
+    gate = gate.group(1).strip() if gate else ("held" if "tf:held" in labels else "")
+    if gate.lower() in ("none", "-", "no"):
+        gate = ""
+    res = RESULT_RE.search(body)
+    state = "merged" if pr.get("merged_at") else ("draft" if pr.get("draft") else pr.get("state", "?"))
+    return {"n": pr.get("number"), "state": state, "base": (pr.get("base") or {}).get("ref", ""),
+            "head": (pr.get("head") or {}).get("ref", ""), "title": short(pr.get("title", ""), 50),
+            "wver": TFC.worker_verified(pr) or "no", "gate": short(gate, 40), "result": res.group(1) if res else "",
+            "url": pr.get("html_url", "")}
+
+
+def open_prs(owner, name, base=""):
+    """(rows, problem). One page of 100: the bridge reports, it does not crawl."""
+    if not owner:
+        return [], "no GitHub repo (use --repo owner/name)"
+    q = f"repos/{owner}/{name}/pulls?state=open&per_page=100" + (f"&base={base}" if base else "")
+    rc, o = TFC.out(*TFC.gh(), "api", q, timeout=40)
+    if rc:
+        return [], "gh failed: " + short(o.splitlines()[-1] if o else f"rc={rc}", 60)
+    try:
+        data = json.loads(o)
+    except ValueError:
+        return [], "gh gave no JSON"
+    return [pr_row(x) for x in data if isinstance(x, dict)], ""
+
+
+def pr_line(r):
+    extra = f" gate={r['gate']}" if r["gate"] else ""
+    extra += f" result={r['result']}" if r["result"] else ""
+    return short(f"#{r['n']} {r['state']} {r['head']}->{r['base']} wver={r['wver']}{extra} | {r['title']}")
+
+
+def missions(project):
+    return [m for _, m in TFM.missions(project)]
+
+
+def step_rows(m, prs):
+    by_url = {r["url"]: r for r in prs}
+    rows = []
+    for sid, s in m.get("steps", {}).items():
+        pr = by_url.get(s.get("pr", ""))
+        num = TFC.pr_number(s)
+        gate = ",".join(d for d in TFC.split_list(s.get("deps")) if m["steps"].get(d, {}).get("state") != "pass")
+        rows.append({"id": sid, "state": s.get("state", "?"), "where": s.get("where") or "local",
+                     "pr": f"#{num}" if num else "-", "verify": s.get("verify") or "-",
+                     "wver": s.get("wverified") or (pr["wver"] if pr else "-"), "gate": gate or "-",
+                     "note": s.get("note", "")})
+    return rows
+
+
+def status_lines(project, prs, problem):
+    lines = []
+    for m in missions(project):
+        st = step_rows(m, prs)
+        lines.append(short(f"MISSION {m['id']} {m.get('status')} path={m.get('path')} cloud-yes={m.get('cloud', 'not asked')}"
+                           f" | {m.get('goal', '')}"))
+        lines += [short(f"{r['id']} {r['state']} {r['where']} pr={r['pr']} verify={r['verify']} wver={r['wver']}"
+                        f" gate={r['gate']} | {r['note']}") for r in st]
+        lines += [short(f"BACKLOG {b['id']} {b['prio']} owner={b['owner']} | {b['what']}") for b in m.get("backlog", [])]
+    if not lines:
+        lines.append("no active mission")
+    lines.append("PRS: " + (problem or f"{len(prs)} open"))
+    lines += [pr_line(r) for r in prs]
+    return lines
+
+
+def report_lines(project, prs, problem):
+    """Ten lines at most. Each line names items, never explains them."""
+    out, ready, held, blocked, decide, free = [], [], [], [], [], []
+    ok, md, _, _ = TFC.check()
+    for m in missions(project)[:2]:
+        st = step_rows(m, prs)
+        count = {}
+        for r in st:
+            count[r["state"]] = count.get(r["state"], 0) + 1
+        out.append(short(f"M {m['id']}: " + " ".join(f"{k} {count[k]}" for k in TFM.STEPS if count.get(k))
+                         + f" | {m.get('goal', '')}", 90))
+        for r in st:
+            if r["state"] == "done" and r["verify"] == "pass":
+                ready.append(f"{r['id']}{'(' + r['pr'] + ')' if r['pr'] != '-' else ''}")
+            elif r["state"] in ("fail", "blocked"):
+                blocked.append(f"{r['id']} {r['state']}")
+            elif r["state"] == "done" and r["where"] == "cloud":
+                decide.append(f"verify {r['id']}")
+        blocked += [f"{b['id']} {b['prio']}" for b in m.get("backlog", []) if b.get("prio") == "P1"]
+        if ok and md == "auto" and m.get("cloud") is None and any(r["state"] in ("todo", "fail") for r in st):
+            decide.append(f"cloud yes for {m['id']}?")
+        allowed = ok and TFC.cloud_allowed(m)
+        free += [f"{sid} {w}" for sid, w, _ in TFC.plan(m, allowed) if w != "wait"]
+    if not out:
+        out.append("M none active")
+    linked = {r["pr"] for m in missions(project) for r in step_rows(m, prs)}
+    if problem:
+        out.append(f"PR {problem}")
+    else:
+        drafts = sum(1 for r in prs if r["state"] == "draft")
+        wv = sum(1 for r in prs if r["wver"] == "yes")
+        out.append(f"PR open {len(prs)}: draft {drafts}, wver {wv}, held {sum(1 for r in prs if r['gate'])}")
+        for r in prs:
+            if r["gate"]:
+                held.append(f"#{r['n']} {r['gate']}")
+            elif r["wver"] == "yes" and f"#{r['n']}" not in linked:
+                ready.append(f"#{r['n']}")
+    if ready:
+        decide.insert(0, "merge READY?")
+    for label, items in (("READY", ready), ("HELD", held), ("BLOCK", blocked), ("DECIDE", decide), ("FREE", free)):
+        if items:
+            out.append(short(f"{label}: {few(items)}"))
+    return out[:MAX_LINES]
+
+
+def save(project, lines):
+    d = os.path.join(TFM.STATE, "bridge")
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, os.path.basename(TFM.pdir(project)) + ".txt")
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    os.replace(tmp, path)
+    return path
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="tf-bridge", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    for n in ("report", "status", "prs", "pr", "log"):
+        s = sp.add_parser(n)
+        if n in ("report", "status"):
+            s.add_argument("--project")
+        if n in ("report", "status", "prs", "pr"):
+            s.add_argument("--repo")
+        if n in ("report", "status", "prs"):
+            s.add_argument("--base", default="")
+        if n == "status":
+            s.add_argument("--cached", action="store_true")
+        if n == "pr":
+            s.add_argument("number")
+        if n == "log":
+            s.add_argument("-n", type=int, default=5)
+    a = ap.parse_args(argv)
+    if getattr(a, "base", "") and not re.fullmatch(r"[\w./-]+", a.base):
+        print("tf-bridge: bad --base", file=sys.stderr)
+        return 6
+    if a.cmd == "log":
+        rc, o = TFC.git("log", "--oneline", "--no-decorate", "-n", str(max(1, min(a.n, 20))))
+        print(o if not rc else "tf-bridge: " + short(o, 80))
+        return 0
+    if a.cmd == "status" and a.cached:
+        path = os.path.join(TFM.STATE, "bridge", os.path.basename(TFM.pdir(a.project)) + ".txt")
+        try:
+            with open(path, encoding="utf-8") as f:
+                print(f.read().rstrip())
+        except OSError:
+            print("no saved status: run tf-bridge status")
+        return 0
+    owner, name = where_repo(a.repo)
+    if a.cmd == "pr":
+        if not re.fullmatch(r"#?\d+", a.number):
+            print("tf-bridge: PR number expected", file=sys.stderr)
+            return 6
+        if not owner:
+            print("tf-bridge: no GitHub repo (use --repo owner/name)")
+            return 0
+        rc, o = TFC.out(*TFC.gh(), "api", f"repos/{owner}/{name}/pulls/{a.number.lstrip('#')}", timeout=40)
+        try:
+            print(pr_line(pr_row(json.loads(o))) if not rc else "tf-bridge: gh failed: " + short(o, 80))
+        except (ValueError, AttributeError):
+            print("tf-bridge: gh gave no JSON")
+        return 0
+    prs, problem = open_prs(owner, name, a.base)
+    if a.cmd == "prs":
+        print("\n".join([pr_line(r) for r in prs] or [problem or "no open PRs"]))
+        return 0
+    if a.cmd == "status":
+        lines = status_lines(a.project, prs, problem)
+        save(a.project, lines)
+        print("\n".join(lines))
+        return 0
+    print("\n".join(report_lines(a.project, prs, problem)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
