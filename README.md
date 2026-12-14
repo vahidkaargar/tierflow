@@ -116,6 +116,8 @@ tf-cloud mode auto   # default: use it when it works, ask once per goal
 
 `tf-cloud check` says whether it works here and why not. The usual reason is an unpushed branch: cloud sessions clone what is on GitHub, so push first. Parallel cloud sessions: `TF_CLOUD_MAX` (default 3).
 
+`tf-cloud dispatch` also works from a non-interactive coordinator session. `claude --cloud` refuses to start without a terminal and has no non-interactive cloud start, so without a TTY tierflow runs it inside a pseudo-terminal, waits for the session id or the `claude.ai/code` URL, then stops the launcher (the cloud session lives on the server). It gives up after `TF_CLOUD_LAUNCH_TIMEOUT` seconds (default 90) and exits 4 with the last output lines; the step then stays to run here. `tf-coord digest` adds one `CLOUD:` line (running, todo and done cloud steps, up to 3 ids with their PR) when the mission has cloud steps.
+
 Cloud briefs are lean by default: the worker runs only the tests for its own files, tails long output, keeps the PR body short and ends its session once the draft PR is open, without watching CI. Set `TF_CLOUD_LEAN=0` to drop those lines.
 
 The worker also writes `WORKER-VERIFIED: yes|no` in the PR body (and adds the label `tf:verified` when it can). `tf-cloud poll` records it. A local session that ran the checks itself marks a PR with `tf-cloud verified <step|#PR> [yes|no]`.

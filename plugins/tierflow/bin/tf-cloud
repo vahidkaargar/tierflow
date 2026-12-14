@@ -28,16 +28,20 @@ import argparse
 import json
 import os
 import re
+import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import time
 
 STATE = os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
 HERE = os.path.dirname(os.path.realpath(__file__))
 EDIT_ROLES = ("", "tierflow:builder", "tierflow:sprinter")
 SESSION_RE = re.compile(r"\b((?:session|cse)_[A-Za-z0-9]+)\b")
 URL_RE = re.compile(r"https://claude\.ai/code/[^\s\"']+")
+ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][A-Za-z0-9]|\x1b[@-Z\\-_=>]")
 GITHUB_RE = re.compile(r"github\.com[:/]([\w.-]+)/([\w.-]+?)(?:\.git)?/?$")
 VERIFIED_LABEL = "tf:verified"
 WVER_RE = re.compile(r"(?im)^\s*WORKER-VERIFIED:\s*(yes|no)\b")
@@ -123,6 +127,99 @@ def repo():
 def launcher():
     cmd = os.environ.get("TF_CLOUD_CMD")
     return shlex.split(cmd) if cmd else ["claude", "--cloud"]
+
+
+def clean(text):
+    """Output without ANSI escapes and carriage returns."""
+    return ANSI_RE.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _stop(pid):
+    """SIGTERM the child's process group, SIGKILL after 5 s, reap it. Returns its wait status or None."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(pid, sig)
+        except OSError:
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+        end = time.time() + 5.0
+        while time.time() < end:
+            try:
+                r, st = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                return None
+            if r:
+                return st
+            time.sleep(0.05)
+    return None
+
+
+def pty_launch(cmd, timeout):
+    """Run cmd in a pseudo-terminal until a session id or claude.ai/code URL shows up in its output.
+    Returns (found, rc, cleaned_output). The child is always stopped and reaped (the cloud session lives server side)."""
+    import fcntl
+    import pty
+    import struct
+    import termios
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            os.environ.update(TERM="xterm", COLUMNS="200", LINES="50")
+            os.execvp(cmd[0], cmd)
+        except OSError as e:
+            os.write(2, f"{cmd[0]}: {e}\n".encode())
+        os._exit(127)
+    try:
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 200, 0, 0))
+    except OSError:
+        pass
+    buf, found, status = b"", False, None
+    deadline = time.time() + timeout
+    settle = None
+    try:
+        while time.time() < deadline:
+            r, _, _ = select.select([fd], [], [], 0.2)
+            if r:
+                try:
+                    chunk = os.read(fd, 65536)
+                except OSError:  # EIO: the child closed its side
+                    chunk = b""
+                if not chunk:
+                    break
+                buf += chunk
+            text = clean(buf.decode("utf-8", "replace"))
+            if SESSION_RE.search(text) or URL_RE.search(text):
+                found = True
+                settle = settle or time.time() + 0.5  # let a split id finish arriving
+                if time.time() >= settle:
+                    break
+    finally:
+        status = _stop(pid)  # the child, and anything left in its process group
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    text = clean(buf.decode("utf-8", "replace"))
+    found = found or bool(SESSION_RE.search(text) or URL_RE.search(text))
+    rc = 0 if found else (os.waitstatus_to_exitcode(status) if status is not None else 124)
+    return found, rc, text
+
+
+def start_session(cmd):
+    """(rc, cleaned output). A real terminal keeps the plain run; no TTY goes through a pty, because
+    claude --cloud refuses to start without an interactive terminal. rc 0 once an id was seen."""
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        return out(*cmd, timeout=180)
+    try:
+        timeout = float(os.environ.get("TF_CLOUD_LAUNCH_TIMEOUT", "90"))
+    except ValueError:
+        timeout = 90.0
+    found, rc, o = pty_launch(cmd, timeout)
+    if not found and rc == 124:
+        o = o.rstrip() + f"\n(no session id after {timeout:g}s)"
+    return (rc or 4) if not found else 0, o
 
 
 def gh():
@@ -439,17 +536,19 @@ def main(argv):
             print(" ".join(shlex.quote(x) for x in launcher()) + " <brief>")
             print(text)
             return 0
-        rc, o = out(*launcher(), text, timeout=180)
+        rc, o = start_session(launcher() + [text])
         sess = SESSION_RE.search(o)
-        if rc or not sess:
-            print(f"tf-cloud: launch failed (rc={rc}): {o[-400:]}. Run {a.id} here.", file=sys.stderr)
+        url = URL_RE.search(o)
+        sid = sess.group(1) if sess else (re.sub(r"[?#].*", "", url.group(0)).rstrip("/").rsplit("/", 1)[-1] if url else "")
+        if rc or not sid:
+            tail = " | ".join([x.strip() for x in o.splitlines() if x.strip()][-3:])
+            print(f"tf-cloud: launch failed (rc={rc}): {tail[-400:]}. Run {a.id} here.", file=sys.stderr)
             mission_cmd("log", f"cloud launch failed for {a.id} rc={rc}", *(["--project", p] if p else []))
             return 4
-        url = URL_RE.search(o)
         record(p, a.id, "doing", agent=steps[a.id].get("agent") or "tierflow:builder", where="cloud",
-               cloud_session=sess.group(1), branch=branch_for(m, a.id, attempt), attempt=attempt, pr="", merged="", verify="",
-               note=f"cloud {url.group(0) if url else sess.group(1)}")
-        print(f"{a.id} cloud session={sess.group(1)}" + (f" url={url.group(0)}" if url else ""))
+               cloud_session=sid, branch=branch_for(m, a.id, attempt), attempt=attempt, pr="", merged="", verify="",
+               note=f"cloud {url.group(0) if url else sid}")
+        print(f"{a.id} cloud session={sid}" + (f" url={url.group(0)}" if url else ""))
         return 0
     if a.cmd == "nudge":
         s = step_or_die(m, a.id)

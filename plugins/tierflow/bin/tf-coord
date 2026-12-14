@@ -302,6 +302,25 @@ def cmd_did(d, kind, what):
     return 0
 
 
+def cloud_line():
+    """CLOUD: <running> run, <todo> todo, <done> done | <id> <state> <pr or ->; ... (3 ids), '' without cloud steps."""
+    try:
+        br = _load("tf_bridge", "tf-bridge")
+        rows = [(sid, s) for m in br.missions(None) for sid, s in m.get("steps", {}).items() if s.get("where") == "cloud"]
+    except Exception:
+        return ""
+    if not rows:
+        return ""
+    def cnt(*st):
+        return sum(1 for _, x in rows if x.get("state") in st)
+
+    ids = []
+    for sid, x in rows[:3]:
+        g = re.search(r"/pull/(\d+)", x.get("pr", ""))
+        ids.append(f"{sid} {x.get('state', '?')} {'#' + g.group(1) if g else '-'}")
+    return short(f"CLOUD: {cnt('doing')} run, {cnt('todo', 'fail')} todo, {cnt('done', 'pass')} done | " + "; ".join(ids), 120)
+
+
 def cmd_digest(d, r):
     n = max(2, r["report_lines"])
     lines = []
@@ -312,6 +331,9 @@ def cmd_digest(d, r):
         lines = br.report_lines(None, prs, problem)
     except Exception as e:  # the digest still reports leads when work state cannot be read
         lines = ["WORK unknown: " + short(e, 60)]
+    cl = cloud_line()
+    if cl:
+        lines = lines[: max(0, n - 2)] + [cl]
     db = leads_db(d)
     opn = [x for x in db["leads"].values() if x["state"] == "open"]
     unsent = sum(1 for x in opn if not x["sent"])

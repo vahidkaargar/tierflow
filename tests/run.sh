@@ -306,6 +306,17 @@ git init -q --bare "$B"; git init -q "$W"
   && git add -A && git commit -qm init && git remote add origin https://github.com/acme/app.git && git push -qu origin main )
 printf '#!/bin/sh\nprintf "%%s\\n" "$@" > "%s/launch-args"\necho "Created cloud session."\necho "Session ID: session_01FAKE"\necho "View: https://claude.ai/code/session_01FAKE?from=cli"\n' "$CL" > "$CL/fake-claude"
 printf '#!/bin/sh\nexit 3\n' > "$CL/bad-claude"
+# 1.5.1: like claude --cloud, refuses without a terminal; prints ANSI colour
+cat > "$CL/tty-claude" <<TTY
+#!/bin/sh
+if [ ! -t 0 ] || [ ! -t 1 ]; then echo "Error: --cloud requires an interactive terminal." >&2; exit 1; fi
+printf '%s\\n' "\$@" > "$CL/launch-args"
+printf '\\033[2J\\033[1;32mCreated\\033[0m cloud session\\r\\n'
+printf '\\033[36msession_ABC123\\033[0m https://claude.ai/code/session_ABC123\\r\\n'
+sleep 30
+TTY
+printf '#!/bin/sh\necho $$ > "%s/hang-pid"\necho "starting up"\nexec sleep 60\n' "$CL" > "$CL/hang-claude"
+printf '#!/bin/sh\necho "boom: not signed in" >&2\nexit 2\n' > "$CL/err-claude"
 cat > "$CL/fake-gh" <<'GH'
 #!/bin/sh
 # fake gh api: PR lookup reads $CL/pr.json; merge merges the branch into main of the bare repo
@@ -321,7 +332,7 @@ case "$*" in
   *) echo '{}';;
 esac
 GH
-chmod +x "$CL/fake-claude" "$CL/bad-claude" "$CL/fake-gh"
+chmod +x "$CL/fake-claude" "$CL/bad-claude" "$CL/tty-claude" "$CL/hang-claude" "$CL/err-claude" "$CL/fake-gh"
 export CL TF_CLOUD_CMD="$CL/fake-claude" TF_GH="$CL/fake-gh"
 inW(){ ( cd "$W" && "$@" ); }
 
@@ -386,9 +397,28 @@ rc=0; inW C dispatch S2 >/dev/null 2>&1 || rc=$?; eq "$rc" "3" "no dispatch with
 MW cloud on >/dev/null
 rc=0; TF_CLOUD_CMD="$CL/bad-claude" inW C dispatch S2 >/dev/null 2>&1 || rc=$?; eq "$rc" "4" "failed launch rc 4"
 has "$(MW show)" "S2: todo" "failed launch leaves the step to run locally"
-has "$(inW C dispatch S2)" "S2 cloud session=session_01FAKE" "dispatch records the session"
+# no TTY here (coordinator): dispatch runs the launcher in a pty, strips ANSI, stops the child once the id shows
+rc=0; o="$(TF_CLOUD_CMD="$CL/hang-claude" TF_CLOUD_LAUNCH_TIMEOUT=2 inW C dispatch S2)" || rc=$?
+eq "$rc" "4" "no id within the timeout: rc 4"
+has "$o" "starting up" "timeout failure shows the last output lines"
+has "$o" "Run S2 here" "timeout failure keeps the run-here hint"
+kill -0 "$(cat "$CL/hang-pid")" 2>/dev/null && { echo "FAIL: hung launcher left behind"; exit 1; } || ok
+rc=0; o="$(TF_CLOUD_CMD="$CL/err-claude" inW C dispatch S2)" || rc=$?
+eq "$rc" "4" "launcher exits with an error: rc 4"
+has "$o" "boom: not signed in" "error output shown"
+has "$(MW show)" "S2: todo" "pty failures leave the step to run locally"
+o="$(TF_CLOUD_CMD="$CL/tty-claude" inW C dispatch S2)"
+has "$o" "S2 cloud session=session_ABC123 url=https://claude.ai/code/session_ABC123" "dispatch through a pty records the session"
+case "$o" in *$'\033'*) echo "FAIL: ANSI escapes leaked"; exit 1;; *) ok;; esac
+has "$(MW show)" "session_ABC123" "step holds the session"
 has "$(cat "$CL/launch-args")" "TF-STEP: $mid/S2" "launcher got the brief"
 has "$(MW show)" "S2: doing" "dispatched step is doing"
+export TF_COORD_DIR="$CL/coord"
+cd2="$(cd "$W" && python3 -I "$D/plugins/tierflow/bin/tf-coord" digest 2>&1)"
+has "$cd2" "CLOUD: 1 run, " "digest has the cloud line"
+has "$cd2" "S2 doing -" "cloud line names the step"
+[ "$(printf '%s\n' "$cd2" | wc -l | tr -d ' ')" -le 5 ] && ok || { echo "FAIL: digest over 5 lines"; exit 1; }
+unset TF_COORD_DIR
 has "$(MW show)" "where=cloud" "dispatched step is a cloud step"
 has "$(inW C split)" "S7 wait why=files overlap work in flight" "cloud step locks its files"
 
@@ -683,7 +713,7 @@ has "$(grep '^CMDS=' "$D/install.sh")" "tf-budget" "installer links tf-budget"
 for sk in coord bridge run; do has "$(cat "$D/plugins/tierflow/skills/$sk/SKILL.md")" "tf-budget check session" "$sk skill carries the budget policy"; done
 has "$(cat "$D/README.md")" "Session budget policy" "README documents the policy"
 
-eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$D/plugins/tierflow/.claude-plugin/plugin.json")" "1.5.0" "plugin version"
-eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"][0]["version"])' "$D/.claude-plugin/marketplace.json")" "1.5.0" "marketplace version"
+eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$D/plugins/tierflow/.claude-plugin/plugin.json")" "1.5.1" "plugin version"
+eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"][0]["version"])' "$D/.claude-plugin/marketplace.json")" "1.5.1" "marketplace version"
 has "$(grep '^CMDS=' "$D/install.sh")" "tf-bridge" "installer links tf-bridge"
 echo "all $n checks passed"
