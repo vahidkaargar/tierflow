@@ -149,6 +149,40 @@ A remote orchestrator, such as Claude Duet, works best as a manager that asks sh
 
 Add `--repo owner/name` to read another repository's PRs. For a PR held on another item, put `GATE: <ids>` in its body or add the label `tf:held`. The bridge never edits, merges, deploys or starts cloud sessions; it sends such requests back to the orchestrator.
 
+## Coordinator mode: leader, coordinator, workers (1.4)
+
+Three roles keep the remote orchestrator cheap:
+
+- **Leader** (Claude Duet or another remote session): only decides.
+- **Coordinator** (a Sonnet Claude Code session in the project, `/tierflow:coord`): starts, retries, routes and merges work by rule, and asks the leader only for leads.
+- **Workers**: subagents, cloud sessions and other Claude Code sessions.
+
+The coordinator asks `tf-coord decide <kind>` before each action. By default it decides start, retry (up to `retry_max`), route, merge order, merge of a worker-verified PR, label, rebase, nudge and requeue itself. Deploy, spec, security and conflicting gates are always leads, and so is anything that mentions release, production, secrets or auth, and any kind the rules file does not list. Edit `.tierflow/coord-rules.json` (`tf-coord rules init` writes it) to change the rest.
+
+| Command | Does |
+|---|---|
+| `tf-coord decide <kind> "<line>" [--attempt N]` | `SELF` (rc 0) or `LEAD` (rc 10) |
+| `tf-coord did <kind> "<what>"` | Logs a decision it made itself to `.tierflow/decisions.log` |
+| `tf-coord lead --kind K --ctx ".." --opt A --opt B --rec 1 [--due T] [--impact ..] [--detail-file F] [--urgent]` | Queues a lead; a repeat inside `dedup_hours` prints `dup <id>` |
+| `tf-coord flush [--force]` | The batch due for the leader, or `WAIT <n>m` while the ping cap (`ping_min`, default 30) holds. Urgent leads skip the wait |
+| `tf-coord pull` | All unanswered leads, for a leader that pulls |
+| `tf-coord answer "L3 ok; L4 2 note"` | Records the leader's one-line replies |
+| `tf-coord digest` | Status in `report_lines` (default 5) lines |
+| `tf-coord tail -n 40` | Caps worker output from stdin |
+
+A lead block is six lines and about 400 tokens at most:
+
+```
+L3|gate-fail|due 23:00|M4 blocked
+#240 acceptance rc=1 after rebase on #239
+1) retry on opus* 2) hold #240 3) drop #240
+ref .tierflow/leads/L3.md
+```
+
+The leader replies with one line per lead: `<id> <pick|ok> [note]`, where `ok` takes the recommended option (`*`). Full detail stays on the coordinator's machine under `.tierflow/` (git-ignored); the leader gets only the ref.
+
+**Sending leads is optional.** If the coordinator session has a tool that messages the leader's chat, it sends each flushed batch there. Otherwise batches go to `.tierflow/outbox.md` and the leader asks for them ("leads?" -> `tf-coord pull`). See [the leader guide](plugins/tierflow/skills/coord/leader.md).
+
 ## Optional: other model providers
 
 Run `/tierflow:setup`. You do not need this with a normal Claude account.
@@ -165,7 +199,7 @@ tierflow never stores your key and never edits your Claude settings. It writes a
 
 ## Terminal commands (optional)
 
-Inside Claude Code, the `tf-*` tools work right after the plugin install. To use `tf-launch`, `tf-mission`, `tf-route`, `tf-setup`, `tf-cloud` and `tf-bridge` in your own terminal too, run the installer:
+Inside Claude Code, the `tf-*` tools work right after the plugin install. To use `tf-launch`, `tf-mission`, `tf-route`, `tf-setup`, `tf-cloud`, `tf-bridge` and `tf-coord` in your own terminal too, run the installer:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/vahidkaargar/tierflow/main/install.sh | bash -s -- --yes

@@ -558,7 +558,93 @@ rc=0; S model-tiers custom --plan gpt >/dev/null 2>&1 || rc=$?; eq "$rc" "2" "se
 has "$(S model-tiers off)" "model-tiers=off" "setup turns tiers off"
 case "$(R 'draft a plan to migrate auth')" in *model=*) echo "FAIL: off keeps models"; exit 1;; *) ok;; esac
 has "$(cat "$D/plugins/tierflow/skills/run/SKILL.md")" "pass that \`model\`" "orchestrator passes the printed model"
-eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$D/plugins/tierflow/.claude-plugin/plugin.json")" "1.3.0" "plugin version"
-eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"][0]["version"])' "$D/.claude-plugin/marketplace.json")" "1.3.0" "marketplace version"
+# 1.4.0: coordinator mode (tf-coord): rules, compressed leads, ping cap, dedup, answers, digest, tail
+export TF_COORD_DIR="$TF_STATE/coord"
+K(){ python3 -I "$D/plugins/tierflow/bin/tf-coord" "$@" 2>&1; }
+has "$(K rules init)" "wrote" "rules init writes the rules file"
+has "$(K rules)" "self: start,retry,route,merge-order,merge" "default self-decided kinds"
+has "$(K rules)" "deploy" "deploy is a lead"
+[ -f "$TF_COORD_DIR/.gitignore" ] && ok || { echo "FAIL: .tierflow not git-ignored"; exit 1; }
+eq "$(K decide start 'start M4-A3 cloud')" "SELF" "start is routine"
+eq "$(K decide merge-order '#240 before #245')" "SELF" "merge order is routine"
+rc=0; K decide deploy 'staging' >/dev/null || rc=$?; eq "$rc" "10" "deploy needs the leader (rc 10)"
+eq "$(K decide spec 'x' || true)" "LEAD" "spec is a lead"
+eq "$(K decide gate-conflict 'x' || true)" "LEAD" "conflicting gates are a lead"
+eq "$(K decide teleport 'x' || true)" "LEAD" "unknown kinds are leads"
+eq "$(K decide merge 'merge the release branch to production' || true)" "LEAD" "deploy words make a lead"
+eq "$(K decide start 'rotate the api secret' || true)" "LEAD" "secret work is a lead"
+eq "$(K decide retry 'S3 failed' --attempt 2)" "SELF" "retry within retry_max"
+eq "$(K decide retry 'S3 failed' --attempt 3 || true)" "LEAD" "retry past retry_max is a lead"
+printf '{"self":["start","deploy","security"],"ping_min":0}' > "$TF_COORD_DIR/coord-rules.json"
+eq "$(K decide deploy 'x' || true)" "LEAD" "a rules file cannot make deploy routine"
+eq "$(K decide merge 'x' || true)" "LEAD" "kinds left out of self become leads"
+rc=0; K decide 'Bad Kind' >/dev/null 2>&1 || rc=$?; eq "$rc" "6" "bad kind rejected"
+rm "$TF_COORD_DIR/coord-rules.json"
+has "$(K did merge-order '#240 then #245')" "logged" "own decision logged"
+has "$(cat "$TF_COORD_DIR/decisions.log")" "merge-order #240 then #245" "decision log line"
+l1="$(K lead --kind gate-fail --ctx '#240 acceptance rc=1 after rebase on #239' --opt 'retry on opus' --opt 'hold #240' --opt 'drop #240' --rec 1 --due 23:00 --impact 'M4 blocked' --detail 'long log here token=abc12345')"
+eq "$l1" "L1" "lead gets an id"
+blk="$(K show L1)"
+has "$blk" "L1|gate-fail|due 23:00|M4 blocked" "block header: id, kind, due, impact"
+has "$blk" "1) retry on opus* 2) hold #240" "options on one line, recommendation starred"
+has "$blk" "ref .tierflow/leads/L1.md" "block gives only a ref to the detail"
+case "$blk" in *"long log"*) echo "FAIL: detail leaked into the block"; exit 1;; *) ok;; esac
+[ "$(printf '%s\n' "$blk" | wc -l | tr -d ' ')" -le 6 ] && ok || { echo "FAIL: block over 6 lines"; exit 1; }
+[ "${#blk}" -le 1600 ] && ok || { echo "FAIL: block over 400 tokens"; exit 1; }
+has "$(cat "$TF_COORD_DIR/leads/L1.md")" "token [redacted]" "detail file redacts secrets"
+has "$(cat "$TF_COORD_DIR/leads/L1.md")" "retry on opus (recommended)" "detail file keeps the options"
+eq "$(K lead --kind gate-fail --ctx '#240 acceptance  rc=1 after rebase on #239' --opt x)" "dup L1" "repeated lead deduplicated"
+long="$(python3 -I -c 'print("word " * 400)')"
+l2="$(K lead --kind spec --ctx "$long" --opt "$long" --opt b --opt c --opt d --opt e)"
+eq "$l2" "L2" "long lead accepted"
+b2="$(K show L2)"
+[ "${#b2}" -le 1600 ] && ok || { echo "FAIL: long block over cap"; exit 1; }
+case "$b2" in *"5) e"*) echo "FAIL: more than 4 options kept"; exit 1;; *) ok;; esac
+rc=0; K lead --kind spec --ctx 'x' --opt a --rec 3 >/dev/null 2>&1 || rc=$?; eq "$rc" "6" "rec must be an option"
+rc=0; K lead --kind spec --ctx '  ' --opt a >/dev/null 2>&1 || rc=$?; eq "$rc" "6" "empty context rejected"
+f="$(K flush)"
+has "$f" "LEADS 2 | reply one line each: <id> <pick|ok> [note]" "flush sends one batch"
+has "$f" "L1|gate-fail" "batch holds L1"
+has "$(cat "$TF_COORD_DIR/outbox.md")" "L2|spec" "batch saved to the outbox for pull"
+K lead --kind scope --ctx 'add telemetry to M5?' --opt yes --opt no --rec 2 >/dev/null
+rc=0; w="$(K flush)" || rc=$?
+has "$w" "WAIT" "ping cap holds the next batch"; eq "$rc" "3" "WAIT exits 3"
+has "$(K flush --force)" "L3|scope" "--force sends despite the cap"
+K lead --kind security --ctx 'leaked key in #250' --opt 'revoke and rewrite' --urgent >/dev/null
+has "$(K flush)" "L4|security" "urgent lead skips the ping cap"
+rc=0; K flush >/dev/null || rc=$?; eq "$rc" "3" "nothing due"
+has "$(K pull)" "LEADS 4" "pull lists every unanswered lead"
+a="$(K answer 'L1 ok; l3 1 not in M5 ; L2 9; L77 1')" || true
+has "$a" "OK L1 -> retry on opus" "ok takes the recommendation"
+has "$a" "OK L3 -> yes | not in M5" "pick with note, case-insensitive id"
+has "$a" "BAD L2: no option 9" "bad pick rejected"
+has "$a" "BAD L77" "unknown lead rejected"
+has "$(cat "$TF_COORD_DIR/leads/L1.md")" "Leader: 1 (retry on opus)" "answer recorded in the detail file"
+has "$(K pull)" "LEADS 2" "answered leads leave the pull list"
+eq "$(K lead --kind gate-fail --ctx '#240 acceptance rc=1 after rebase on #239' --opt x)" "dup L1" "answered lead still deduplicated in window"
+d="$(cd "$TF_STATE" && TF_GH=/nonexistent K digest)"
+[ "$(printf '%s\n' "$d" | wc -l | tr -d ' ')" -le 5 ] && ok || { echo "FAIL: digest over 5 lines"; exit 1; }
+has "$d" "LEADS open 2 (unsent 0) | self-decided 1" "digest counts leads and own decisions"
+has "$d" "M none active" "digest carries the work state"
+tl="$(seq 1 100 | K tail -n 3)"
+has "$tl" "100" "tail keeps the end"
+has "$tl" "[97 earlier lines cut]" "tail says what it cut"
+case "$tl" in *"
+50
+"*) echo "FAIL: tail kept middle lines"; exit 1;; *) ok;; esac
+out="$(printf '{"session_id":"s1","cwd":"%s","tool_name":"Bash","tool_input":{"command":"tf-coord digest"}}' "$W" | python3 -I "$H" pre-tool 2>&1)"
+eq "$out" "" "hook allows tf-coord"
+has "$(S perms)" "Bash(tf-coord:*)" "perms allow tf-coord"
+CS="$(cat "$D/plugins/tierflow/skills/coord/SKILL.md")"
+has "$CS" "tf-coord decide" "coord skill checks rules first"
+has "$CS" "Never deploy" "coord skill never deploys"
+has "$CS" "Never open a transcript" "coord skill reads no transcripts"
+has "$CS" ".tierflow/outbox.md" "coord skill documents the pull fallback"
+has "$(cat "$D/plugins/tierflow/skills/coord/leader.md")" "<id> <pick|ok> [note]" "leader guide gives the reply format"
+has "$(grep '^CMDS=' "$D/install.sh")" "tf-coord" "installer links tf-coord"
+unset TF_COORD_DIR
+
+eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$D/plugins/tierflow/.claude-plugin/plugin.json")" "1.4.0" "plugin version"
+eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"][0]["version"])' "$D/.claude-plugin/marketplace.json")" "1.4.0" "marketplace version"
 has "$(grep '^CMDS=' "$D/install.sh")" "tf-bridge" "installer links tf-bridge"
 echo "all $n checks passed"
