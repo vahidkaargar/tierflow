@@ -9,6 +9,7 @@ Usage:
              [--files "a.py,src/x/"] [--deps "S1,S2"] [--needs "docker,services"] [--accept "cmd"]
              [--detail "plan text a cloud worker needs"] [--where auto|local|cloud] [--verify pass|fail]
              [--cloud-session ID] [--branch B] [--pr URL] [--merged yes] [--attempt N] [--worker-verified yes|no]
+             [--detail-ref <committed file>] [--model M] [--effort E] [--fc-tokens N] [--brief lean|legacy]
              The extra fields feed tf-cloud (local/cloud split). Given fields replace old ones; others stay.
   tf-mission backlog "<what>" --owner O --prio P1|P2|P3 --next "<exact step>" [--why W] [--deps D] [--project P]
   tf-mission status IN_PROGRESS|DONE|BLOCKED [--project P]     IN_PROGRESS reopens a BLOCKED mission
@@ -45,7 +46,9 @@ FIELDS = {"files": ("files", 600), "deps": ("deps", 200), "needs": ("needs", 200
           "detail": ("detail", 4000), "where": ("where", 8), "verify": ("verify", 8),
           "cloud_session": ("session", 120), "branch": ("branch", 200), "pr": ("pr", 300), "merged": ("merged", 8),
           "attempt": ("attempt", 4), "worker_verified": ("wverified", 4),
-          "kind": ("kind", 24), "started": ("started", 12)}
+          "kind": ("kind", 24), "started": ("started", 12),
+          "detail_ref": ("detail_ref", 300), "fc_tokens": ("fc_tokens", 12), "brief": ("brief", 8),
+          "model": ("model", 12), "effort": ("effort", 8)}
 
 
 def now():
