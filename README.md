@@ -122,6 +122,8 @@ Cloud briefs are lean by default: the worker runs only the tests for its own fil
 
 The worker also writes `WORKER-VERIFIED: yes|no` in the PR body (and adds the label `tf:verified` when it can). `tf-cloud poll` records it. A local session that ran the checks itself marks a PR with `tf-cloud verified <step|#PR> [yes|no]`.
 
+If `<repo>/.tierflow/fast-verify.md` exists, every cloud brief ends with its first 12 lines under `Verification policy:`; without the file the brief is unchanged. `tf-coord rules show` prints `fast_verify=on|off` from `coord-rules.json` (off when the key is absent).
+
 ## Model tiers (optional)
 
 By default each agent's role file picks its model, and nothing uses Opus. To pick the model by the kind of work instead:

@@ -117,6 +117,8 @@ def rules(d):
         for k, v in user.items():
             if k in ("self", "lead") and isinstance(v, list):
                 r[k] = [x for x in v if isinstance(x, str) and KIND_RE.match(x)]
+            elif k == "fast_verify" and isinstance(v, bool):
+                r[k] = v
             elif k in DEFAULT_RULES and isinstance(v, int) and not isinstance(v, bool) and v >= 0:
                 r[k] = v
     r["self"] = [k for k in r["self"] if k not in ALWAYS_LEAD]  # a rules file cannot hand these down
@@ -402,7 +404,8 @@ def main(argv):
                 print("wrote " + path)
         print(f"self: {','.join(r['self'])}\nlead: {','.join(sorted(set(r['lead']) | set(ALWAYS_LEAD)))} + unknown kinds"
               f"\nping_min={r['ping_min']} batch_max={r['batch_max']} dedup_hours={r['dedup_hours']}"
-              f" retry_max={r['retry_max']} report_lines={r['report_lines']} tail={r['tail']}")
+              f" retry_max={r['retry_max']} report_lines={r['report_lines']} tail={r['tail']}"
+              f"\nfast_verify={'on' if r.get('fast_verify') else 'off'}")
         return 0
     if a.cmd == "decide":
         if not KIND_RE.match(a.kind):
