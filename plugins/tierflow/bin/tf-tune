@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""tf-tune: TierFlow's tunable numbers and the loop that tunes them. Stdlib only.
+
+Usage:
+  tf-tune show                 every tunable key with its value (params.json, clamped to bounds) and default
+  tf-tune freeze | unfreeze    the owner's kill switch: while frozen the tuner applies nothing
+
+Only the keys below exist. Each has a default and hard bounds; a value outside them is clamped when read, a
+wrong type falls back to the default. set_param() refuses every other key: hooks, permissions, coordinator
+lead rules, retry and merge rules, cloud mode and budget switches are never tunable.
+Files: $TF_STATE/tuning/params.json, $TF_STATE/tuning/frozen (env TF_STATE, default ~/.claude/tierflow).
+"""
+import json
+import os
+import sys
+import time
+
+STATE = os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+TDIR = os.path.join(STATE, "tuning")
+PARAMS = os.path.join(TDIR, "params.json")
+FROZEN = os.path.join(TDIR, "frozen")
+
+# key: (default, low, high, fitted from the ledger)
+SPEC = {
+    "cloud_min_minutes": (20, 5, 120, True),        # est. local wall minutes from which repo-only work prefers the cloud
+    "small_edit_max_files": (2, 1, 4, True),        # a write set this small stays local
+    "cloud_stuck_min": (90, 30, 240, True),         # a cloud step with no PR and no commits after this is silent
+    "deadline_mult": (1.5, 1.2, 3.0, True),         # suggested deadline = p90 of passing runs x this
+    "cloud_start_tokens": (60000, 20000, 300000, False),  # fixed start cost of a cloud session (not visible: owner-set)
+    "min_samples": (5, 3, 30, False),               # rows a bucket needs before the ledger beats the priors
+    "escalate_rate_max": (0.3, 0.1, 0.6, False),    # escalate/fail rate that moves a routing bucket one step up
+    "capped_rate_max": (0.25, 0.1, 0.6, False),     # turn-capped rate that marks a bucket split=yes
+    "budget_alert_ratio": (1.25, 1.05, 2.0, True),  # spent / forecast p90 above this is "over" (an alert, never a stop)
+    "train_due_drafts": (6, 2, 30, False),          # unverified cloud drafts that make the merge train due
+}
+
+
+class Forbidden(Exception):
+    """A key the tuner may never change."""
+
+
+def _read():
+    try:
+        with open(PARAMS, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def clamp(key, value):
+    default, lo, hi, _ = SPEC[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    v = min(max(value, lo), hi)
+    return int(round(v)) if isinstance(default, int) else round(float(v), 4)
+
+
+def load_params():
+    raw = _read()
+    return {k: clamp(k, raw.get(k, SPEC[k][0])) for k in SPEC}
+
+
+def get(key):
+    return load_params()[key]
+
+
+def set_param(key, value, reason=""):
+    """Write one allowed key, clamped. Returns (old, new). Raises Forbidden for any other key."""
+    if key not in SPEC:
+        raise Forbidden(key)
+    cur = load_params()
+    old, new = cur[key], clamp(key, value)
+    raw = {k: v for k, v in _read().items() if k in SPEC}
+    raw[key] = new
+    os.makedirs(TDIR, exist_ok=True)
+    tmp = PARAMS + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(raw, f, indent=1, sort_keys=True)
+    os.replace(tmp, PARAMS)
+    return old, new
+
+
+def frozen():
+    return os.path.exists(FROZEN)
+
+
+def cmd_show():
+    p = load_params()
+    for k, (d, lo, hi, fit) in SPEC.items():
+        print(f"{k}={p[k]} default={d} bounds={lo}..{hi}{' fitted' if fit else ''}")
+    if frozen():
+        print("FROZEN: the tuner applies nothing (tf-tune unfreeze)")
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    cmd = argv[0]
+    if cmd == "show":
+        return cmd_show()
+    if cmd == "freeze":
+        os.makedirs(TDIR, exist_ok=True)
+        with open(FROZEN, "w", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%dT%H:%M") + "\n")
+        print("frozen")
+        return 0
+    if cmd == "unfreeze":
+        try:
+            os.remove(FROZEN)
+        except OSError:
+            pass
+        print("unfrozen")
+        return 0
+    print(f"tf-tune: unknown command {cmd}", file=sys.stderr)
+    return 6
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

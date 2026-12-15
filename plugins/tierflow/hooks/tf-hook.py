@@ -3,7 +3,9 @@
 Env: TF_STATE (default ~/.claude/tierflow) holds hooks-mode (warn|block) and hook-log.jsonl.
 
   H1 pre-agent    : general-purpose/empty type, or a call-level model that is not a Claude alias.
-  H2 subagent-stop: log tokens always. Non-empty tierflow reply without receipt keys: warn only.
+  H2 subagent-stop: log tokens always, and one ledger row ($TF_STATE/metrics/ledger.jsonl: model, turns, wall,
+                    brief lines, result, step; effort from the matching dispatch). Missing receipt keys: warn only.
+  pre-agent also notes each dispatch's effort and model (metrics/dispatch.jsonl) so the stop row can carry them.
   H3 pre-tool     : tierflow:verifier running a write-like Bash command.
   H4 pre-tool     : Edit/Write/Bash on Claude settings files (denied in every mode). In Bash: redirects,
                     heredocs, rm/mv/tee/sed -i and copy tools. A script that opens the file itself is not seen.
@@ -156,7 +158,13 @@ def h34(inp, m):
 
 
 def mission_active(inp):
-    """Project name of an IN_PROGRESS mission THIS session owns (touched in the last 6 hours), else None.
+    """Project name of an IN_PROGRESS mission THIS session owns (touched in the last 6 hours), else None."""
+    found = _active(inp)
+    return found[0] if found else None
+
+
+def _active(inp):
+    """(project, mission id) of the IN_PROGRESS mission this session owns, else None.
 
     A mission records the session that created or adopted it. One made outside Claude Code has
     no session id; it then matches only its exact folder.
@@ -177,9 +185,9 @@ def mission_active(inp):
         owner, root = mission.get("session"), mission.get("root")
         if owner:
             if owner == sid:
-                return os.path.basename(os.path.dirname(path))
+                return os.path.basename(os.path.dirname(path)), str(mission.get("id", ""))
         elif root and cwd and os.path.realpath(cwd) == os.path.realpath(root):
-            return os.path.basename(os.path.dirname(path))
+            return os.path.basename(os.path.dirname(path)), str(mission.get("id", ""))
     return None
 
 
@@ -207,25 +215,173 @@ def h6(inp, m):
                 f"To work without a mission: tf-mission status DONE --project {project}")
 
 
-def tokens(path):
-    if not isinstance(path, str) or not path:
+USAGE_KEYS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
+SCAN_MAX = 64 * 1024 * 1024
+MDIR = os.path.join(STATE, "metrics")
+
+
+def _ts(v):
+    try:
+        return datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError):
         return None
-    seen = {}
+
+
+def _text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(str(b.get("text", "")) for b in content if isinstance(b, dict) and b.get("type", "text") == "text")
+    return ""
+
+
+def scan(path):
+    """One pass over a subagent transcript: tokens, model, turns (API calls), wall seconds, the brief."""
+    r = {"tokens": None, "model": None, "turns": None, "wall_s": None, "brief_lines": None, "brief_hash": None}
+    if not isinstance(path, str) or not path:
+        return r
+    seen, first, last, read = {}, None, None, 0
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
             for line in f:
+                read += len(line)
+                if read > SCAN_MAX:
+                    break
                 try:
                     d = json.loads(line)
                 except ValueError:
                     continue
-                msg = d.get("message") if isinstance(d, dict) and d.get("type") == "assistant" else None
-                u = msg.get("usage") if isinstance(msg, dict) else None
+                if not isinstance(d, dict):
+                    continue
+                t = d.get("timestamp")
+                if t:
+                    first = first or t
+                    last = t
+                msg = d.get("message") if isinstance(d.get("message"), dict) else None
+                if d.get("type") == "user" and r["brief_lines"] is None and msg is not None:
+                    brief = _text(msg.get("content")).strip()
+                    if brief:
+                        r["brief_lines"] = brief.count("\n") + 1
+                        r["brief_hash"] = hashlib.sha256(brief.encode()).hexdigest()[:16]
+                if d.get("type") != "assistant" or msg is None:
+                    continue
+                if isinstance(msg.get("model"), str) and msg["model"] and not msg["model"].startswith("<"):
+                    r["model"] = msg["model"]
+                u = msg.get("usage")
                 if isinstance(u, dict):
-                    seen[msg.get("id") or len(seen)] = sum(v for k, v in u.items() if k in (
-                        "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens") and isinstance(v, int))
+                    seen[msg.get("id") or len(seen)] = sum(v for k, v in u.items() if k in USAGE_KEYS and isinstance(v, int))
+    except OSError:
+        return r
+    if seen:
+        r["tokens"], r["turns"] = sum(seen.values()), len(seen)
+    a, b = _ts(first), _ts(last)
+    if a is not None and b is not None:
+        r["wall_s"] = round(max(0.0, b - a))
+    return r
+
+
+def tokens(path):
+    return scan(path)["tokens"]
+
+
+def short_model(m):
+    m = (m or "").lower()
+    for k in ("opus", "sonnet", "haiku", "fable"):
+        if k in m:
+            return k
+    return m[:24] or None
+
+
+def max_turns(role):
+    """maxTurns from the plugin's agent file for a tierflow role, else None."""
+    name = role.split(":", 1)[1] if role.startswith("tierflow:") else ""
+    if not re.fullmatch(r"[a-z]+", name):
+        return None
+    try:
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "agents", name + ".md"), encoding="utf-8") as f:
+            m = re.search(r"(?m)^maxTurns:\s*(\d+)", f.read(4000))
+        return int(m.group(1)) if m else None
     except OSError:
         return None
-    return sum(seen.values())
+
+
+def outcome(msg):
+    """Result from a worker's receipt: pass, fail, partial, escalate, blocked, or None without one."""
+    if re.search(r"(?m)^\s*ESCALATE\b|RESULT:\s*ESCALATE", msg):
+        return "escalate"
+    v = re.search(r"VERDICT:\s*(PASS|FAIL)", msg)
+    if v:
+        return v.group(1).lower()
+    v = re.search(r"RESULT:\s*(done|partial|failed|blocked)", msg, re.I)
+    if v:
+        return {"done": "pass", "failed": "fail"}.get(v.group(1).lower(), v.group(1).lower())
+    if "ANSWER:" in msg or "Execution DAG" in msg:
+        return "pass"
+    return None
+
+
+def note_dispatch(inp):
+    """pre-agent: remember the brief's hash with the effort and model asked for (the stop hook joins on it)."""
+    ti = inp.get("tool_input")
+    if not isinstance(ti, dict) or not isinstance(ti.get("prompt"), str):
+        return
+    try:
+        os.makedirs(MDIR, exist_ok=True)
+        rec = {"h": hashlib.sha256(ti["prompt"].strip().encode()).hexdigest()[:16], "ts": int(datetime.now().timestamp()),
+               "effort": ti.get("effort") if isinstance(ti.get("effort"), str) else None,
+               "model": ti.get("model") if isinstance(ti.get("model"), str) else None,
+               "role": ti.get("subagent_type") if isinstance(ti.get("subagent_type"), str) else None}
+        path = os.path.join(MDIR, "dispatch.jsonl")
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec) + "\n")
+        if os.path.getsize(path) > 512 * 1024:  # keep it small: only recent dispatches are ever joined
+            with open(path, encoding="utf-8") as f:
+                tail = f.readlines()[-500:]
+            with open(path + ".tmp", "w", encoding="utf-8") as f:
+                f.writelines(tail)
+            os.replace(path + ".tmp", path)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def find_dispatch(h):
+    if not h:
+        return {}
+    try:
+        with open(os.path.join(MDIR, "dispatch.jsonl"), "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 128 * 1024))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return {}
+    for line in reversed(lines):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(d, dict) and d.get("h") == h:
+            return d
+    return {}
+
+
+def ledger_row(inp, at, msg, sc):
+    try:
+        res = outcome(msg)
+        mt = max_turns(at)
+        if res is None and mt and sc["turns"] and sc["turns"] >= mt:
+            res = "capped"
+        step = re.search(r"STEP:\s*([A-Za-z0-9._-]+)", msg)
+        disp = find_dispatch(sc["brief_hash"])
+        act = _active(inp) or ("", "")
+        row = {"ts": int(datetime.now().timestamp()), "src": "hook", "role": at or None, "side": "local",
+               "model": short_model(sc["model"]) or short_model(disp.get("model")), "effort": disp.get("effort"),
+               "tokens": sc["tokens"], "turns": sc["turns"], "wall_s": sc["wall_s"], "brief_lines": sc["brief_lines"],
+               "result": res, "step": step.group(1) if step else None, "project": act[0] or None, "mission": act[1] or None}
+        os.makedirs(MDIR, exist_ok=True)
+        with open(os.path.join(MDIR, "ledger.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps({k: v for k, v in row.items() if v is not None}, sort_keys=True) + "\n")
+    except (OSError, ValueError, TypeError):
+        pass
 
 
 def h2(inp, m):
@@ -234,7 +390,9 @@ def h2(inp, m):
     msg = msg if isinstance(msg, str) else ""
     keys = ("STEP:", "VERDICT:", "ANSWER:", "TARGET FILES:", "Execution DAG", "ESCALATE:")
     miss = at.startswith("tierflow:") and bool(msg.strip()) and not any(k in msg for k in keys)
-    log("subagent-stop", inp, "H2" if miss else "-", m, "warn" if miss else "log", tokens(inp.get("agent_transcript_path")))
+    sc = scan(inp.get("agent_transcript_path"))
+    log("subagent-stop", inp, "H2" if miss else "-", m, "warn" if miss else "log", sc["tokens"])
+    ledger_row(inp, at, msg, sc)
     return None  # receipts are advisory: never block a finished agent (re-prompt doubles tokens)
 
 
@@ -270,6 +428,8 @@ def main(argv):
         if not isinstance(inp, dict):
             return 0
         m = mode()
+        if ev == "pre-agent":
+            note_dispatch(inp)
         if ev == "pre-tool":
             out = h34(inp, m) or h6(inp, m)
         else:
