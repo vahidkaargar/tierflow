@@ -124,3 +124,54 @@ has "$(tail -n 1 "$LEDGER")" '"rework": 1' "reopening a pass step is rework"
 chmod 000 "$TF_STATE/metrics"; rc=0; MP step S1 fail >/dev/null 2>&1 || rc=$?; chmod 755 "$TF_STATE/metrics"
 eq "$rc" "0" "ledger write failure never fails tf-mission"
 MP status DONE >/dev/null
+
+# ---- T5 capability file and .tierflow whitelist ----
+DR(){ python3 -I "$D/plugins/tierflow/bin/tf-doctor" "$@" 2>&1; }
+R5="$V/repo5"; mkdir -p "$R5/.tierflow"; ( cd "$R5" && git init -q . )
+printf '*\n' > "$R5/.tierflow/.gitignore"
+( cd "$R5" && TF_COORD_DIR= python3 -I "$D/plugins/tierflow/bin/tf-coord" digest >/dev/null 2>&1 || true )
+has "$(cat "$R5/.tierflow/.gitignore")" "!capabilities.json" "old * gitignore rewritten to the whitelist"
+has "$(cat "$R5/.tierflow/.gitignore")" "!receipts/**" "whitelist keeps receipts"
+( cd "$R5" && touch .tierflow/leads.json .tierflow/capabilities.json .tierflow/worker-rules.md && mkdir -p .tierflow/receipts/m1 && touch .tierflow/receipts/m1/S1.json )
+st5="$(cd "$R5" && git status --porcelain --untracked-files=all)"
+has "$st5" ".tierflow/capabilities.json" "capabilities.json can be committed"
+has "$st5" ".tierflow/receipts/m1/S1.json" "receipts can be committed"
+no "$st5" "leads.json" "local data stays ignored"
+printf 'custom\n' > "$R5/.tierflow/.gitignore"
+( cd "$R5" && python3 -I "$D/plugins/tierflow/bin/tf-coord" digest >/dev/null 2>&1 || true )
+eq "$(cat "$R5/.tierflow/.gitignore")" "custom" "custom gitignore kept"
+rm -rf "$R5/.tierflow"
+eq "$(cd "$R5" && python3 -I -c "$PYL"'d=L(sys.argv[1]); c=d.caps(); print(c["local"]["heavy_slots"], c["cloud"]["docker"], c["cloud"]["model_flag"], c["fast_checks"])' "$D/plugins/tierflow/bin/tf-doctor")" "1 False False []" "caps defaults without a file"
+mkdir -p "$R5/.tierflow"; printf '{"local":{"heavy_slots":2},"cloud":{"docker":"yes","setup":["npm ci"]},"fast_checks":["npm run lint"],"test_map":{"src/":"npm test -- {files}"}}' > "$R5/.tierflow/capabilities.json"
+eq "$(cd "$R5" && python3 -I -c "$PYL"'d=L(sys.argv[1]); c=d.caps(); print(c["local"]["heavy_slots"], c["cloud"]["docker"], c["cloud"]["setup"], c["fast_checks"])' "$D/plugins/tierflow/bin/tf-doctor")" "2 False ['npm ci'] ['npm run lint']" "caps merges a file, wrong types fall back"
+
+# ---- T6 tf-doctor ----
+pj="$(DR probe --json)"
+for k in '"tierflow"' '"python"' '"git"' '"boot_id"' '"cores"' '"docker"'; do has "$pj" "$k" "probe has $k"; done
+has "$(DR probe)" "tierflow=" "probe text form"
+eq "$(cd "$R5" && DR tests --files src/a.ts,src/b.ts,docs/x.md)" "npm test -- src/a.ts src/b.ts" "mapped tests for changed files"
+rm -rf "$R5/.tierflow"
+o="$(cd "$R5" && DR init)"
+for f in capabilities.json worker-rules.md bootstrap.sh .gitignore; do has "$o" "wrote .tierflow/$f" "init writes $f"; [ -s "$R5/.tierflow/$f" ] && ok || { echo "FAIL: $f empty"; exit 1; }; done
+has "$(cd "$R5" && DR init)" "kept .tierflow/worker-rules.md" "init never overwrites"
+bash -n "$R5/.tierflow/bootstrap.sh" && ok || { echo "FAIL: bootstrap syntax"; exit 1; }
+bs="$(cat "$R5/.tierflow/bootstrap.sh")"
+no "$bs" "read -s" "bootstrap reads no secret"; no "$bs" "TOKEN" "bootstrap has no token"; no "$bs" "__TF_VERSION__" "bootstrap version filled in"
+[ "$(grep -c . "$R5/.tierflow/worker-rules.md")" -le 60 ] && ok || { echo "FAIL: worker-rules over 60 lines"; exit 1; }
+has "$(cat "$R5/.tierflow/worker-rules.md")" "RESULT" "worker rules carry the receipt schema"
+python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$R5/.tierflow/capabilities.json" && ok || { echo "FAIL: capabilities.json not JSON"; exit 1; }
+# bootstrap runs offline: no kit download (TF_BOOTSTRAP_OFFLINE), toolchain check, setup, probe line
+printf '{"toolchains":{"python3":"*","no-such-tool-xyz":"*"},"cloud":{"setup":["echo setup-ran > %s/setup.txt"]}}' "$V" > "$R5/.tierflow/capabilities.json"
+bo="$(cd "$R5" && PATH="$D/plugins/tierflow/bin:$PATH" TF_BOOTSTRAP_OFFLINE=1 bash .tierflow/bootstrap.sh 2>&1)"; rc=$?
+eq "$rc" "0" "bootstrap exits 0"; has "$bo" "BOOTSTRAP missing=no-such-tool-xyz" "bootstrap lists missing toolchains"
+has "$(cat "$V/setup.txt")" "setup-ran" "bootstrap runs cloud setup"
+# parity: local probe vs a cloud probe found in a receipt
+printf '{"toolchains":{"python":"*","git":"*"}}' > "$R5/.tierflow/capabilities.json"
+lp="$(cd "$R5" && python3 -I -c 'import json,sys; print(json.loads(sys.stdin.read())["python"])' <<< "$pj")"
+mkdir -p "$R5/.tierflow/receipts/m1"; printf '{"v":1,"step":"S1","env":{"python":"%s","git":"1.0.0","tierflow":"0.9.0"}}' "$lp" > "$R5/.tierflow/receipts/m1/S1.json"
+rc=0; pa="$(cd "$R5" && DR parity)" || rc=$?
+eq "$rc" "1" "parity drift rc 1"; has "$pa" "ok python" "parity ok line"; has "$pa" "drift git" "parity drift line"; has "$pa" "drift tierflow" "parity checks the kit version"
+printf '{"v":1,"step":"S1","env":{"python":"%s"}}' "$lp" > "$R5/.tierflow/receipts/m1/S1.json"
+has "$(cd "$R5" && DR parity || true)" "missing cloud git" "parity: missing on the cloud side"
+rm -rf "$R5/.tierflow/receipts"
+has "$(cd "$R5" && DR parity || true)" "no cloud probe" "parity without cloud data"
