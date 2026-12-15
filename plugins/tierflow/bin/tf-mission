@@ -29,6 +29,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 from datetime import datetime
 
 STATE = os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
@@ -156,6 +157,37 @@ def extra(v):
     return f" [{'; '.join(parts)}]" if parts else ""
 
 
+def measure(path, m, sid, st, prev, new):
+    """Ledger rows (tf-metrics) for a step's state change: wall time from doing to its end, and rework when a
+    passed step is reopened. Measuring never fails the command."""
+    try:
+        t = int(time.time())
+        row = None
+        if new == "doing" and prev != "doing":
+            st["t0"] = t
+        if prev == "doing" and new in ("pass", "fail", "done", "blocked"):
+            row = {"result": new, "wall_s": max(0, t - int(st.get("t0") or t))}
+        elif prev == "pass" and new in ("todo", "doing", "fail"):
+            row = {"rework": 1}
+        if row is None:
+            return
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("tf_metrics", os.path.join(os.path.dirname(os.path.realpath(__file__)), "tf-metrics"))
+        spec = importlib.util.spec_from_loader("tf_metrics", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        try:
+            att = int(st.get("attempt") or 1)
+        except ValueError:
+            att = 1
+        where = st.get("where") if st.get("where") in ("local", "cloud") else "local"
+        mod.append(dict(row, src="mission", project=os.path.basename(os.path.dirname(path)), mission=m.get("id"), step=sid,
+                        attempt=att, role=st.get("agent") or None, side=where, kind=st.get("kind") or None))
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def need(project, allowed, status="IN_PROGRESS"):
     """The first mission this caller is allowed to use, else exit 2 and say why."""
     found = missions(project, status)
@@ -243,6 +275,7 @@ def main(argv):
         m["log"].append(red(f"{now()} {a.event} agent={a.agent} tier={a.tier} effort={a.effort}"))
     elif a.cmd == "step":
         st = m["steps"].setdefault(a.id, {})
+        measure(path, m, a.id, st, st.get("state"), a.state)
         st.update({"state": a.state, "agent": a.agent or st.get("agent", ""), "note": red(a.note)})
         for f, (key, n) in FIELDS.items():
             if getattr(a, f) is not None:
