@@ -24,7 +24,8 @@ Usage:
                                       LAUNCH|WAIT, TRAIN (merge train; tick never merges or deploys). Reads no transcript or log.
   tf-coord tail [-n N]                cap a worker's report or output from stdin: last N lines, each short
 
-Data lives in <repo>/.tierflow/ (a .gitignore inside keeps it out of git): coord-rules.json, leads.json,
+Data lives in <repo>/.tierflow/ (a whitelist .gitignore inside keeps it out of git; only the contract files
+capabilities.json, worker-rules.md, fast-verify.md, bootstrap.sh and receipts/ can be committed): coord-rules.json, leads.json,
 leads/<id>.md (full detail, never sent), outbox.md (batches for a leader that pulls), decisions.log.
 Env: TF_COORD_DIR (data folder), TF_STATE. Exit: 0 ok, 3 nothing due, 6 bad input, 10 lead needed.
 """
@@ -95,10 +96,13 @@ def home():
             root = os.getcwd()
         d = os.path.join(root, ".tierflow")
     os.makedirs(os.path.join(d, "leads"), exist_ok=True)
-    gi = os.path.join(d, ".gitignore")
-    if not os.path.exists(gi):
-        with open(gi, "w", encoding="utf-8") as f:
-            f.write("*\n")
+    try:
+        _load("tf_doctor", "tf-doctor").ensure_gitignore(d)  # local data ignored; the contract files can be committed
+    except Exception:  # noqa: BLE001
+        gi = os.path.join(d, ".gitignore")
+        if not os.path.exists(gi):
+            with open(gi, "w", encoding="utf-8") as f:
+                f.write("*\n")
     return d
 
 
