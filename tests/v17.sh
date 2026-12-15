@@ -79,16 +79,16 @@ python3 -I -c "$PYL"'t=L(sys.argv[1]); t.append({"src":"hook","note":"x"*10, "te
 no "$(tail -n 1 "$LEDGER")" "secret" "ledger keeps only schema fields"
 
 # ---- T3 SubagentStop hook enrichment ----
-tr(){ # file nTurns model stepline
+mktr(){ # file nTurns model
   : > "$1"; printf '{"type":"user","timestamp":"2026-12-15T10:00:00.000Z","message":{"role":"user","content":"Brief line 1\\nline 2\\nline 3"}}\n' >> "$1"
   i=0; while [ $i -lt "$2" ]; do i=$((i+1)); printf '{"type":"assistant","timestamp":"2026-12-15T10:%02d:00.000Z","message":{"id":"m%s","model":"%s","usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":100}}}\n' $((i<59?i:59)) "$i" "$3" >> "$1"; done; }
-tr "$V/t1.jsonl" 3 claude-sonnet-4-5-20250929
+mktr "$V/t1.jsonl" 3 claude-sonnet-4-5-20250929
 c0="$(lcount)"
 printf '%s' "{\"agent_type\":\"tierflow:builder\",\"agent_transcript_path\":\"$V/t1.jsonl\",\"last_assistant_message\":\"STEP: S4 | RESULT: done\\nFILES: a\"}" | python3 -I "$H" subagent-stop
 eq "$(lcount)" "$((c0+1))" "hook writes one ledger row"
 row="$(tail -n 1 "$LEDGER")"
 for kv in '"src": "hook"' '"model": "sonnet"' '"turns": 3' '"wall_s": 180' '"result": "pass"' '"step": "S4"' '"brief_lines": 3' '"tokens": 345' '"side": "local"'; do has "$row" "$kv" "hook row $kv"; done
-tr "$V/t2.jsonl" 40 claude-haiku-4-5
+mktr "$V/t2.jsonl" 40 claude-haiku-4-5
 printf '%s' "{\"agent_type\":\"tierflow:builder\",\"agent_transcript_path\":\"$V/t2.jsonl\",\"last_assistant_message\":\"I was still working on\"}" | python3 -I "$H" subagent-stop
 has "$(tail -n 1 "$LEDGER")" '"result": "capped"' "builder at maxTurns without receipt is capped"
 printf '%s' "{\"agent_type\":\"tierflow:sprinter\",\"agent_transcript_path\":\"$V/t1.jsonl\",\"last_assistant_message\":\"ESCALATE: needs builder - two steps\"}" | python3 -I "$H" subagent-stop
@@ -213,3 +213,106 @@ rm -f "$TF_STATE/tuning/overrides.json"
 mkdir -p "$V/.tierflow"; printf '{"local_only":["hostd"]}' > "$V/.tierflow/capabilities.json"; ( cd "$V" && git init -q . 2>/dev/null || true )
 has "$(RP --cloud yes 'run mutation tests for hostd on all packages')" "place=local why=hard:hostd" "capability local_only word"
 rm -rf "$V/.tierflow"
+
+# ---- T8-T10 handoff: lean brief, receipts, train, reclaim, lost jobs ----
+export GIT_CONFIG_GLOBAL="$TF_STATE/gitconfig" TF_PROJECT=p4 TF_CLOUD_CMD="$CL/fake-claude" TF_LOAD=0.1 TF_CORES=8 TF_AVAIL_MB=9000
+B2="$V/bare2.git"; W2="$V/app2"; G="$V/gh"; mkdir -p "$G/prs" "$G/rc" "$G/br"
+git config --global url."$B2".insteadOf https://github.com/acme/app2.git
+git init -q --bare "$B2"; git init -q "$W2"
+( cd "$W2" && mkdir -p src docs && for f in a b c d; do echo "$f" > src/$f.py; done && echo plan > docs/plan.md && git add -A && git commit -qm init \
+  && git remote add origin https://github.com/acme/app2.git && git push -qu origin main )
+cat > "$G/fake-gh" <<GH
+#!/bin/sh
+G="$G"
+GH
+cat >> "$G/fake-gh" <<'GH'
+a="$*"
+case "$a" in
+  *"pulls?head="*) b="${a#*head=acme:}"; b="${b%%&*}"; s="$(basename "$b" | sed 's/-r[0-9]*$//')"; cat "$G/prs/$s.json" 2>/dev/null || echo '[]';;
+  *"/contents/.tierflow/receipts/"*) f="${a##*/}"; f="${f%%\?*}"; s="${f%.json}"; [ -f "$G/rc/$s.json" ] && cat "$G/rc/$s.json" || { echo '{"message":"Not Found"}'; exit 1; };;
+  *"/files"*) echo '[{"filename":"src/a.py","additions":3,"deletions":1}]';;
+  *"/branches/"*) s="$(basename "${a##*/branches/}" | sed 's/-r[0-9]*$//')"; [ -f "$G/br/$s.json" ] && cat "$G/br/$s.json" || { echo '{"message":"Branch not found"}'; exit 1; };;
+  *search/issues*) echo '{"items":[]}';;
+  *"pulls?state=open"*) echo '[]';;
+  *labels*) echo '[]';;
+  *) echo '{}';;
+esac
+GH
+chmod +x "$G/fake-gh"; export TF_GH="$G/fake-gh"
+C2(){ ( cd "$W2" && python3 -I "$D/plugins/tierflow/bin/tf-cloud" "$@" 2>&1 ); }
+M2(){ ( cd "$W2" && python3 -I "$D/plugins/tierflow/bin/tf-mission" "$@" 2>&1 ); }
+K2(){ ( cd "$W2" && TF_COORD_DIR="$V/coord4" python3 -I "$D/plugins/tierflow/bin/tf-coord" "$@" 2>&1 ); }
+mid="$(basename "$(M2 new "p4 mission")" .json)"; M2 cloud on >/dev/null
+M2 step S1 todo --agent tierflow:builder --files src/a.py --accept "pytest -q tests/test_a.py" --note "fix a" >/dev/null
+lg="$(C2 brief S1)"
+has "$lg" "This message is your whole brief" "no committed rules: legacy brief"
+# commit the contract files
+( cd "$W2" && python3 -I "$D/plugins/tierflow/bin/tf-doctor" init >/dev/null && git add -A .tierflow && git commit -qm rules && git push -q )
+bf="$(C2 brief S1)"
+[ "$(printf '%s\n' "$bf" | wc -l | tr -d ' ')" -le 12 ] && ok || { echo "FAIL: lean brief over 12 lines: $bf"; exit 1; }
+[ "${#bf}" -le 2000 ] && ok || { echo "FAIL: lean brief over 2000 chars"; exit 1; }
+has "$bf" "read .tierflow/worker-rules.md" "lean brief points to the rules file"
+has "$bf" "bash .tierflow/bootstrap.sh" "lean brief runs the bootstrap"
+has "$bf" ".tierflow/receipts/$mid/S1.json" "lean brief names the receipt path"
+has "$bf" "Accept: pytest -q tests/test_a.py" "lean brief keeps the acceptance command"
+has "$bf" "Ask nothing" "no back-and-forth"
+M2 step S2 todo --agent tierflow:builder --files src/b.py --note "fix b" --detail "$(printf 'x%.0s' $(seq 1 500))" >/dev/null
+has "$(C2 brief S2)" "This message is your whole brief" "long detail without a ref: legacy brief"
+M2 step S2 todo --agent tierflow:builder --files src/b.py --note "fix b" --detail "" --detail-ref docs/plan.md >/dev/null
+has "$(C2 brief S2)" "Detail file: docs/plan.md" "detail ref in the lean brief"
+M2 step S3 todo --agent tierflow:builder --files src/c.py --note "fix c" >/dev/null
+M2 step S4 todo --agent tierflow:builder --files src/d.py --note "fix d" >/dev/null
+for s in S1 S2 S3; do C2 dispatch "$s" >/dev/null; done
+eq "$(M2 show --json | python3 -I -c 'import json,sys;s=json.load(sys.stdin)["steps"];print(s["S1"]["brief"],s["S1"]["state"])')" "lean doing" "dispatch records the brief kind"
+# PRs: S1 with a receipt file, S2 body only, S3 blocked
+pr(){ printf '[{"number":%s,"state":"open","draft":true,"html_url":"https://github.com/acme/app2/pull/%s","head":{"ref":"tf/%s/%s"},"body":"%s","labels":[],"created_at":"2026-12-15T10:00:00Z"}]' "$1" "$1" "$mid" "$2" "$3" > "$G/prs/$2.json"; }
+rcpt(){ python3 -I -c 'import base64,json,sys; print(json.dumps({"content": base64.b64encode(sys.argv[1].encode()).decode(), "encoding":"base64"}))' "$2" > "$G/rc/$1.json"; }
+pr 11 S1 'STEP: S1 | RESULT: done'; rcpt S1 "{\"v\":1,\"mission\":\"$mid\",\"step\":\"S1\",\"result\":\"done\",\"verified\":\"yes\",\"checks\":[{\"cmd\":\"npm run lint\",\"rc\":0}],\"files\":[\"src/a.py\"],\"model\":\"sonnet\",\"turns\":12,\"wall_min\":34,\"env\":{\"python\":\"3.12.3\",\"tierflow\":\"1.7.0\"}}"
+pr 12 S2 'STEP: S2 | RESULT: done\nWORKER-VERIFIED: no'
+pr 13 S3 'STEP: S3 | RESULT: blocked'; rcpt S3 "{\"v\":1,\"step\":\"S3\",\"result\":\"blocked\",\"verified\":\"no\",\"blocker\":\"needs the vault service\"}"
+c0="$(lcount)"; po="$(C2 poll)"
+has "$po" "S1 cloud pr=https://github.com/acme/app2/pull/11" "poll finds S1"
+eq "$(M2 show --json | python3 -I -c 'import json,sys;s=json.load(sys.stdin)["steps"];print(s["S1"]["state"],s["S1"]["wverified"],s["S2"]["state"],s["S3"]["state"])')" "done yes done blocked" "poll reads receipts: verified, body-only, blocked"
+has "$(M2 show --json)" "needs the vault service" "blocker text kept on the step"
+cr="$(grep '"src": "cloud"' "$LEDGER" | grep '"step": "S1"' | tail -n 1)"
+for kv in '"receipt": "file"' '"result": "pass"' '"wall_s": 2040' '"model": "sonnet"' '"brief": "lean"' '"side": "cloud"'; do has "$cr" "$kv" "cloud ledger row $kv"; done
+has "$(grep '"src": "cloud"' "$LEDGER" | grep '"step": "S2"' | tail -n 1)" '"receipt": "body"' "body-only receipt measured"
+[ -f "$TF_STATE/cloud-probes/$mid-S1.json" ] && ok || { echo "FAIL: cloud probe not saved"; exit 1; }
+C2 poll >/dev/null; eq "$(grep '"src": "cloud"' "$LEDGER" | grep -c '"step": "S1"')" "1" "a second poll adds no row"
+rv="$(C2 receipt S1)"; has "$rv" "result=done verified=yes" "receipt command"; has "$rv" "files=1 +3 -1" "receipt shows the diff stat"
+[ "$(printf '%s\n' "$rv" | wc -l | tr -d ' ')" -le 8 ] && ok || { echo "FAIL: receipt over 8 lines"; exit 1; }
+# T9 merge train: S1 and S4 verified (S4 conflicts with S1), S2 not verified
+br(){ ( cd "$W2" && git switch -q -c "tf/$mid/$1" main && printf '%s\n' "$3" > "$2" && git commit -qam "$1" && git push -q origin "tf/$mid/$1" && git switch -q main ); }
+br S1 src/a.py "a from S1"; br S4 src/a.py "a from S4"; br S2 src/b.py "b from S2"
+M2 step S4 done --where cloud --pr https://github.com/acme/app2/pull/14 --branch "tf/$mid/S4" --worker-verified yes --accept "true" >/dev/null
+M2 step S2 done --where cloud --pr https://github.com/acme/app2/pull/12 --branch "tf/$mid/S2" --worker-verified no >/dev/null
+tp="$(C2 train)"; has "$tp" "TRAIN-PLAN prs=#11 #14" "train plan lists verified drafts in order"; no "$tp" "#12" "unverified draft not in the train"
+ta="$(C2 train --apply)"
+has "$ta" "TRAIN-STAGED" "train staged"; has "$ta" "prs=#11" "first PR merged"; has "$ta" "dropped=#14" "conflicting PR dropped"
+has "$ta" "accept=pytest -q tests/test_a.py" "train prints the acceptance commands"
+tpath="$(printf '%s' "$ta" | sed -n 's/.*path=\([^ ]*\).*/\1/p')"
+eq "$(cat "$tpath/src/a.py")" "a from S1" "combined tip has S1's change"
+has "$(C2 train --apply --half 2)" "prs=#14" "second half stages the rest"
+C2 train --clean >/dev/null; [ ! -d "$tpath" ] && ok || { echo "FAIL: train worktree left"; exit 1; }
+# T10 tick: reclaim a silent cloud step, keep a slow one, LOST jobs, TRAIN-DUE
+old=$(( $(date +%s) - 4*3600 ))
+M2 step R1 doing --agent tierflow:builder --where cloud --files docs/r1.md --cloud-session session_R1 --branch "tf/$mid/R1" --attempt 1 --started $old >/dev/null
+M2 step R2 doing --agent tierflow:builder --where cloud --files docs/r2.md --cloud-session session_R2 --branch "tf/$mid/R2" --attempt 1 --started $old >/dev/null
+printf '{"name":"x","commit":{"commit":{"committer":{"date":"%s"}}}}' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$G/br/R2.json"
+t="$(K2 tick)"
+has "$t" "RECLAIM? R1" "silent step found (dry)"; no "$t" "R2" "a step with recent commits is slow, not silent"
+t="$(K2 tick --apply)"
+has "$t" "RECLAIM R1 -> local" "silent step reclaimed"
+eq "$(M2 show --json | python3 -I -c 'import json,sys;s=json.load(sys.stdin)["steps"]["R1"];print(s["state"],s["where"])')" "fail local" "reclaimed step runs here next"
+has "$(grep '"step": "R1"' "$LEDGER" | tail -n 1)" '"result": "lost"' "reclaim measured as lost"
+has "$(C2 split)" "R1 local" "split places the reclaimed step here"
+mkdir -p "$TF_STATE/watch"; now=$(( $(date +%s) * 1000 ))
+printf '{"tasks":{"gate-z1":{"task":"gate-z1","pid":999999999,"start":"1","cmd":"npm run gate","deadline":3600,"startedAt":%s,"lastOutput":%s}}}' $((now-3600000)) $((now-600000)) > "$TF_STATE/watch/registry.json"
+has "$(K2 tick)" "LOST gate-z1 -> rerun" "lost job reported once"
+no "$(K2 tick)" "LOST gate-z1" "lost job not repeated"
+printf '{"train_due_drafts": 2}' > "$TF_STATE/tuning/params.json"
+has "$(K2 tick)" "TRAIN-DUE" "many unverified drafts make the train due"
+rm -f "$TF_STATE/tuning/params.json" "$TF_STATE/watch/registry.json"
+[ "$(K2 tick | wc -l | tr -d ' ')" -le 8 ] && ok || { echo "FAIL: tick over 8 lines"; exit 1; }
+M2 status DONE >/dev/null
+unset GIT_CONFIG_GLOBAL TF_PROJECT TF_CLOUD_CMD TF_GH TF_LOAD TF_CORES TF_AVAIL_MB

@@ -19,9 +19,11 @@ Usage:
   tf-coord answer "<id> <pick> [note]"   record the leader's one-line reply (several: one per line or ';')
   tf-coord digest                     status in report_lines lines: work state, LOCAL and CLOUD step counts, open leads, own decisions
   tf-coord gate <id> pass|fail|show   store a gate result in .tierflow/gates.json (show: print it)
-  tf-coord tick [--apply]             one monitor pass, 8 lines at most: cloud poll, failed or stuck steps (retry up to
-                                      retry_max, then a lead), free cloud slots (--apply dispatches), LOCAL-HEAVY
-                                      LAUNCH|WAIT, TRAIN (merge train; tick never merges or deploys). Reads no transcript or log.
+  tf-coord tick [--apply]             one monitor pass, 8 lines at most: cloud poll, failed steps (retry up to retry_max,
+                                      then a lead), silent cloud steps (no PR and no branch commit for cloud_stuck_min:
+                                      RECLAIM to local), blocked receipts (a lead), free cloud slots (--apply dispatches),
+                                      LOCAL-HEAVY LAUNCH|WAIT, TRAIN / TRAIN-DUE (merge train; tick never merges or
+                                      deploys), LOST watched jobs (once each). Reads no transcript or log.
   tf-coord tail [-n N]                cap a worker's report or output from stdin: last N lines, each short
 
 Data lives in <repo>/.tierflow/ (a whitelist .gitignore inside keeps it out of git; only the contract files
@@ -433,7 +435,7 @@ def cmd_tick(d, r, apply):
     steps = m.get("steps", {})
     mid = m["id"]
     cap = int(r["retry_max"])
-    stuck_s = float(os.environ.get("TF_CLOUD_STUCK_MIN", "90") or 90) * 60
+    stuck_s = float(os.environ.get("TF_CLOUD_STUCK_MIN") or tune_param("cloud_stuck_min", 90)) * 60
     # (b) failed or stuck own steps
     acts = []
     for sid, s in steps.items():
@@ -444,29 +446,45 @@ def cmd_tick(d, r, apply):
                 stuck = now() - float(s.get("started") or now()) > stuck_s
             except ValueError:
                 stuck = False
+            if stuck and owner and branch_active(TFC, owner, name, s.get("branch"), stuck_s):
+                stuck = False  # commits keep coming: slow, not silent
+        if cloud and s.get("state") == "blocked":
+            acts.append(f"LEAD {tick_lead(d, r, mid, sid, 'blocked', f'{mid} {sid} cloud worker blocked: ' + str(s.get('note', ''))[:100])} {sid} blocked")
+            continue
         if s.get("state") != "fail" and not stuck:
             continue
         try:
             att = int(s.get("attempt") or 1)
         except ValueError:
             att = 1
-        why = "stuck" if stuck else "fail"
         if is_deploy(sid, s):
+            why = "stuck" if stuck else "fail"
             acts.append(f"LEAD {tick_lead(d, r, mid, sid, 'deploy', f'{mid} {sid} deploy step {why}: leader decides')} {sid} deploy")
+        elif stuck:  # a silent cloud worker is taken back and rerun here
+            mins = int(stuck_s // 60)
+            if not apply:
+                acts.append(f"RECLAIM? {sid} silent {mins}m")
+                continue
+            rc, _ = run_tool("tf-mission", "step", sid, "fail", "--where", "local", "--note", f"reclaimed: silent {mins} min, rerun here")
+            if rc == 0:
+                quiet(cmd_did, d, "requeue", f"{sid} silent cloud worker -> local")
+                met = TFC.metrics()
+                if met:
+                    met.append({"src": "cloud", "mission": mid, "step": sid, "attempt": att, "role": s.get("agent") or None,
+                                "side": "cloud", "result": "lost", "wall_s": int(now() - float(s.get("started") or now()))})
+            acts.append(f"RECLAIM {sid} -> local" + ("" if rc == 0 else f" failed rc={rc}"))
         elif cloud and att < cap:
             if not apply:
-                acts.append(f"RETRY? {sid} {why} attempt {att + 1}")
+                acts.append(f"RETRY? {sid} fail attempt {att + 1}")
                 continue
-            if stuck:
-                run_tool("tf-mission", "step", sid, "fail", "--note", "stuck: no PR")
             rc, o = run_tool("tf-cloud", "dispatch", sid)
             if rc == 0:
-                quiet(cmd_did, d, "retry", f"{sid} {why} attempt {att + 1}")
-            acts.append(f"RETRY {sid} {why} attempt {att + 1} " + ("ok" if rc == 0 else f"failed rc={rc}"))
+                quiet(cmd_did, d, "retry", f"{sid} fail attempt {att + 1}")
+            acts.append(f"RETRY {sid} fail attempt {att + 1} " + ("ok" if rc == 0 else f"failed rc={rc}"))
         elif att >= cap:
-            acts.append(f"LEAD {tick_lead(d, r, mid, sid, 'gate-fail', f'{mid} {sid} {why} after {att} attempts: retry cap {cap}')} {sid} {why} attempts={att}")
+            acts.append(f"LEAD {tick_lead(d, r, mid, sid, 'gate-fail', f'{mid} {sid} fail after {att} attempts: retry cap {cap}')} {sid} fail attempts={att}")
         else:
-            acts.append(f"FAIL {sid} {why} (local: rerun it)")
+            acts.append(f"LOCAL-RERUN {sid}")
     if acts:
         out += [short(x, 140) for x in acts[:2]] + ([f"+{len(acts) - 2} more failed/stuck"] if len(acts) > 2 else [])
     # (c) free cloud slots
@@ -506,8 +524,57 @@ def cmd_tick(d, r, apply):
             have = {str(x["n"]): x for x in prs}
             ready = [f"#{n}" for n in r["train_order"] if n in have and have[n]["wver"] == "yes"]
             out.append("TRAIN: " + (" ".join(ready) if ready else "none ready" + (f" ({problem})" if problem else "")))
+    # (f) many drafts nobody checked here: the merge train is due (a signal, dispatch goes on)
+    drafts = [sid for sid, s in steps.items() if s.get("where") == "cloud" and s.get("state") == "done" and s.get("pr")
+              and s.get("merged") != "yes" and s.get("verify") != "pass"]
+    due = int(tune_param("train_due_drafts", 6))
+    if len(drafts) >= due:
+        out.append(f"TRAIN-DUE {len(drafts)} drafts unchecked here (>= {due}): tf-cloud train --apply, one verifier run")
+    # (g) watched jobs lost to a reboot or a kill, once each
+    lost = lost_jobs(d)
+    if lost:
+        out.append(short(f"LOST {','.join(lost[:2])} -> rerun" + (f" (+{len(lost) - 2})" if len(lost) > 2 else ""), 140))
     print("\n".join(out[:8]))
     return 0
+
+
+def tune_param(key, default):
+    try:
+        return _load("tf_tune", "tf-tune").get(key)
+    except Exception:  # noqa: BLE001
+        return default
+
+
+def branch_active(TFC, owner, name, branch, window_s):
+    """True when the branch got a commit inside the window (the worker is slow, not silent)."""
+    if not branch:
+        return False
+    rc, o = TFC.out(*TFC.gh(), "api", f"repos/{owner}/{name}/branches/{branch}")
+    if rc:
+        return False
+    try:
+        from datetime import datetime
+        date = json.loads(o)["commit"]["commit"]["committer"]["date"]
+        return now() - datetime.fromisoformat(date.replace("Z", "+00:00")).timestamp() < window_s
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
+def lost_jobs(d):
+    """Watched jobs found lost in the last 24 hours and not reported yet."""
+    try:
+        met = _load("tf_metrics", "tf-metrics")
+        quiet(met.ingest_watch, os.path.join(met.STATE, "watch", "registry.json"))
+        rows = [x for x in met.rows(since=int(now()) - 86400, src="watch") if x.get("result") == "lost"]
+    except Exception:  # noqa: BLE001
+        return []
+    seen_path = os.path.join(d, "lost-seen.json")
+    seen = set(rjson(seen_path, []) or [])
+    new = [str(x.get("step")) for x in rows if f"{x.get('step')}@{x.get('ts')}" not in seen]
+    if new:
+        seen |= {f"{x.get('step')}@{x.get('ts')}" for x in rows}
+        wjson(seen_path, sorted(seen)[-500:])
+    return new
 
 
 def cmd_digest(d, r):
