@@ -17,9 +17,20 @@ tf-mission step S3 todo --agent tierflow:builder --note "<what>" --files "src/ap
 2. Header says `ask=once`: mode auto needs the user's yes once per mission. Put it in your one batched question: "N steps can run in the cloud. Each pushes a branch tf/<mission>/<step> and opens a draft PR on GitHub; nothing merges without you." Record the answer: `tf-mission cloud on|off`. Mode `on` (`tf-cloud mode on`) is the user's standing yes; `off` turns cloud off.
 3. `local` rows: dispatch as usual (`tf-mission step ... doing`, Agent tool). `cloud` rows: `tf-cloud dispatch S3` (it records the session; rc 4 = launch failed: run the step locally). Same message, in parallel.
 4. When local work is idle, or a worker returns, run `tf-cloud poll` once (no loops). It marks steps with a PR `done`.
-5. Merges are one at a time: `tf-cloud stage S3` makes a worktree with the base plus the PR merged. Dispatch `tierflow:verifier` with that path and the acceptance commands; checks that need Docker or services run here. Then `tf-mission step S3 done --verify pass|fail --note "<proof>"`.
+5. Several drafts: use the train (below). One draft: `tf-cloud stage S3` makes a worktree with the base plus the PR merged. Dispatch `tierflow:verifier` with that path and the acceptance commands; checks that need Docker or services run here. Then `tf-mission step S3 done --verify pass|fail --note "<proof>"`.
 6. Merge is the user's call: ask with `wrap_up` (batch several), then `tf-cloud land S3`. It merges the PR, pulls this checkout and marks S3 `pass`. rc 5 = merged but this checkout has local commits: tell the user. On FAIL or conflict: `tf-cloud nudge S3 "<fix hint or rebase onto base>"`, `tf-cloud unstage S3`, poll later.
 7. After every receipt or landing, run `tf-cloud split` again: finished steps free slots and unlock deps.
+
+## 1.7: lean briefs, receipts, train, recovery
+- `tf-doctor init` once per repo writes `.tierflow/capabilities.json`, `worker-rules.md`, `bootstrap.sh`; the user reviews
+  and commits them. With `worker-rules.md` committed, briefs are 12 lines and point to it. Long plan text: commit it and
+  pass `--detail-ref <file>`. Mission rules a cloud worker needs must be in a committed file.
+- Results: `tf-cloud receipt S3` (receipt file + diff stat, 8 lines). Never read a cloud transcript; never message a
+  worker except `tf-cloud nudge` for a rebase. A `blocked` receipt becomes a lead.
+- Checking: do not stage drafts one by one. `tf-cloud train --apply` merges every worker-verified draft onto one local
+  worktree; dispatch ONE verifier there with the printed `accept=`. FAIL: `tf-cloud train --apply --half 1`, then `--half 2`.
+  PASS: `tf-coord gate train pass`, then land in order on the user's yes. `tf-cloud train --clean` removes the worktree.
+- A silent cloud step is reclaimed by `tf-coord tick` (`RECLAIM S3 -> local`); run it here (`LOCAL-RERUN S3`).
 
 ## Lean defaults
 Cloud slots default to 3 (`TF_CLOUD_MAX`). Briefs ask for targeted tests only, output through `tail -n 40`, a 15-line PR

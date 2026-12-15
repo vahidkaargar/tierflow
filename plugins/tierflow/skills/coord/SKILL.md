@@ -19,6 +19,10 @@ Roles: the LEADER (Claude Duet or another remote session) only decides. You run 
    - `TRAIN: #A #B`: the gates in `train_gates` all pass. Merge those PRs in that order, one at a time, each only after
      `tf-cloud stage` + verifier + `tf-cloud land`. `TRAIN: waiting gates X`: do nothing yet.
    - `LEAD L<n> ...`: a lead was queued; go to step 3.
+   - `RECLAIM S3 -> local` / `LOCAL-RERUN S3`: a silent cloud worker was taken back; run S3 here (`/tierflow:run` rules).
+   - `TRAIN-DUE <n> drafts`: run `tf-cloud train --apply`, then ONE verifier on the printed path (cloud.md).
+   - `LOST <job> -> rerun`: a watched job died (reboot or kill); rerun it, one heavy job at a time.
+   - `TUNE ...`: the tuner changed a number or a routing bucket by itself (`tf-tune log`); nothing to do.
 2. For any other action, ask `tf-coord decide <kind> "<one line>"` first.
    Kinds: start, retry (add `--attempt N`), route, merge-order, merge, label, rebase, nudge, requeue,
    deploy, spec, security, gate-conflict, gate-fail, scope.
@@ -46,6 +50,12 @@ Roles: the LEADER (Claude Duet or another remote session) only decides. You run 
 - Otherwise do nothing more: the batch is in `.tierflow/outbox.md`, and the leader asks for it ("leads?") and
   you answer with `tf-coord pull`.
 Never send anything but tf-coord output to the leader. Status questions get `tf-coord digest`, nothing more.
+
+## Measure, do not cap (1.7)
+- `tf-coord digest` has a `BUDGET:` line (spent vs forecast). `over` is an alert and one `budget` lead a day, never a stop.
+- Once a day: `tf-metrics anomalies` (hidden caps, deadline-bound jobs, turn caps, lost jobs). Act on a line only by rule;
+  a long job's deadline comes from `tf-metrics deadline "<cmd>"`.
+- Never edit `$TF_STATE/tuning/` by hand; `tf-tune freeze` is the owner's switch.
 
 ## Token rules
 - Never open a transcript, session file, full log or whole diff. Pipe long output through `tf-coord tail -n 40`.

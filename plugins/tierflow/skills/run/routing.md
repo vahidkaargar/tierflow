@@ -8,6 +8,22 @@
 | deep | leader (plans only) | tasks that ask for a plan, design, blueprint or DAG; hard non-read-only work |
 | session | none | images, input > ~150k tokens: do it in this session |
 
+## Placement (1.7): `place=local|cloud`
+Every line also ends with `place=<side> why=<rule>` (and `ovr=<id>`, `split=yes` when the tuner learned something).
+Give what you know: `tf-route --files a,b --needs docker --est-min 40 "<task>"`.
+| why | meaning |
+|---|---|
+| `hard:<word>` | stays here: deploy, secret, docker, e2e, gpu, hostd, local-data, a capability `local_only` word, a need the cloud lacks, a read-only role, or no cloud |
+| `small` | a sprinter step or a write set of `small_edit_max_files` or fewer: a cloud start costs more than the edit |
+| `heavy` | long or CPU-heavy, repo-only (mutation, full suite, coverage, benchmark, `--est-min` >= `cloud_min_minutes`): cloud |
+| `busy` | this machine's heavy slots are full or the load says WAIT: a builder step goes to the cloud |
+| `measured-long` | the ledger says this kind of builder step runs long here: cloud |
+| `forced` / `default` | `--side` / nothing matched: here |
+The cloud side prints its own `model=` (mech lifted to sonnet) and at least effort medium; record them on the step
+(`tf-mission step S3 todo --model sonnet --effort medium`) so the brief names them. `split=yes`: send the step as two
+smaller steps. A `place=cloud` step still needs `--files` to dispatch. Multi-step text never routes to a sprinter.
+`--no-place` prints the 1.6 line.
+
 ## No Bash? Route by hand (same rules as tf-route)
 If `tf-route` cannot run (sandbox error, blocked), do not guess from earlier answers. Apply, first match wins:
 1. image/screenshot words, or input >~150k tokens -> `session` (no agent)
