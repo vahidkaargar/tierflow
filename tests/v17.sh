@@ -175,3 +175,41 @@ printf '{"v":1,"step":"S1","env":{"python":"%s"}}' "$lp" > "$R5/.tierflow/receip
 has "$(cd "$R5" && DR parity || true)" "missing cloud git" "parity: missing on the cloud side"
 rm -rf "$R5/.tierflow/receipts"
 has "$(cd "$R5" && DR parity || true)" "no cloud probe" "parity without cloud data"
+
+# ---- T7 placement in tf-route ----
+RP(){ ( cd "$V" && TF_LOAD=0.1 TF_CORES=8 TF_AVAIL_MB=9000 python3 -I "$D/plugins/tierflow/bin/tf-route" "$@" 2>&1 ); }
+has "$(RP --cloud yes 'deploy the api to staging')" "place=local why=hard:deploy" "deploy stays local"
+has "$(RP --cloud yes 'rotate the secret in config')" "place=local why=hard:secret" "secrets stay local"
+has "$(RP --cloud yes --needs docker 'fix the image build')" "place=local why=hard:docker" "a need the cloud lacks stays local"
+has "$(RP --cloud yes 'run mutation tests on all packages and fix survivors')" "place=cloud why=heavy" "heavy repo-only work goes to the cloud"
+has "$(RP --cloud no 'run mutation tests on all packages and fix survivors')" "place=local why=hard:no-cloud" "no cloud: local"
+has "$(RP --cloud yes 'rename FOO to BAR')" "place=local why=small" "small edit stays local"
+has "$(RP --cloud yes --files a.py,b.py 'fix login bug')" "place=local why=small" "two-file fix stays local"
+has "$(RP --cloud yes --est-min 45 --files src/,tests/ 'implement the export command')" "place=cloud why=heavy" "long estimate goes to the cloud"
+has "$(RP --cloud yes 'summarize foo.py')" "place=local why=hard:role" "read-only roles stay local"
+has "$(RP --cloud yes 'fix login bug')" "place=local why=default" "default local"
+has "$(cd "$V" && TF_LOAD=50 TF_CORES=2 TF_AVAIL_MB=9000 python3 -I "$D/plugins/tierflow/bin/tf-route" --cloud yes --files src/,tests/,docs/ 'implement the export command' 2>&1)" "place=cloud why=busy" "busy machine sends builder work to the cloud"
+has "$(RP --cloud yes --side local 'run mutation tests on all packages and fix survivors')" "place=local why=forced" "--side forces"
+# multi-step never goes to a sprinter
+has "$(RP 'rename foo in a.py then update the docs in b.md')" "role=tierflow:builder" "multi-step -> builder"
+has "$(RP 'rename FOO to BAR')" "role=tierflow:sprinter" "single mechanical step stays sprinter"
+has "$(RP '1) bump the version 2) fix the changelog')" "role=tierflow:builder" "numbered steps -> builder"
+# model and effort per side
+has "$(TF_TIERS=duet RP --cloud yes --side cloud 'rename FOO to BAR')" "model=sonnet" "cloud lifts mech to sonnet"
+has "$(TF_TIERS=duet RP --cloud yes --side local 'rename FOO to BAR')" "model=haiku" "local mech stays haiku"
+has "$(RP --cloud yes --side cloud 'rename FOO to BAR')" "effort=medium" "cloud effort at least medium"
+has "$(RP --cloud yes --side cloud 'fix login bug')" "model=sonnet" "cloud names a model even with tiers off"
+# old output on request, byte for byte
+eq "$(RP --no-place 'fix login bug')" '1 tier=main role=tierflow:builder effort=medium src=rules reason="default"' "--no-place keeps the 1.6 line"
+# learned overrides
+mkdir -p "$TF_STATE/tuning"; printf '{"buckets":{"tierflow:sprinter|mech|s|local":{"role":"tierflow:builder","id":"c7"},"tierflow:builder|impl|s|local":{"split":true,"id":"c8"}}}' > "$TF_STATE/tuning/overrides.json"
+o="$(RP 'rename FOO to BAR')"; has "$o" "role=tierflow:builder" "override bumps the bucket"; has "$o" "ovr=c7" "override is shown"
+has "$(RP 'fix login bug')" "split=yes" "override marks a split"
+printf '{"buckets":{"tierflow:verifier|verify|s|local":{"role":"tierflow:sprinter","id":"c9"},"tierflow:builder|impl|s|local":{"role":"tierflow:sprinter","id":"c10"}}}' > "$TF_STATE/tuning/overrides.json"
+no "$(RP --role verifier 'check the build')" "ovr=c9" "a verifier is never moved down"
+no "$(RP 'fix login bug')" "ovr=c10" "impl work is never moved down to a sprinter"
+rm -f "$TF_STATE/tuning/overrides.json"
+# capability file adds local-only words
+mkdir -p "$V/.tierflow"; printf '{"local_only":["hostd"]}' > "$V/.tierflow/capabilities.json"; ( cd "$V" && git init -q . 2>/dev/null || true )
+has "$(RP --cloud yes 'run mutation tests for hostd on all packages')" "place=local why=hard:hostd" "capability local_only word"
+rm -rf "$V/.tierflow"
