@@ -316,3 +316,108 @@ rm -f "$TF_STATE/tuning/params.json" "$TF_STATE/watch/registry.json"
 [ "$(K2 tick | wc -l | tr -d ' ')" -le 8 ] && ok || { echo "FAIL: tick over 8 lines"; exit 1; }
 M2 status DONE >/dev/null
 unset GIT_CONFIG_GLOBAL TF_PROJECT TF_CLOUD_CMD TF_GH TF_LOAD TF_CORES TF_AVAIL_MB
+
+# ---- T11 tuner loop ----
+TL="$TF_STATE/metrics/ledger.jsonl"; cp "$TL" "$V/ledger.bak"
+rm -f "$TL" "$TF_STATE/tuning/changes.jsonl" "$TF_STATE/tuning/params.json" "$TF_STATE/tuning/overrides.json"
+NOW=$(date +%s)
+addrow(){ python3 -I -c "$PYL"'import json; t=L(sys.argv[1]); t.append(json.loads(sys.argv[2]))' "$D/plugins/tierflow/bin/tf-metrics" "$1"; }
+# deadline-bound family: 3 timeouts and 3 passes -> false timeouts 50%
+for i in 1 2 3; do addrow "{\"ts\":$((NOW-1000)),\"src\":\"watch\",\"cmd_family\":\"npm run test:v1\",\"result\":\"timeout\",\"wall_s\":2400,\"deadline_s\":2400}"; done
+for i in 1 2 3; do addrow "{\"ts\":$((NOW-1000)),\"src\":\"watch\",\"cmd_family\":\"npm run test:v1\",\"result\":\"pass\",\"wall_s\":1700}"; done
+has "$(TT fit)" "deadline_mult 1.5 -> 1.875" "fit proposes a bounded step up"
+eq "$(TT show | grep '^deadline_mult=' | cut -d' ' -f1)" "deadline_mult=1.5" "fit changes nothing"
+tk="$(TF_TUNE_NOW=$NOW TT tick)"; has "$tk" "TUNE trial c1 deadline_mult 1.5->1.875" "tick applies one change"
+has "$(TT show)" "deadline_mult=1.875" "param written"
+no "$(TF_TUNE_NOW=$NOW TT tick)" "deadline_mult" "no second change for an open trial"
+# after the change, timeouts get worse -> rollback
+for i in 1 2 3 4 5 6 7 8; do addrow "{\"ts\":$((NOW+100)),\"src\":\"watch\",\"cmd_family\":\"npm run test:v1\",\"result\":\"timeout\",\"wall_s\":2400}"; done
+addrow "{\"ts\":$((NOW+100)),\"src\":\"watch\",\"cmd_family\":\"npm run test:v1\",\"result\":\"pass\",\"wall_s\":1700}"
+has "$(TF_TUNE_NOW=$((NOW+200)) TT tick)" "TUNE rolled back c1 deadline_mult" "worse metric rolls back"
+has "$(TT show)" "deadline_mult=1.5 " "old value restored"
+has "$(TT log)" "c1" "log lists the change"; has "$(TT log)" "rolled-back" "log shows the state"
+# a kept change
+rm -f "$TL" "$TF_STATE/tuning/changes.jsonl" "$TF_STATE/tuning/params.json"
+for i in 1 2 3; do addrow "{\"ts\":$((NOW-1000)),\"src\":\"watch\",\"cmd_family\":\"make e2e\",\"result\":\"timeout\",\"wall_s\":600}"; done
+for i in 1 2 3; do addrow "{\"ts\":$((NOW-1000)),\"src\":\"watch\",\"cmd_family\":\"make e2e\",\"result\":\"pass\",\"wall_s\":500}"; done
+TF_TUNE_NOW=$NOW TT tick >/dev/null
+for i in $(seq 1 9); do addrow "{\"ts\":$((NOW+100)),\"src\":\"watch\",\"cmd_family\":\"make e2e\",\"result\":\"pass\",\"wall_s\":500}"; done
+has "$(TF_TUNE_NOW=$((NOW+200)) TT tick)" "TUNE kept c1" "better metric keeps the change"
+# frozen: nothing applied
+rm -f "$TF_STATE/tuning/changes.jsonl" "$TF_STATE/tuning/params.json"; TT freeze >/dev/null
+eq "$(TF_TUNE_NOW=$NOW TT tick)" "TUNE frozen" "frozen tuner applies nothing"
+[ ! -e "$TF_STATE/tuning/changes.jsonl" ] || [ ! -s "$TF_STATE/tuning/changes.jsonl" ] && ok || { echo "FAIL: frozen tuner wrote a change"; exit 1; }
+TT unfreeze >/dev/null
+# routing overrides: sprinter bucket escalating 4 of 6 -> builder
+rm -f "$TL" "$TF_STATE/tuning/changes.jsonl"
+for r in escalate escalate escalate fail pass pass; do addrow "{\"ts\":$((NOW-500)),\"src\":\"hook\",\"role\":\"tierflow:sprinter\",\"kind\":\"mech\",\"size\":\"m\",\"side\":\"local\",\"result\":\"$r\"}"; done
+has "$(TF_TUNE_NOW=$NOW TT tick)" "ovr:tierflow:sprinter|mech|m|local" "override proposed and applied"
+has "$(cat "$TF_STATE/tuning/overrides.json")" '"role": "tierflow:builder"' "override file written"
+has "$(cd "$V" && python3 -I "$D/plugins/tierflow/bin/tf-route" --size m 'rename the FOO constant' 2>&1)" "ovr=c1" "tf-route follows the learned override"
+# forbidden keys never written, whatever the ledger says
+python3 -I -c "$PYL"'
+import json, os, random
+t = L(sys.argv[1])
+for k in ("hooks-mode", "retry_max", "train_gates", "enabled", "ALWAYS_LEAD", "ovr:tierflow:verifier|verify|s|local", "ovr:tierflow:leader|plan|s|local"):
+    try:
+        (t.set_override(k[4:], {"role": "tierflow:sprinter"}) if k.startswith("ovr:") else t.set_param(k, 1))
+        sys.exit("allowed " + k)
+    except t.Forbidden:
+        pass
+try:
+    t.set_override("tierflow:builder|impl|s|local", {"role": "tierflow:sprinter"}); sys.exit("impl downgrade allowed")
+except t.Forbidden:
+    pass
+random.seed(7)
+m = t._metrics()
+roles = ["tierflow:sprinter", "tierflow:builder", "tierflow:verifier", "tierflow:leader", "tierflow:scout"]
+for i in range(50):
+    os.remove(m.LEDGER) if os.path.exists(m.LEDGER) else None
+    for j in range(40):
+        m.append({"ts": 1, "src": random.choice(["hook", "mission", "cloud", "watch"]), "role": random.choice(roles),
+                  "kind": random.choice(["mech", "impl", "verify", "plan"]), "size": random.choice("sml"), "side": random.choice(["local", "cloud"]),
+                  "result": random.choice(["pass", "fail", "escalate", "capped", "lost", "timeout"]), "wall_s": random.randint(1, 9000),
+                  "cmd_family": random.choice(["a", "b"])})
+    for key, new, why, met in t.proposals(m.rows(), t.load_params()):
+        assert t.allowed_key(key), key
+        if key.startswith("ovr:"):
+            assert key.split("|")[0][4:] in ("tierflow:sprinter", "tierflow:builder"), key
+print("ok")' "$D/plugins/tierflow/bin/tf-tune" >/dev/null && ok || { echo "FAIL: tuner allowed a forbidden change"; exit 1; }
+rm -f "$TL" "$TF_STATE/tuning/changes.jsonl" "$TF_STATE/tuning/overrides.json" "$TF_STATE/tuning/params.json"
+
+# ---- T12 forecasts ----
+BG(){ ( cd "$V" && TF_PROJECT=v17f python3 -I "$D/plugins/tierflow/bin/tf-budget" "$@" 2>&1 ); }
+MF(){ ( cd "$V" && TF_PROJECT=v17f python3 -I "$D/plugins/tierflow/bin/tf-mission" "$@" 2>&1 ); }
+fm="$(basename "$(MF new "forecast mission")" .json)"
+MF step F1 todo --agent tierflow:builder >/dev/null; MF step F2 todo --agent tierflow:sprinter >/dev/null; MF step F3 doing --agent tierflow:builder >/dev/null
+has "$(MF show --json)" '"fc_tokens"' "doing stores the forecast made at start"
+f="$(BG forecast)"; has "$f" "BUDGET: spent 0" "forecast line"; has "$f" "open fc p50" "forecast p50"; has "$f" " ok" "under forecast: ok"
+addrow "{\"src\":\"hook\",\"mission\":\"$fm\",\"role\":\"tierflow:builder\",\"tokens\":90000000,\"result\":\"pass\"}"
+rc=0; f="$(BG forecast)" || rc=$?; has "$f" " over" "overspend is an alert"; eq "$rc" "0" "an alert never fails"
+dg="$(cd "$V" && TF_PROJECT=v17f TF_COORD_DIR="$V/coordf" python3 -I "$D/plugins/tierflow/bin/tf-coord" digest 2>&1)"
+has "$dg" "BUDGET:" "digest carries the budget line"
+nl1="$(python3 -I -c 'import json,sys;print(sum(1 for x in json.load(open(sys.argv[1]))["leads"].values() if x["kind"]=="budget"))' "$V/coordf/leads.json")"
+eq "$nl1" "1" "one budget lead"
+( cd "$V" && TF_PROJECT=v17f TF_COORD_DIR="$V/coordf" python3 -I "$D/plugins/tierflow/bin/tf-coord" digest >/dev/null 2>&1 )
+eq "$(python3 -I -c 'import json,sys;print(sum(1 for x in json.load(open(sys.argv[1]))["leads"].values() if x["kind"]=="budget"))' "$V/coordf/leads.json")" "1" "no second budget lead the same day"
+MF status DONE >/dev/null
+
+# ---- T13 invisible runs ----
+rm -f "$TF_STATE/tuning/last-run.txt" "$V/tuned"
+t0=$(date +%s%N)
+printf '{"session_id":"sx"}' | TF_TUNE_CMD="sleep 2; touch $V/tuned" python3 -I "$H" session-start
+t1=$(date +%s%N); [ $(( (t1-t0)/1000000 )) -lt 1500 ] && ok || { echo "FAIL: session-start waited for the tuner"; exit 1; }
+sleep 3; [ -e "$V/tuned" ] && ok || { echo "FAIL: session-start did not start the tuner"; exit 1; }
+rm -f "$V/tuned"
+printf '{"session_id":"sx"}' | TF_TUNE_CMD="touch $V/tuned" python3 -I "$H" session-start; sleep 1
+[ ! -e "$V/tuned" ] && ok || { echo "FAIL: tuner started again inside 6 hours"; exit 1; }
+cp "$V/ledger.bak" "$TL"
+
+# ---- T14 docs and install ----
+RM="$(cat "$D/README.md")"
+for w in tf-metrics tf-tune tf-doctor "place=" "tf-cloud train" "receipt"; do has "$RM" "$w" "README documents $w"; done
+has "$(grep '^CMDS=' "$D/install.sh")" "tf-metrics tf-tune tf-doctor" "installer links the new commands"
+has "$(cat "$D/plugins/tierflow/skills/run/routing.md")" "place=" "routing.md documents place="
+has "$(cat "$D/plugins/tierflow/skills/coord/SKILL.md")" "RECLAIM" "coord skill knows RECLAIM"
+has "$(cat "$D/plugins/tierflow/skills/run/cloud.md")" "tf-cloud train" "cloud.md uses the train"
+has "$(cat "$D/plugins/tierflow/skills/doctor/SKILL.md")" "tf-doctor parity" "doctor runs parity"

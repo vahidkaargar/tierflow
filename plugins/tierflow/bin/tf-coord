@@ -358,6 +358,21 @@ def local_line():
     return short(f"LOCAL: {cnt('doing')} doing, {cnt('todo')} todo, {cnt('done', 'pass')} done, {cnt('fail')} failed | " + "; ".join(ids), 120)
 
 
+def budget_line(d, r):
+    """BUDGET: line from tf-budget forecast; an overspend queues one informational lead a day. Never stops work."""
+    rc, o = run_tool("tf-budget", "forecast", timeout=30)
+    line = next((x for x in o.splitlines() if x.startswith("BUDGET: spent")), "")
+    if not line:
+        return ""
+    if " over " in line:
+        mid = line.rsplit("mission ", 1)[-1].strip()
+        ns = argparse.Namespace(kind="budget", ctx=f"{mid} tokens over forecast on {time.strftime('%Y-%m-%d')}: "
+                                + line.split("|")[0].replace("BUDGET: ", ""), opt=["note it, keep going", "re-route the rest cheaper"],
+                                rec=1, due="", impact="", urgent=False, detail=line, detail_file="")
+        quiet(cmd_lead, d, r, ns)
+    return short(line.split(" | mission ")[0], 120)
+
+
 def gates_db(d):
     g = rjson(os.path.join(d, "gates.json"), {})
     return {k: v for k, v in g.items() if isinstance(g, dict) and GATE_RE.match(k) and v in ("pass", "fail")} if isinstance(g, dict) else {}
@@ -524,6 +539,15 @@ def cmd_tick(d, r, apply):
             have = {str(x["n"]): x for x in prs}
             ready = [f"#{n}" for n in r["train_order"] if n in have and have[n]["wver"] == "yes"]
             out.append("TRAIN: " + (" ".join(ready) if ready else "none ready" + (f" ({problem})" if problem else "")))
+    # (h) the tuner, at most hourly; it prints only when it changed something
+    stamp = os.path.join(d, "tune-stamp")
+    if not os.path.exists(stamp) or now() - os.path.getmtime(stamp) > 3600:
+        with open(stamp, "w", encoding="utf-8") as f:
+            f.write(str(int(now())))
+        rc, o = run_tool("tf-tune", "tick", "--quiet", timeout=60)
+        tune = [x for x in o.splitlines() if x.startswith("TUNE")]
+    else:
+        tune = []
     # (f) many drafts nobody checked here: the merge train is due (a signal, dispatch goes on)
     drafts = [sid for sid, s in steps.items() if s.get("where") == "cloud" and s.get("state") == "done" and s.get("pr")
               and s.get("merged") != "yes" and s.get("verify") != "pass"]
@@ -534,6 +558,7 @@ def cmd_tick(d, r, apply):
     lost = lost_jobs(d)
     if lost:
         out.append(short(f"LOST {','.join(lost[:2])} -> rerun" + (f" (+{len(lost) - 2})" if len(lost) > 2 else ""), 140))
+    out += [short(x, 140) for x in tune[:1]]
     print("\n".join(out[:8]))
     return 0
 
@@ -587,7 +612,7 @@ def cmd_digest(d, r):
         lines = br.report_lines(None, prs, problem)
     except Exception as e:  # the digest still reports leads when work state cannot be read
         lines = ["WORK unknown: " + short(e, 60)]
-    extra = [x for x in (local_line(), cloud_line()) if x]
+    extra = [x for x in (local_line(), cloud_line(), budget_line(d, r)) if x]
     if extra:
         lines = lines[: max(0, n - 1 - len(extra))] + extra
     db = leads_db(d)

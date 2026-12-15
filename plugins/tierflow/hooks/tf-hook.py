@@ -13,7 +13,8 @@ Env: TF_STATE (default ~/.claude/tierflow) holds hooks-mode (warn|block) and hoo
   H5 pre-workflow : built-in named Workflow denied; scripts need agentType 'tierflow:<role>'.
 H1, H5 and H6 act only in the session that owns an active mission. Other sessions are left alone.
 session-start blocks nothing: it notes the Claude Code process on the session's own missions, so a
-resumed session does not look closed to tf-mission.
+resumed session does not look closed to tf-mission, and every 6 hours it starts one detached measuring and
+tuning pass (tf-metrics ingest-watch, tf-tune tick --quiet) that returns at once.
 Any error exits 0: a hook never breaks a session.
 """
 import hashlib
@@ -104,7 +105,8 @@ def tf_command(cmd):
     """A single tf-mission, tf-route, tf-cloud, tf-bridge, tf-coord or tf-budget call. Its quoted text may mention 'git push' without running it."""
     bare = re.sub(r"'[^']*'|\"[^\"$`\\]*\"", "Q", cmd).strip()
     # A bare backslash or # can make the shell read the quotes differently from this check.
-    return bare.startswith(("tf-mission ", "tf-route ", "tf-cloud ", "tf-bridge ", "tf-coord ", "tf-budget ")) and not re.search(r"[;&|<>`$\\#\n]", bare)
+    return bare.startswith(("tf-mission ", "tf-route ", "tf-cloud ", "tf-bridge ", "tf-coord ", "tf-budget ", "tf-metrics ",
+                            "tf-tune ")) and not re.search(r"[;&|<>`$\\#\n]", bare)
 
 
 def h1(inp, m):
@@ -327,10 +329,11 @@ def note_dispatch(inp):
         return
     try:
         os.makedirs(MDIR, exist_ok=True)
+        role = ti.get("subagent_type") if isinstance(ti.get("subagent_type"), str) else None
+        effort = ti.get("effort") if isinstance(ti.get("effort"), str) else None
         rec = {"h": hashlib.sha256(ti["prompt"].strip().encode()).hexdigest()[:16], "ts": int(datetime.now().timestamp()),
-               "effort": ti.get("effort") if isinstance(ti.get("effort"), str) else None,
-               "model": ti.get("model") if isinstance(ti.get("model"), str) else None,
-               "role": ti.get("subagent_type") if isinstance(ti.get("subagent_type"), str) else None}
+               "effort": effort, "model": ti.get("model") if isinstance(ti.get("model"), str) else None, "role": role}
+        rec["kind"], rec["size"] = bucket(ti["prompt"], role, effort)
         path = os.path.join(MDIR, "dispatch.jsonl")
         with open(path, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec) + "\n")
@@ -342,6 +345,23 @@ def note_dispatch(inp):
             os.replace(path + ".tmp", path)
     except (OSError, ValueError, TypeError):
         pass
+
+
+def bucket(prompt, role, effort):
+    """(kind, size) of a brief with tf-route's own rules, so the tuner can learn per routing bucket."""
+    try:
+        import importlib.machinery
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "bin", "tf-route")
+        loader = importlib.machinery.SourceFileLoader("tf_route_hook", path)
+        spec = importlib.util.spec_from_loader("tf_route_hook", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        text = prompt[:4000]
+        sz = mod.size(text)
+        return mod.kind(text, role or "", effort or "medium", sz), sz
+    except Exception:  # noqa: BLE001
+        return None, None
 
 
 def find_dispatch(h):
@@ -375,6 +395,7 @@ def ledger_row(inp, at, msg, sc):
         act = _active(inp) or ("", "")
         row = {"ts": int(datetime.now().timestamp()), "src": "hook", "role": at or None, "side": "local",
                "model": short_model(sc["model"]) or short_model(disp.get("model")), "effort": disp.get("effort"),
+               "kind": disp.get("kind"), "size": disp.get("size"),
                "tokens": sc["tokens"], "turns": sc["turns"], "wall_s": sc["wall_s"], "brief_lines": sc["brief_lines"],
                "result": res, "step": step.group(1) if step else None, "project": act[0] or None, "mission": act[1] or None}
         os.makedirs(MDIR, exist_ok=True)
@@ -396,9 +417,35 @@ def h2(inp, m):
     return None  # receipts are advisory: never block a finished agent (re-prompt doubles tokens)
 
 
+TUNE_EVERY = 6 * 3600
+
+
+def tune_in_background():
+    """At most every 6 hours: ingest the watcher registry and run one tuner pass, detached. Returns at once."""
+    try:
+        stamp = os.path.join(STATE, "tuning", "last-run.txt")
+        if os.path.exists(stamp) and datetime.now().timestamp() - os.path.getmtime(stamp) < TUNE_EVERY:
+            return
+        os.makedirs(os.path.dirname(stamp), exist_ok=True)
+        with open(stamp, "w", encoding="utf-8") as f:  # first, so two sessions starting together run it once
+            f.write(datetime.now().isoformat(timespec="seconds") + " started by session-start\n")
+        import shlex
+        import subprocess
+        bindir = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "bin")
+        cmd = os.environ.get("TF_TUNE_CMD") or " && ".join(
+            f"{shlex.quote(sys.executable)} -I {shlex.quote(os.path.join(bindir, t))} {a}"
+            for t, a in (("tf-metrics", "ingest-watch"), ("tf-tune", "tick --quiet")))
+        with open(os.path.join(STATE, "tuning", "last-run.log"), "a", encoding="utf-8") as log_f:
+            subprocess.Popen(["/bin/sh", "-c", cmd], stdin=subprocess.DEVNULL, stdout=log_f, stderr=subprocess.STDOUT,
+                             start_new_session=True, close_fds=True)
+    except Exception:  # noqa: BLE001 - never break a session start
+        pass
+
+
 def session_start(inp, m):
     """A resumed session runs in a new process. Without this its missions would look abandoned."""
     import glob
+    tune_in_background()
     sid, pid = inp.get("session_id"), os.environ.get("CLAUDE_PID", "")
     if not sid or not pid.isdigit():
         return None

@@ -33,7 +33,7 @@ Rename/refactor/move of a name or path: (1) scout greps the WHOLE repo for every
 Plan, split, route, brief, track, verify, report. No code writing, no whole-file reads, no long investigations. One writer per file set. Independent tasks run in parallel in one message.
 
 ## Token rules (top priority)
-- Route EVERY worker: `tf-route "task 1" "task 2"` -> `tier= role= effort=`. Dispatch `Agent` with `subagent_type` = the printed role and `effort`. When it also prints `model=` (model tiers on, `tf-setup model-tiers duet`), pass that `model`; else never pass `model` (the role file sets it), except `model: opus` when the human asks for Opus.
+- Route EVERY worker: `tf-route "task 1" "task 2"` -> `tier= role= effort= place=`. `place=cloud`: record the step with `--files` and dispatch it with `tf-cloud dispatch` (cloud.md); never start cloud work another way. `split=yes`: make it two steps. Dispatch `Agent` with `subagent_type` = the printed role and `effort`. When it also prints `model=` (model tiers on, `tf-setup model-tiers duet`), pass that `model`; else never pass `model` (the role file sets it), except `model: opus` when the human asks for Opus.
 - Verifier runs: `tf-route --role verifier "<what it checks>"` gives its model when model tiers are on. A failed check: route the retry with `--fails <n>` (one tier up per failure, never more).
 - Never use the `Workflow` tool with a built-in name (`deep-research` etc.): hook denies it during a mission. A plugin's own workflow (`name:with-colon`) is allowed. Custom scripts: `agentType: 'tierflow:<role>'` on each `agent()`.
 - Read-only question -> `tierflow:scout`, never builder. `role=session` (vision, huge input) -> do it here, no agent.
