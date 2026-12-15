@@ -344,6 +344,18 @@ def branch_for(m, sid, attempt=None):
     return f"tf/{m['id']}/{sid}" + (f"-r{n}" if n > 1 else "")
 
 
+def verify_policy(limit=12):
+    """First `limit` non-empty lines of <repo root>/.tierflow/fast-verify.md, [] when absent."""
+    rc, top = git("rev-parse", "--show-toplevel")
+    if rc:
+        return []
+    try:
+        with open(os.path.join(top.strip(), ".tierflow", "fast-verify.md"), encoding="utf-8") as f:
+            return [x.rstrip() for x in f.read().splitlines() if x.strip()][:limit]
+    except (OSError, UnicodeDecodeError):
+        return []
+
+
 def brief(m, sid, base, attempt=None):
     s = m["steps"][sid]
     mid = m["id"]
@@ -386,6 +398,9 @@ def brief(m, sid, base, attempt=None):
     ]
     if os.environ.get("TF_CLOUD_LEAN", "1") != "0":
         lines.append("Once the draft pull request is open, stop and end the session: do not watch the PR, CI or reviews.")
+    policy = verify_policy()
+    if policy:
+        lines += ["Verification policy:"] + policy
     return "\n".join(lines)
 
 

@@ -306,7 +306,7 @@ git init -q --bare "$B"; git init -q "$W"
   && git add -A && git commit -qm init && git remote add origin https://github.com/acme/app.git && git push -qu origin main )
 printf '#!/bin/sh\nprintf "%%s\\n" "$@" > "%s/launch-args"\necho "Created cloud session."\necho "Session ID: session_01FAKE"\necho "View: https://claude.ai/code/session_01FAKE?from=cli"\n' "$CL" > "$CL/fake-claude"
 printf '#!/bin/sh\nexit 3\n' > "$CL/bad-claude"
-# 1.5.1: like claude --cloud, refuses without a terminal; prints ANSI colour
+# 1.5.2: like claude --cloud, refuses without a terminal; prints ANSI colour
 cat > "$CL/tty-claude" <<TTY
 #!/bin/sh
 if [ ! -t 0 ] || [ ! -t 1 ]; then echo "Error: --cloud requires an interactive terminal." >&2; exit 1; fi
@@ -389,6 +389,15 @@ has "$b" "Acceptance, run before you push" "brief carries acceptance"
 has "$b" "TF-STEP: $mid/S1" "brief carries the step marker"
 has "$b" "branch tf/$mid/S1" "brief names the branch"
 has "$b" "Never merge it" "brief forbids merge"
+case "$b" in *"Verification policy:"*) echo "FAIL: policy section without file"; exit 1;; *) ok;; esac
+mkdir -p "$W/.tierflow"; for i in $(seq 1 15); do echo "policy line $i" >> "$W/.tierflow/fast-verify.md"; done
+b2="$(inW C brief S1)"
+has "$b2" "Verification policy:" "brief carries the policy heading"
+has "$b2" "policy line 12" "brief carries the policy text"
+case "$b2" in *"policy line 13"*) echo "FAIL: policy not trimmed"; exit 1;; *) ok;; esac
+rm -rf "$W/.tierflow"
+eq "$(printf '{"fast_verify": true}' > "$TF_STATE/fv.json"; mkdir -p "$TF_STATE/fvh"; cp "$TF_STATE/fv.json" "$TF_STATE/fvh/coord-rules.json"; TF_COORD_DIR="$TF_STATE/fvh" python3 -I "$D/plugins/tierflow/bin/tf-coord" rules show 2>&1 | grep -c 'fast_verify=on')" "1" "rules show fast_verify=on"
+eq "$(TF_COORD_DIR="$TF_STATE/nofv" python3 -I "$D/plugins/tierflow/bin/tf-coord" rules show 2>&1 | grep -c 'fast_verify=off')" "1" "rules show fast_verify=off by default"
 rc=0; inW C dispatch S1 >/dev/null 2>&1 || rc=$?; eq "$rc" "3" "dispatch refuses a local step"
 has "$(inW C dispatch S2 --dry-run)" "fake-claude <brief>" "dry run shows the launcher"
 [ ! -f "$CL/launch-args" ] && ok || { echo "FAIL: dry run launched"; exit 1; }
@@ -713,7 +722,7 @@ has "$(grep '^CMDS=' "$D/install.sh")" "tf-budget" "installer links tf-budget"
 for sk in coord bridge run; do has "$(cat "$D/plugins/tierflow/skills/$sk/SKILL.md")" "tf-budget check session" "$sk skill carries the budget policy"; done
 has "$(cat "$D/README.md")" "Session budget policy" "README documents the policy"
 
-eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$D/plugins/tierflow/.claude-plugin/plugin.json")" "1.5.1" "plugin version"
-eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"][0]["version"])' "$D/.claude-plugin/marketplace.json")" "1.5.1" "marketplace version"
+eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$D/plugins/tierflow/.claude-plugin/plugin.json")" "1.5.2" "plugin version"
+eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"][0]["version"])' "$D/.claude-plugin/marketplace.json")" "1.5.2" "marketplace version"
 has "$(grep '^CMDS=' "$D/install.sh")" "tf-bridge" "installer links tf-bridge"
 echo "all $n checks passed"
