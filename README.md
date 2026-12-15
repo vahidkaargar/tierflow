@@ -183,6 +183,8 @@ L3|gate-fail|due 23:00|M4 blocked
 ref .tierflow/leads/L3.md
 ```
 
+**Monitor tick (1.6).** `tf-coord tick --apply` is one pass of the coordinator's loop, 8 lines at most: it polls cloud PRs (the same code as `tf-cloud poll`), retries failed or stuck cloud steps (`TF_CLOUD_STUCK_MIN`, default 90 minutes with no PR) up to `retry_max` and then queues one `gate-fail` lead, and starts the next eligible cloud steps up to the free slots. It prints `LOCAL-HEAVY: LAUNCH|WAIT` for a local step marked `--needs heavy` (`tf-budget load --heavy`: load average below cores+2 and 3500 MB free; `tf-launch --heavy` runs the same check and exits 10 on WAIT) and `TRAIN: #PR ...` when every gate in `train_gates` is `pass` (`tf-coord gate <id> pass|fail|show`). It never merges, never deploys, never launches local work and reads no transcript or log; a step with `--kind deploy` only ever becomes a lead. `tf-coord digest` adds a `LOCAL:` line next to the `CLOUD:` line.
+
 The leader replies with one line per lead: `<id> <pick|ok> [note]`, where `ok` takes the recommended option (`*`). Full detail stays on the coordinator's machine under `.tierflow/` (git-ignored); the leader gets only the ref.
 
 **Sending leads is optional.** If the coordinator session has a tool that messages the leader's chat, it sends each flushed batch there. Otherwise batches go to `.tierflow/outbox.md` and the leader asks for them ("leads?" -> `tf-coord pull`). See [the leader guide](plugins/tierflow/skills/coord/leader.md).
