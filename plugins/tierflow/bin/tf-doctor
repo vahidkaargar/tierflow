@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""tf-doctor: the same toolbox on both sides (this machine and cloud sessions). Stdlib only.
+
+Usage:
+  tf-doctor probe [--json] [--save]   this side: TierFlow version, python, node, npm, uv, gh, git, docker
+                                      (and whether it runs), cores, memory, boot id. --save writes
+                                      $TF_STATE/env-probe.json
+  tf-doctor parity                    one line per tool: ok, drift <local> vs <cloud>, or missing <side>,
+                                      from the local probe, .tierflow/capabilities.json and the newest cloud
+                                      probe in a receipt (.tierflow/receipts/**.json or $TF_STATE/cloud-probes/).
+                                      rc 0 all ok, 1 drift or missing
+  tf-doctor init                      write .tierflow/capabilities.json, worker-rules.md, bootstrap.sh and the
+                                      .gitignore whitelist when absent. Never overwrites, commits nothing
+  tf-doctor tests --files a,b         the mapped test commands for changed files (capabilities test_map)
+  tf-doctor caps                      the capability file merged with defaults, as JSON
+
+The capability file is committed in the repository: it names what each side has (no values, no secrets).
+"""
+import argparse
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+STATE = os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+HERE = os.path.dirname(os.path.realpath(__file__))
+PLUGIN = os.path.dirname(HERE)
+GITIGNORE = "\n".join(["*", "!.gitignore", "!capabilities.json", "!worker-rules.md", "!fast-verify.md", "!bootstrap.sh",
+                       "!receipts/", "!receipts/**"]) + "\n"
+DEFAULT_CAPS = {
+    "version": 1,
+    "local": {"docker": True, "services": [], "gpu": False, "heavy_slots": 1},
+    "cloud": {"docker": False, "services": [], "gpu": False, "model_flag": False, "setup": []},
+    "toolchains": {},
+    "local_only": [],
+    "fast_checks": [],
+    "test_map": {},
+}
+TOOLS = ("python", "node", "npm", "uv", "gh", "git", "docker")
+
+
+def root():
+    try:
+        p = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=10)
+        if p.returncode == 0 and p.stdout.strip():
+            return p.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return os.getcwd()
+
+
+def ensure_gitignore(d):
+    """Write the whitelist into .tierflow/.gitignore when absent, or when it is the old one-line '*'."""
+    os.makedirs(d, exist_ok=True)
+    gi = os.path.join(d, ".gitignore")
+    try:
+        with open(gi, encoding="utf-8") as f:
+            cur = f.read()
+    except OSError:
+        cur = None
+    if cur is None or cur.strip() == "*":
+        with open(gi, "w", encoding="utf-8") as f:
+            f.write(GITIGNORE)
+        return True
+    return False
+
+
+def _same_type(default, v):
+    if isinstance(default, bool):
+        return isinstance(v, bool)
+    if isinstance(default, int):
+        return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+    if isinstance(default, list):
+        return isinstance(v, list) and all(isinstance(x, str) for x in v)
+    if isinstance(default, dict):
+        return isinstance(v, dict) and all(isinstance(k, str) and isinstance(x, str) for k, x in v.items())
+    return isinstance(v, type(default))
+
+
+def caps(top=None):
+    """The capability file merged over the defaults; a value of the wrong type keeps the default."""
+    c = json.loads(json.dumps(DEFAULT_CAPS))
+    try:
+        with open(os.path.join(top or root(), ".tierflow", "capabilities.json"), encoding="utf-8") as f:
+            user = json.load(f)
+    except (OSError, ValueError):
+        return c
+    if not isinstance(user, dict):
+        return c
+    for k, v in user.items():
+        if k in ("local", "cloud") and isinstance(v, dict):
+            for kk, vv in v.items():
+                base = c[k].get(kk)
+                if base is None:
+                    if isinstance(vv, (bool, int, str, list)):
+                        c[k][kk] = vv
+                elif _same_type(base, vv):
+                    c[k][kk] = vv
+        elif k in c and k not in ("local", "cloud") and _same_type(c[k], v):
+            c[k] = v
+    return c
+
+
+def version_of(cmd):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=8, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r"(\d+\.\d+(?:\.\d+)?)", p.stdout + " " + p.stderr)
+    return m.group(1) if p.returncode == 0 and m else None
+
+
+def kit_version():
+    try:
+        with open(os.path.join(PLUGIN, ".claude-plugin", "plugin.json"), encoding="utf-8") as f:
+            return json.load(f).get("version")
+    except (OSError, ValueError):
+        return None
+
+
+def probe():
+    out = {"tierflow": kit_version(), "python": ".".join(map(str, sys.version_info[:3]))}
+    for t, cmd in (("node", ["node", "--version"]), ("npm", ["npm", "--version"]), ("uv", ["uv", "--version"]),
+                   ("gh", ["gh", "--version"]), ("git", ["git", "--version"]), ("docker", ["docker", "--version"])):
+        out[t] = version_of(cmd) if shutil.which(cmd[0]) else None
+    out["docker_running"] = bool(out["docker"]) and version_of(["docker", "info", "--format", "{{.ServerVersion}}"]) is not None
+    out["cores"] = os.cpu_count() or 1
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            out["mem_mb"] = int(next(x for x in f if x.startswith("MemTotal")).split()[1]) // 1024
+    except (OSError, StopIteration, ValueError):
+        out["mem_mb"] = None
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="utf-8") as f:
+            out["boot_id"] = f.read().strip()
+    except OSError:
+        out["boot_id"] = None
+    return out
+
+
+def cloud_probe(top):
+    """The newest env block from a receipt in the repo or saved by tf-cloud poll, else None."""
+    files = glob.glob(os.path.join(top, ".tierflow", "receipts", "**", "*.json"), recursive=True)
+    files += glob.glob(os.path.join(STATE, "cloud-probes", "*.json"))
+    best = None
+    for f in files:
+        try:
+            with open(f, encoding="utf-8") as fh:
+                d = json.load(fh)
+            env = d.get("env") if isinstance(d, dict) else None
+            if isinstance(env, dict) and env and (best is None or os.path.getmtime(f) > best[0]):
+                best = (os.path.getmtime(f), {k: str(v) for k, v in env.items() if isinstance(v, (str, int, float))})
+        except (OSError, ValueError):
+            continue
+    return best[1] if best else None
+
+
+def same(a, b, declared):
+    """Equal to the declared precision ('20' -> major), else major.minor."""
+    parts = len(declared.split(".")) if declared and declared not in ("*", "") else 2
+    return a.split(".")[:parts] == b.split(".")[:parts]
+
+
+def cmd_parity():
+    top = root()
+    c = caps(top)
+    loc = probe()
+    cl = cloud_probe(top)
+    names = ["tierflow"] + [("python" if k == "python3" else k) for k in c["toolchains"]]
+    lines, bad = [], False
+    if cl is None:
+        lines.append("no cloud probe yet (a cloud receipt's env block, written after bootstrap)")
+    for n in dict.fromkeys(names):
+        declared = str(c["toolchains"].get(n, c["toolchains"].get("python3" if n == "python" else n, "*")))
+        lv = loc.get(n)
+        if not lv:
+            lines.append(f"missing local {n}")
+            bad = True
+            continue
+        if declared not in ("*", "") and not same(lv, declared, declared):
+            lines.append(f"drift {n} local {lv} vs declared {declared}")
+            bad = True
+        if cl is None:
+            continue
+        cv = cl.get(n)
+        if not cv:
+            lines.append(f"missing cloud {n}")
+            bad = True
+        elif same(lv, cv, declared):
+            lines.append(f"ok {n} {lv} | {cv}")
+        else:
+            lines.append(f"drift {n} {lv} vs {cv}")
+            bad = True
+    print("\n".join(lines))
+    return 1 if bad or cl is None else 0
+
+
+def template(name):
+    with open(os.path.join(PLUGIN, "templates", name), encoding="utf-8") as f:
+        return f.read()
+
+
+def cmd_init():
+    top = root()
+    d = os.path.join(top, ".tierflow")
+    os.makedirs(d, exist_ok=True)
+    p = probe()
+    capsfile = dict(DEFAULT_CAPS)
+    capsfile["local"] = dict(DEFAULT_CAPS["local"], docker=bool(p.get("docker_running")), cores=p.get("cores"))
+    capsfile["toolchains"] = {k: "*" for k in TOOLS if k != "docker" and p.get(k)}
+    files = {
+        "capabilities.json": json.dumps(capsfile, indent=2) + "\n",
+        "worker-rules.md": template("worker-rules.md"),
+        "bootstrap.sh": template("bootstrap.sh").replace("__TF_VERSION__", kit_version() or "unknown"),
+    }
+    for name, text in files.items():
+        path = os.path.join(d, name)
+        if os.path.exists(path):
+            print(f"kept .tierflow/{name}")
+            continue
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        if name.endswith(".sh"):
+            os.chmod(path, 0o755)
+        print(f"wrote .tierflow/{name}")
+    print("wrote .tierflow/.gitignore" if ensure_gitignore(d) else "kept .tierflow/.gitignore")
+    print("next: review these files and commit them, so cloud sessions see the same rules")
+    return 0
+
+
+def mapped_tests(files, c=None):
+    c = c or caps()
+    cmds = {}
+    for f in files:
+        for prefix, cmd in c["test_map"].items():
+            if f.startswith(prefix):
+                cmds.setdefault(cmd, []).append(f)
+                break
+    return [cmd.replace("{files}", " ".join(fs)) for cmd, fs in cmds.items()]
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="tf-doctor", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    s = sp.add_parser("probe")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--save", action="store_true")
+    sp.add_parser("parity")
+    sp.add_parser("init")
+    sp.add_parser("caps")
+    s = sp.add_parser("tests")
+    s.add_argument("--files", required=True)
+    a = ap.parse_args(argv)
+    if a.cmd == "probe":
+        p = probe()
+        if a.save:
+            os.makedirs(STATE, exist_ok=True)
+            with open(os.path.join(STATE, "env-probe.json"), "w", encoding="utf-8") as f:
+                json.dump(p, f, indent=1)
+        print(json.dumps(p, sort_keys=True) if a.json else " ".join(f"{k}={v if v is not None else '-'}" for k, v in p.items()))
+        return 0
+    if a.cmd == "parity":
+        return cmd_parity()
+    if a.cmd == "init":
+        return cmd_init()
+    if a.cmd == "caps":
+        print(json.dumps(caps(), indent=1, sort_keys=True))
+        return 0
+    for line in mapped_tests([x.strip() for x in a.files.split(",") if x.strip()]):
+        print(line)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

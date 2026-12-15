@@ -9,6 +9,7 @@ Usage:
              [--files "a.py,src/x/"] [--deps "S1,S2"] [--needs "docker,services"] [--accept "cmd"]
              [--detail "plan text a cloud worker needs"] [--where auto|local|cloud] [--verify pass|fail]
              [--cloud-session ID] [--branch B] [--pr URL] [--merged yes] [--attempt N] [--worker-verified yes|no]
+             [--detail-ref <committed file>] [--model M] [--effort E] [--fc-tokens N] [--brief lean|legacy]
              The extra fields feed tf-cloud (local/cloud split). Given fields replace old ones; others stay.
   tf-mission backlog "<what>" --owner O --prio P1|P2|P3 --next "<exact step>" [--why W] [--deps D] [--project P]
   tf-mission status IN_PROGRESS|DONE|BLOCKED [--project P]     IN_PROGRESS reopens a BLOCKED mission
@@ -29,6 +30,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 from datetime import datetime
 
 STATE = os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
@@ -44,7 +46,9 @@ FIELDS = {"files": ("files", 600), "deps": ("deps", 200), "needs": ("needs", 200
           "detail": ("detail", 4000), "where": ("where", 8), "verify": ("verify", 8),
           "cloud_session": ("session", 120), "branch": ("branch", 200), "pr": ("pr", 300), "merged": ("merged", 8),
           "attempt": ("attempt", 4), "worker_verified": ("wverified", 4),
-          "kind": ("kind", 24), "started": ("started", 12)}
+          "kind": ("kind", 24), "started": ("started", 12),
+          "detail_ref": ("detail_ref", 300), "fc_tokens": ("fc_tokens", 12), "brief": ("brief", 8),
+          "model": ("model", 12), "effort": ("effort", 8)}
 
 
 def now():
@@ -156,6 +160,47 @@ def extra(v):
     return f" [{'; '.join(parts)}]" if parts else ""
 
 
+def _metrics():
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("tf_metrics", os.path.join(os.path.dirname(os.path.realpath(__file__)), "tf-metrics"))
+    spec = importlib.util.spec_from_loader("tf_metrics", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def measure(path, m, sid, st, prev, new):
+    """Ledger rows (tf-metrics) for a step's state change: wall time from doing to its end, and rework when a
+    passed step is reopened. Measuring never fails the command."""
+    try:
+        t = int(time.time())
+        row = None
+        mod = None
+        if new == "doing" and prev != "doing":
+            st["t0"] = t
+            if not st.get("fc_tokens") and st.get("agent", "").startswith("tierflow:"):
+                mod = _metrics()
+                side = st.get("where") if st.get("where") in ("local", "cloud") else "local"
+                st["fc_tokens"] = str(int(mod.estimate(st["agent"], side=side)["tokens_p50"]))  # the forecast made at start
+        if prev == "doing" and new in ("pass", "fail", "done", "blocked"):
+            row = {"result": new, "wall_s": max(0, t - int(st.get("t0") or t))}
+        elif prev == "pass" and new in ("todo", "doing", "fail"):
+            row = {"rework": 1}
+        if row is None:
+            return
+        mod = mod or _metrics()
+        try:
+            att = int(st.get("attempt") or 1)
+        except ValueError:
+            att = 1
+        where = st.get("where") if st.get("where") in ("local", "cloud") else "local"
+        mod.append(dict(row, src="mission", project=os.path.basename(os.path.dirname(path)), mission=m.get("id"), step=sid,
+                        attempt=att, role=st.get("agent") or None, side=where, kind=st.get("kind") or None))
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def need(project, allowed, status="IN_PROGRESS"):
     """The first mission this caller is allowed to use, else exit 2 and say why."""
     found = missions(project, status)
@@ -243,10 +288,12 @@ def main(argv):
         m["log"].append(red(f"{now()} {a.event} agent={a.agent} tier={a.tier} effort={a.effort}"))
     elif a.cmd == "step":
         st = m["steps"].setdefault(a.id, {})
+        prev = st.get("state")
         st.update({"state": a.state, "agent": a.agent or st.get("agent", ""), "note": red(a.note)})
         for f, (key, n) in FIELDS.items():
             if getattr(a, f) is not None:
                 st[key] = red(getattr(a, f), n)
+        measure(path, m, a.id, st, prev, a.state)
         m["log"].append(f"{now()} step {a.id} {a.state}")
     elif a.cmd == "backlog":
         m["backlog"].append({"id": f"B{len(m['backlog']) + 1}", "what": red(a.what), "owner": red(a.owner), "prio": a.prio,

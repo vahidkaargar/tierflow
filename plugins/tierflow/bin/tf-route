@@ -10,6 +10,15 @@ Usage:
   --role <name>   force the role (for example verifier), still prints its model
   --size s|m|l    size hint; default from the task text (paths, "all", "every")
   --fails N       checks that failed on this task: the model goes up one tier per failure (max opus)
+  Placement (1.7): every task line also prints place=local|cloud why=<rule> (before src=).
+  --needs a,b     machine needs (docker, services, gpu, heavy...)  --files a,b  write set
+  --est-min N     estimated wall minutes here   --side local|cloud  force a side
+  --cloud yes|no  cloud available (default: env TF_CLOUD_OK, else tf-cloud check)   --no-place  the 1.6 line
+  Rules, first match: hard local (deploy, secrets, docker, e2e, gpu, host daemons, local data, capability
+  local_only words, needs the cloud lacks, read-only roles, no cloud) -> small edit local -> long or CPU-heavy
+  repo-only work cloud -> busy machine (heavy slots or load) cloud -> measured long (ledger) cloud -> local.
+  The cloud side gets at least effort medium and its own model map (mech lifted to sonnet; models.json "side").
+  Learned overrides ($TF_STATE/tuning/overrides.json, written by tf-tune) print ovr=<id> and may add split=yes.
 
 Tiers: fast (read-only/mechanical) main (default engineering) deep (hard/security/plan).
 Roles: scout, sprinter (fast) | builder, verifier (main) | leader (deep).
@@ -45,6 +54,19 @@ WRITE = re.compile(r"(?i)\b(edit|write|create|add|fix|implement|refactor|rename|
 HARD = re.compile(r"(?i)\b(security|auth|vulnerab\w*|authenticat\w*|authoriz\w*|sql injection|race[- ]conditions?|deadlocks?|"
                   r"architecture|cross[- ]repo\w*|across repos\w*|migration plan)\b")
 MECH = re.compile(r"(?i)\b(rename|typo|format|constant|docblock|comment|bump|sync)\b")
+# Two or more steps in one task: a sprinter refuses those, so they go to a builder.
+MULTI = re.compile(r"(?i)\b(?:then|and then|after that|afterwards)\b|;|(?:^|\s)\(?\d[.)]\s")
+HARD_LOCAL = (("deploy", r"deploy\w*|releas(?:e|ing)\b|rollout|production|prod\b"),
+              ("secret", r"secrets?\b|credentials?\b|passwords?\b|api[ _-]?keys?\b|private keys?\b"),
+              ("docker", r"docker\w*|container images?\b|compose\b"),
+              ("e2e", r"e2e\b|end[- ]to[- ]end\b"),
+              ("gpu", r"gpus?\b|cuda\b"),
+              ("hostd", r"hostd\b|daemons?\b|systemd\b"),
+              ("local-data", r"(?:local|prod|customer) data\b"))
+HEAVY = re.compile(r"(?i)\b(mutation|full (?:test )?suite|whole suite|all tests|coverage|benchmark\w*|load tests?|fuzz\w*|"
+                   r"build matrix|all packages|every package|across the (?:repo|codebase)|long[- ]running)\b")
+OFF_MODELS = {"plan": "sonnet", "review": "sonnet", "impl": "sonnet", "verify": "sonnet", "mech": "haiku"}
+CLOUD_LIFT = {"mech": "sonnet"}  # a cloud worker that fails costs a whole new session
 BUG = re.compile(r"(?i)\b(bug|crash\w*|broken|fail\w*)\b")
 # A plan is asked for, not just mentioned: "draft a plan", "design a limiter", not "add a plan field".
 PLAN = re.compile(r"(?i)(^\s*(?:plan|blueprint)\b|\b(?:plan|design)\s+(?:a|an|the|how)\b(?!\s+of\b)|"
@@ -163,6 +185,8 @@ def rules(task):
     if ro:
         return "fast", "low", "tierflow:scout", "read-only"
     if MECH.search(task) and not BUG.search(task):
+        if MULTI.search(task) or len(WRITE.findall(task)) > 1 and re.search(r"(?i)\band\b", task):
+            return "main", "medium", "tierflow:builder", "multi-step: a sprinter takes one step"
         return "fast", "low", "tierflow:sprinter", "mechanical"
     if HARD.search(task):
         return "deep", "high", "tierflow:leader", "hard task"
@@ -234,15 +258,194 @@ def model_for(task, role, effort, opts):
 
 
 OPTS = {}
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+
+def _load(name, file):
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader(name, os.path.join(HERE, file))
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def _safe(name, file):
+    try:
+        return _load(name, file)
+    except Exception:  # noqa: BLE001 - placement degrades to rules, never breaks routing
+        return None
+
+
+_CACHE = {}
+
+
+def caps():
+    if "caps" not in _CACHE:
+        doc = _safe("tf_doctor", "tf-doctor")
+        _CACHE["caps"] = doc.caps() if doc else {"local": {"heavy_slots": 1}, "cloud": {"docker": False, "gpu": False, "services": []},
+                                                 "local_only": []}
+    return _CACHE["caps"]
+
+
+def tparam(key, default):
+    t = _safe("tf_tune", "tf-tune")
+    try:
+        return t.get(key) if t else default
+    except Exception:  # noqa: BLE001
+        return default
+
+
+def cloud_ok():
+    v = OPTS.get("cloud") or os.environ.get("TF_CLOUD_OK", "").strip().lower()
+    if v in ("yes", "no"):
+        return v == "yes"
+    if "cloud_ok" not in _CACHE:
+        c = _safe("tf_cloud", "tf-cloud")
+        try:
+            _CACHE["cloud_ok"] = bool(c and c.check()[0])
+        except Exception:  # noqa: BLE001
+            _CACHE["cloud_ok"] = False
+    return _CACHE["cloud_ok"]
+
+
+def busy():
+    """Local heavy slots full (running watched jobs) or tf-budget load --heavy says WAIT."""
+    if "busy" in _CACHE:
+        return _CACHE["busy"]
+    b = False
+    try:
+        p = subprocess.run([sys.executable, "-I", os.path.join(HERE, "tf-budget"), "load", "--heavy"], capture_output=True,
+                           text=True, timeout=10)
+        b = p.returncode == 10
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if not b:
+        met = _safe("tf_metrics", "tf-metrics")
+        try:
+            with open(os.path.join(STATE, "watch", "registry.json"), encoding="utf-8") as f:
+                reg = json.load(f)
+            running = sum(1 for _, r in met.watch_rows(reg) if r is None) if met else 0
+            b = running >= int(caps().get("local", {}).get("heavy_slots", 1) or 1)
+        except (OSError, ValueError, TypeError):
+            pass
+    _CACHE["busy"] = b
+    return b
+
+
+def place(task, role):
+    """(side, why). See the module help for the rule order."""
+    if OPTS.get("side"):
+        return OPTS["side"], "forced"
+    c = caps()
+    needs = OPTS.get("needs", [])
+    words = list(HARD_LOCAL) + [(w, re.escape(w) + r"\b") for w in c.get("local_only", []) if isinstance(w, str) and w]
+    for name, pat in words:
+        if name in needs or re.search(r"(?i)\b(?:" + pat + ")", task):
+            return "local", "hard:" + name
+    cl = c.get("cloud", {})
+    for n in needs:
+        if n == "heavy":
+            continue
+        if not (cl.get(n) is True or n in (cl.get("services") or [])):
+            return "local", "hard:" + n
+    if role in ("session", "tierflow:scout", "tierflow:leader"):
+        return "local", "hard:role"
+    if not cloud_ok():
+        return "local", "hard:no-cloud"
+    files, est = OPTS.get("files", []), OPTS.get("est_min")
+    cmin = tparam("cloud_min_minutes", 20)
+    heavy = bool(HEAVY.search(task)) or "heavy" in needs or (est is not None and est >= cmin)
+    if role == "tierflow:verifier" and not heavy:
+        return "local", "hard:role"
+    small = role == "tierflow:sprinter" or (0 < len(files) <= tparam("small_edit_max_files", 2) and (est is None or est < cmin))
+    if small:
+        return "local", "small"
+    if heavy:
+        return "cloud", "heavy"
+    if role == "tierflow:builder" and files and busy():
+        return "cloud", "busy"
+    met = _safe("tf_metrics", "tf-metrics")
+    if met and files and role == "tierflow:builder":
+        try:
+            e = met.estimate(role, side="local", kind=kind(task, role, "medium", size(task, OPTS.get("size", ""))))
+            if e["src"] == "ledger" and e["wall_p50"] >= cmin * 60:
+                return "cloud", "measured-long"
+        except Exception:  # noqa: BLE001
+            pass
+    return "local", "default"
+
+
+def overrides():
+    try:
+        with open(os.path.join(STATE, "tuning", "overrides.json"), encoding="utf-8") as f:
+            b = json.load(f).get("buckets", {})
+        return b if isinstance(b, dict) else {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def apply_override(task, role, effort, side):
+    """(role, ovr_id, split). Only sprinter->builder up, or builder->sprinter for mechanical work; never other roles."""
+    if role not in ("tierflow:sprinter", "tierflow:builder"):
+        return role, "", False
+    k = kind(task, role, effort, size(task, OPTS.get("size", "")))
+    o = overrides().get(f"{role}|{k}|{size(task, OPTS.get('size', ''))}|{side}")
+    if not isinstance(o, dict):
+        return role, "", False
+    oid = re.sub(r"[^A-Za-z0-9_-]", "", str(o.get("id", "ovr")))[:12] or "ovr"
+    new = o.get("role")
+    if new == "tierflow:builder" and role == "tierflow:sprinter":
+        role = new
+    elif new == "tierflow:sprinter" and role == "tierflow:builder" and k == "mech":
+        role = new
+    elif new:
+        return role, "", False  # a move the tuner may not make: ignored
+    return role, oid, bool(o.get("split"))
+
+
+def side_model(task, role, effort, side):
+    """(model, kind) for the side, or (None, None) when the local role file picks it."""
+    if role == "session":
+        return None, None
+    if side != "cloud":
+        return model_for(task, role, effort, OPTS)
+    mm = model_map() or dict(OFF_MODELS)
+    mm.update(CLOUD_LIFT)
+    try:
+        with open(os.path.join(STATE, "models.json"), encoding="utf-8") as f:
+            sc = (json.load(f).get("side") or {}).get("cloud") or {}
+        mm.update({k: v for k, v in sc.items() if k in KINDS and v in MODELS})
+    except (OSError, ValueError, AttributeError):
+        pass
+    k = kind(task, role, effort, size(task, OPTS.get("size", "")))
+    base = MODELS.index(mm[k])
+    return MODELS[min(base + max(OPTS.get("fails", 0), 0), len(MODELS) - 1)], k
 
 
 def out(i, tier, role, effort, src, reason, task=""):
     pre = f"{i} " if i else ""
     if OPTS.get("role"):
         role = OPTS["role"]
-    model, k = model_for(task, role, effort, OPTS)
+    if OPTS.get("no_place"):
+        model, k = model_for(task, role, effort, OPTS)
+        mdl = f" model={model} kind={k}" if model else ""
+        print(f'{pre}tier={tier} role={role} effort={effort}{mdl} src={src} reason="{reason[:60]}"')
+        return
+    side, why = place(task, role)
+    role2, oid, split = apply_override(task, role, effort, side) if not OPTS.get("role") else (role, "", False)
+    if role2 != role:
+        role = role2
+        tier = "main" if role == "tierflow:builder" else "fast"
+        effort = "medium" if role == "tierflow:builder" else "low"
+        side, why = place(task, role)
+    if side == "cloud" and effort == "low":
+        effort = "medium"
+    model, k = side_model(task, role, effort, side)
     mdl = f" model={model} kind={k}" if model else ""
-    print(f'{pre}tier={tier} role={role} effort={effort}{mdl} src={src} reason="{reason[:60]}"')
+    extra = (f" ovr={oid}" if oid else "") + (" split=yes" if split else "")
+    print(f'{pre}tier={tier} role={role} effort={effort}{mdl} place={side} why={why}{extra} src={src} reason="{reason[:60]}"')
 
 
 def route(tasks, p):
@@ -328,7 +531,22 @@ def main(argv):
     dry = "--dry-run" in argv
     args, it = [], iter(a for a in argv if a != "--dry-run")
     for a in it:
-        if a in ("--role", "--size", "--fails"):
+        if a == "--no-place":
+            OPTS["no_place"] = True
+        elif a in ("--needs", "--files", "--est-min", "--side", "--cloud"):
+            v = next(it, "")
+            if a in ("--needs", "--files"):
+                OPTS[a[2:]] = [x.strip().lower() if a == "--needs" else x.strip() for x in v.split(",") if x.strip()]
+            elif a == "--est-min" and re.fullmatch(r"\d+(\.\d+)?", v):
+                OPTS["est_min"] = float(v)
+            elif a == "--side" and v in ("local", "cloud"):
+                OPTS["side"] = v
+            elif a == "--cloud" and v in ("yes", "no"):
+                OPTS["cloud"] = v
+            else:
+                print(f"tf-route: bad {a} value", file=sys.stderr)
+                return 6
+        elif a in ("--role", "--size", "--fails"):
             v = next(it, "")
             if a == "--role" and v.replace("tierflow:", "") in [r.split(":")[1] for r in ROLES]:
                 OPTS["role"] = "tierflow:" + v.replace("tierflow:", "")

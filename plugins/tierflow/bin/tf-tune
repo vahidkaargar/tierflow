@@ -1,0 +1,460 @@
+#!/usr/bin/env python3
+"""tf-tune: TierFlow's tunable numbers and the loop that tunes them. Stdlib only.
+
+Usage:
+  tf-tune show                 every tunable key with its value (params.json, clamped to bounds) and default
+  tf-tune fit                  dry run: the changes the ledger suggests now (changes nothing)
+  tf-tune tick [--quiet]       one loop pass: judge open trials (keep, or roll back when the target metric or the
+                               overall fail rate got worse), then apply at most ONE bounded change as a new trial
+  tf-tune log [-n N]           the change log ($TF_STATE/tuning/changes.jsonl)
+  tf-tune rollback <id>        undo a change by hand
+  tf-tune freeze | unfreeze    the owner's kill switch: while frozen the tuner applies nothing
+
+Loop rules: one change per tick, at most 3 trials open, a step of at most 25% (or one role step), always inside
+the bounds; a trial is judged after 8 new relevant ledger rows or 7 days. Learned routing overrides
+($TF_STATE/tuning/overrides.json) only move sprinter -> builder, mark a builder bucket split=yes, or move a
+mechanical builder bucket down to sprinter. Runs with no human: tf-coord tick (hourly) and SessionStart (every
+6 hours, detached). No network, no transcripts.
+
+Only the keys below exist. Each has a default and hard bounds; a value outside them is clamped when read, a
+wrong type falls back to the default. set_param() refuses every other key: hooks, permissions, coordinator
+lead rules, retry and merge rules, cloud mode and budget switches are never tunable.
+Files: $TF_STATE/tuning/params.json, $TF_STATE/tuning/frozen (env TF_STATE, default ~/.claude/tierflow).
+"""
+import json
+import os
+import re
+import sys
+import time
+
+STATE = os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+TDIR = os.path.join(STATE, "tuning")
+PARAMS = os.path.join(TDIR, "params.json")
+FROZEN = os.path.join(TDIR, "frozen")
+
+# key: (default, low, high, fitted from the ledger)
+SPEC = {
+    "cloud_min_minutes": (20, 5, 120, True),        # est. local wall minutes from which repo-only work prefers the cloud
+    "small_edit_max_files": (2, 1, 4, False),       # a write set this small stays local (not fitted yet: rows carry no write-set size)
+    "cloud_stuck_min": (90, 30, 240, True),         # a cloud step with no PR and no commits after this is silent
+    "deadline_mult": (1.5, 1.2, 3.0, True),         # suggested deadline = p90 of passing runs x this
+    "cloud_start_tokens": (60000, 20000, 300000, False),  # fixed start cost of a cloud session (not visible: owner-set)
+    "min_samples": (5, 3, 30, False),               # rows a bucket needs before the ledger beats the priors
+    "escalate_rate_max": (0.3, 0.1, 0.6, False),    # escalate/fail rate that moves a routing bucket one step up
+    "capped_rate_max": (0.25, 0.1, 0.6, False),     # turn-capped rate that marks a bucket split=yes
+    "budget_alert_ratio": (1.25, 1.05, 2.0, False),  # spent / forecast p90 above this is "over" (an alert, never a stop)
+    "train_due_drafts": (6, 2, 30, False),          # unverified cloud drafts that make the merge train due
+}
+
+
+class Forbidden(Exception):
+    """A key the tuner may never change."""
+
+
+def _read():
+    try:
+        with open(PARAMS, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def clamp(key, value):
+    default, lo, hi, _ = SPEC[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    v = min(max(value, lo), hi)
+    return int(round(v)) if isinstance(default, int) else round(float(v), 4)
+
+
+def load_params():
+    raw = _read()
+    return {k: clamp(k, raw.get(k, SPEC[k][0])) for k in SPEC}
+
+
+def get(key):
+    return load_params()[key]
+
+
+def set_param(key, value, reason=""):
+    """Write one allowed key, clamped. Returns (old, new). Raises Forbidden for any other key."""
+    if key not in SPEC:
+        raise Forbidden(key)
+    cur = load_params()
+    old, new = cur[key], clamp(key, value)
+    raw = {k: v for k, v in _read().items() if k in SPEC}
+    raw[key] = new
+    os.makedirs(TDIR, exist_ok=True)
+    tmp = PARAMS + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(raw, f, indent=1, sort_keys=True)
+    os.replace(tmp, PARAMS)
+    return old, new
+
+
+def frozen():
+    return os.path.exists(FROZEN)
+
+
+def cmd_show():
+    p = load_params()
+    for k, (d, lo, hi, fit) in SPEC.items():
+        print(f"{k}={p[k]} default={d} bounds={lo}..{hi}{' fitted' if fit else ''}")
+    if frozen():
+        print("FROZEN: the tuner applies nothing (tf-tune unfreeze)")
+    return 0
+
+
+# ---- the loop: fit, trial, evaluate, roll back ----
+CHANGES = os.path.join(TDIR, "changes.jsonl")
+OVERRIDES = os.path.join(TDIR, "overrides.json")
+STAMP = os.path.join(TDIR, "last-run.txt")
+EVAL_ROWS = 8          # new relevant rows before a trial is judged
+EVAL_DAYS = 7          # or this many days
+MAX_TRIALS = 3         # trials open at once
+MAX_STEP = 0.25        # a change moves a value by at most 25%
+WORSE_REL, WORSE_ABS = 0.10, 0.02   # worse = more than 10% relative and 2 points absolute
+GUARD_ABS = 0.05       # the overall fail rate may not rise more than 5 points
+
+
+def _metrics():
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("tf_metrics", os.path.join(os.path.dirname(os.path.realpath(__file__)), "tf-metrics"))
+    spec = importlib.util.spec_from_loader("tf_metrics", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def changes():
+    out = []
+    try:
+        with open(CHANGES, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    c = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(c, dict) and allowed_key(c.get("key", "")):
+                    out.append(c)
+    except OSError:
+        pass
+    return out
+
+
+def save_changes(cs):
+    os.makedirs(TDIR, exist_ok=True)
+    tmp = CHANGES + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        for c in cs:
+            f.write(json.dumps(c, sort_keys=True) + "\n")
+    os.replace(tmp, CHANGES)
+
+
+def allowed_key(key):
+    """Only the SPEC keys and override buckets of the two edit roles. Everything else is refused."""
+    if key in SPEC:
+        return True
+    m = re.fullmatch(r"ovr:tierflow:(sprinter|builder)\|(plan|review|impl|verify|mech)\|[sml]\|(local|cloud)", str(key))
+    return bool(m)
+
+
+def load_overrides():
+    try:
+        with open(OVERRIDES, encoding="utf-8") as f:
+            b = json.load(f).get("buckets", {})
+        return {k: v for k, v in b.items() if allowed_key("ovr:" + k) and isinstance(v, dict)} if isinstance(b, dict) else {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def set_override(bucket, value):
+    """value: {"role": ..., "split": bool, "id": ...} or None to remove. Only allowed buckets and moves."""
+    if not allowed_key("ovr:" + bucket):
+        raise Forbidden(bucket)
+    if value is not None:
+        role = value.get("role")
+        src_role, kind = bucket.split("|")[0], bucket.split("|")[1]
+        ok = role is None or (src_role == "tierflow:sprinter" and role == "tierflow:builder") or \
+            (src_role == "tierflow:builder" and role == "tierflow:sprinter" and kind == "mech")
+        if not ok or set(value) - {"role", "split", "id"}:
+            raise Forbidden(f"{bucket} -> {value}")
+    b = load_overrides()
+    old = b.get(bucket)
+    if value is None:
+        b.pop(bucket, None)
+    else:
+        b[bucket] = value
+    os.makedirs(TDIR, exist_ok=True)
+    with open(OVERRIDES + ".tmp", "w", encoding="utf-8") as f:
+        json.dump({"buckets": b}, f, indent=1, sort_keys=True)
+    os.replace(OVERRIDES + ".tmp", OVERRIDES)
+    return old
+
+
+# metric functions: (value, n) over rows; lower is better for every one
+def m_false_timeouts(rows):
+    fams = {}
+    for r in rows:
+        if r.get("src") == "watch" and r.get("result") in ("pass", "timeout"):
+            fams.setdefault(r.get("cmd_family"), []).append(r["result"])
+    xs = [x for v in fams.values() if "pass" in v for x in v]
+    return (sum(1 for x in xs if x == "timeout") / len(xs), len(xs)) if xs else (None, 0)
+
+
+def m_cloud_lost(rows):
+    xs = [r for r in rows if r.get("src") == "cloud" and r.get("result")]
+    return (sum(1 for r in xs if r["result"] == "lost") / len(xs), len(xs)) if xs else (None, 0)
+
+
+def m_builder_fail(rows):
+    xs = [r for r in rows if r.get("role") == "tierflow:builder" and r.get("src") in ("mission", "cloud") and r.get("result")
+          in ("pass", "fail", "lost", "blocked", "partial")]
+    return (sum(1 for r in xs if r["result"] != "pass") / len(xs), len(xs)) if xs else (None, 0)
+
+
+def m_guard(rows):
+    """Overall fail rate of finished work: the guard every change must not worsen."""
+    xs = [r for r in rows if r.get("src") in ("hook", "mission", "cloud") and r.get("result") in
+          ("pass", "fail", "escalate", "capped", "lost", "blocked", "partial")]
+    return (sum(1 for r in xs if r["result"] != "pass") / len(xs), len(xs)) if xs else (None, 0)
+
+
+METRICS = {"false_timeouts": m_false_timeouts, "cloud_lost": m_cloud_lost, "builder_fail": m_builder_fail, "guard": m_guard}
+
+
+def metric_fn(name):
+    return METRICS.get(name, m_guard)
+
+
+def step_value(key, cur, target):
+    """Move from cur toward target by at most MAX_STEP, clamped to the bounds."""
+    lo_step, hi_step = cur * (1 - MAX_STEP), cur * (1 + MAX_STEP)
+    return clamp(key, min(max(target, lo_step), hi_step))
+
+
+def proposals(rows, p):
+    """[(key, new_value, reason, metric)] from the ledger. Pure: changes nothing."""
+    met = _metrics()
+    out = []
+    need = p["min_samples"]
+    # deadline_mult: timeouts in families that also pass mean deadlines are too tight
+    v, n = m_false_timeouts(rows)
+    if v is not None and n >= need:
+        if v > 0.10:
+            out.append(("deadline_mult", step_value("deadline_mult", p["deadline_mult"], p["deadline_mult"] * 1.25),
+                        f"false timeouts {v:.0%} of {n} runs", "false_timeouts"))
+        elif v == 0 and n >= 4 * need and p["deadline_mult"] > SPEC["deadline_mult"][0]:
+            out.append(("deadline_mult", step_value("deadline_mult", p["deadline_mult"], p["deadline_mult"] * 0.9),
+                        f"no timeouts in {n} runs", "false_timeouts"))
+    # cloud_stuck_min: p95 of real cloud wall times x 1.5
+    walls = [r["wall_s"] for r in rows if r.get("src") == "cloud" and r.get("result") not in (None, "lost")
+             and isinstance(r.get("wall_s"), (int, float))]
+    if len(walls) >= need:
+        target = met.q(walls, .95) * 1.5 / 60
+        new = step_value("cloud_stuck_min", p["cloud_stuck_min"], target)
+        if abs(new - p["cloud_stuck_min"]) >= max(5, 0.05 * p["cloud_stuck_min"]):
+            out.append(("cloud_stuck_min", new, f"cloud p95 wall {met.q(walls, .95) / 60:.0f}m over {len(walls)} runs", "cloud_lost"))
+    # cloud_min_minutes: builder outcome per side
+    sides = {}
+    for r in rows:
+        if r.get("role") == "tierflow:builder" and r.get("src") in ("mission", "cloud") and r.get("result") in ("pass", "fail", "lost", "blocked", "partial"):
+            sides.setdefault(r.get("side", "local"), []).append(r)
+    if len(sides.get("cloud", [])) >= need and len(sides.get("local", [])) >= need:
+        def rate(xs):
+            return sum(1 for r in xs if r["result"] != "pass") / len(xs)
+        cf, lf = rate(sides["cloud"]), rate(sides["local"])
+        cur = p["cloud_min_minutes"]
+        if cf > lf + 0.15:
+            out.append(("cloud_min_minutes", step_value("cloud_min_minutes", cur, cur * 1.25),
+                        f"cloud builder fails {cf:.0%} vs local {lf:.0%}", "builder_fail"))
+        elif cf <= lf and met.q([r.get("wall_s") for r in sides["cloud"]], .5) and met.q([r.get("wall_s") for r in sides["local"]], .5) and \
+                met.q([r.get("wall_s") for r in sides["cloud"]], .5) < met.q([r.get("wall_s") for r in sides["local"]], .5):
+            out.append(("cloud_min_minutes", step_value("cloud_min_minutes", cur, cur * 0.75),
+                        f"cloud builder fails {cf:.0%} (local {lf:.0%}) and is faster", "builder_fail"))
+    # routing overrides per bucket (subagent rows carry kind and size from the dispatch)
+    buckets = {}
+    for r in rows:
+        if r.get("src") == "hook" and r.get("role") in ("tierflow:sprinter", "tierflow:builder") and r.get("kind") and r.get("size") and r.get("result"):
+            buckets.setdefault(f"{r['role']}|{r['kind']}|{r['size']}|{r.get('side', 'local')}", []).append(r)
+    cur_o = load_overrides()
+    for b, xs in sorted(buckets.items()):
+        if len(xs) < need or b in cur_o:
+            continue
+        bad = sum(1 for r in xs if r["result"] in ("escalate", "fail", "capped")) / len(xs)
+        capped = sum(1 for r in xs if r["result"] == "capped") / len(xs)
+        ok = sum(1 for r in xs if r["result"] == "pass") / len(xs)
+        if b.startswith("tierflow:sprinter|") and bad > p["escalate_rate_max"]:
+            out.append(("ovr:" + b, {"role": "tierflow:builder"}, f"sprinter escalate/fail {bad:.0%} of {len(xs)}", "guard"))
+        elif b.startswith("tierflow:builder|") and capped > p["capped_rate_max"]:
+            out.append(("ovr:" + b, {"split": True}, f"builder turn-capped {capped:.0%} of {len(xs)}", "guard"))
+        elif b.startswith("tierflow:builder|mech|") and ok >= 0.95 and len(xs) >= 3 * need:
+            out.append(("ovr:" + b, {"role": "tierflow:sprinter"}, f"builder passes {ok:.0%} of {len(xs)} mechanical runs", "guard"))
+    return [x for x in out if allowed_key(x[0])]
+
+
+def evaluate(cs, rows, now_):
+    """Judge open trials. Returns report lines; rolls back what got worse."""
+    lines = []
+    for c in cs:
+        if c.get("state") != "trial":
+            continue
+        after = [r for r in rows if r.get("ts", 0) >= c["ts"]]
+        fn = metric_fn(c["metric"])
+        v, n = fn(after)
+        old_enough = now_ - c["ts"] >= EVAL_DAYS * 86400
+        if n < EVAL_ROWS and not old_enough:
+            continue
+        g_after, _ = m_guard(after)
+        worse = v is not None and c.get("baseline") is not None and v > c["baseline"] * (1 + WORSE_REL) and v - c["baseline"] > WORSE_ABS
+        guard_worse = g_after is not None and c.get("guard") is not None and g_after - c["guard"] > GUARD_ABS
+        if worse or guard_worse:
+            undo(c)
+            c.update(state="rolled-back", judged=now_, after=v, why="metric worse" if worse else "guard worse")
+            lines.append(f"TUNE rolled back {c['id']} {c['key']} ({c['why']}: {c['baseline']}->{v})")
+        else:
+            c.update(state="kept", judged=now_, after=v)
+            lines.append(f"TUNE kept {c['id']} {c['key']} {fmt(c['old'])}->{fmt(c['new'])}")
+    return lines
+
+
+def fmt(v):
+    if isinstance(v, dict):
+        return ",".join(f"{k}={x}" for k, x in sorted(v.items()) if k != "id")
+    return "none" if v is None else str(v)
+
+
+def undo(c):
+    if c["key"].startswith("ovr:"):
+        set_override(c["key"][4:], c.get("old"))
+    else:
+        set_param(c["key"], c["old"], f"rollback {c['id']}")
+
+
+def apply_one(cs, rows, p, now_):
+    open_keys = {c["key"] for c in cs if c.get("state") == "trial"}
+    if len(open_keys) >= MAX_TRIALS:
+        return []
+    last = {}
+    for c in cs:
+        last[c["key"]] = c
+    cooling = {k for k, c in last.items() if c.get("state") == "rolled-back" and now_ - c.get("judged", now_) < EVAL_DAYS * 86400}
+    cands = []
+    for key, new, reason, metric in proposals(rows, p):
+        if key in open_keys or key in cooling:
+            continue
+        if key in last:  # judge a key again only on what happened after its last change
+            since = last[key]["ts"]
+            again = [x for x in proposals([r for r in rows if r.get("ts", 0) >= since], p) if x[0] == key]
+            if not again:
+                continue
+            key, new, reason, metric = again[0]
+        cands.append((key, new, reason, metric))
+    for key, new, reason, metric in cands:
+        base, n = metric_fn(metric)(rows)
+        guard, _ = m_guard(rows)
+        cid = f"c{len(cs) + 1}"
+        if key.startswith("ovr:"):
+            new = dict(new, id=cid)
+            old = set_override(key[4:], new)
+        else:
+            old, new = set_param(key, new, reason)
+            if old == new:
+                continue
+        cs.append({"id": cid, "ts": now_, "key": key, "old": old, "new": new, "reason": reason, "metric": metric,
+                   "baseline": None if base is None else round(base, 4), "base_n": n,
+                   "guard": None if guard is None else round(guard, 4), "state": "trial"})
+        return [f"TUNE trial {cid} {key} {fmt(old)}->{fmt(new)} ({reason})"]
+    return []
+
+
+def cmd_tick(quiet):
+    os.makedirs(TDIR, exist_ok=True)
+    with open(STAMP, "w", encoding="utf-8") as f:
+        f.write(time.strftime("%Y-%m-%dT%H:%M:%S") + "\n")
+    if frozen():
+        if not quiet:
+            print("TUNE frozen")
+        return 0
+    now_ = int(os.environ.get("TF_TUNE_NOW") or time.time())
+    rows = _metrics().rows(since=now_ - 30 * 86400)
+    cs = changes()
+    lines = evaluate(cs, rows, now_)
+    lines += apply_one(cs, rows, load_params(), now_)
+    save_changes(cs)
+    if lines or not quiet:
+        print("\n".join(lines[:2]) if lines else "TUNE nothing to change")
+    return 0
+
+
+def cmd_fit():
+    p = load_params()
+    rows = _metrics().rows(since=int(time.time()) - 30 * 86400)
+    props = proposals(rows, p)
+    for key, new, reason, metric in props:
+        cur = load_overrides().get(key[4:]) if key.startswith("ovr:") else p.get(key)
+        print(f"{key} {fmt(cur)} -> {fmt(new)} ({reason}; judged on {metric})")
+    if not props:
+        print("no proposals")
+    return 0
+
+
+def cmd_log(n=10):
+    cs = changes()
+    for c in cs[-n:]:
+        print(f"{c['id']} {time.strftime('%m-%d %H:%M', time.localtime(c['ts']))} {c['state']} {c['key']} {fmt(c['old'])}->{fmt(c['new'])} | {c['reason']}")
+    if not cs:
+        print("no changes yet")
+    return 0
+
+
+def cmd_rollback(cid):
+    cs = changes()
+    for c in cs:
+        if c["id"] == cid and c.get("state") in ("trial", "kept"):
+            undo(c)
+            c.update(state="rolled-back", judged=int(time.time()), why="by hand")
+            save_changes(cs)
+            print(f"rolled back {cid} {c['key']} -> {fmt(c['old'])}")
+            return 0
+    print(f"tf-tune: no open or kept change {cid}", file=sys.stderr)
+    return 6
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    cmd = argv[0]
+    if cmd == "show":
+        return cmd_show()
+    if cmd == "fit":
+        return cmd_fit()
+    if cmd == "tick":
+        return cmd_tick("--quiet" in argv[1:])
+    if cmd == "log":
+        n = int(argv[2]) if len(argv) > 2 and argv[1] == "-n" and argv[2].isdigit() else 10
+        return cmd_log(n)
+    if cmd == "rollback" and len(argv) > 1:
+        return cmd_rollback(argv[1])
+    if cmd == "freeze":
+        os.makedirs(TDIR, exist_ok=True)
+        with open(FROZEN, "w", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%dT%H:%M") + "\n")
+        print("frozen")
+        return 0
+    if cmd == "unfreeze":
+        try:
+            os.remove(FROZEN)
+        except OSError:
+            pass
+        print("unfrozen")
+        return 0
+    print(f"tf-tune: unknown command {cmd}", file=sys.stderr)
+    return 6
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

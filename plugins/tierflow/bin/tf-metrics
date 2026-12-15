@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+"""tf-metrics: the TierFlow ledger. Measures every unit of work so routing and budgets learn. Stdlib only.
+
+Usage:
+  tf-metrics stats [--by role,model,effort,side] [--since 7d] [--src hook|mission|cloud|watch]
+                                n, pass rate, p50/p90 tokens and wall, retry and rework rates per group
+  tf-metrics estimate --role R [--model M] [--effort E] [--side local|cloud] [--kind K]
+                                tokens p50= p90= wall_min p50= p90= n= src=ledger|prior
+  tf-metrics deadline "<cmd>"   suggested deadline for a watched command: p90 of passing runs x deadline_mult,
+                                rounded up to 5 minutes (rc 3 without passing runs)
+  tf-metrics anomalies          5 lines at most: hidden caps, deadline-bound families, turn caps, lost jobs,
+                                missing receipts
+  tf-metrics ingest-watch [registry.json]   read a watcher registry (default $TF_STATE/watch/registry.json)
+                                into the ledger, once per job. A job with no exit whose process is gone is lost.
+  tf-metrics cmd-family "<cmd>" the command family a watched command is grouped under
+  tf-metrics compact [--keep N] keep the newest N rows (default 20000)
+
+Ledger: $TF_STATE/metrics/ledger.jsonl, one JSON row per finished unit of work. Rows hold only the schema
+fields below (no task text, no transcript, no command arguments beyond the redacted family). Writers: the
+SubagentStop hook (src=hook), tf-mission step (mission), tf-cloud poll (cloud), ingest-watch (watch).
+Budgets built on this are forecasts and alerts: nothing here stops or refuses work.
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+import time
+
+STATE = os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+HERE = os.path.dirname(os.path.realpath(__file__))
+MDIR = os.path.join(STATE, "metrics")
+LEDGER = os.path.join(MDIR, "ledger.jsonl")
+SEEN = os.path.join(MDIR, "watch-seen.json")
+FIELDS = ("ts", "src", "project", "mission", "step", "attempt", "role", "model", "effort", "side", "kind", "size",
+          "tokens", "turns", "wall_s", "brief_lines", "result", "rework", "cmd_family", "deadline_s", "brief",
+          "receipt", "fc_tokens")
+RESULTS = ("pass", "fail", "partial", "escalate", "blocked", "timeout", "lost", "capped", "done")
+# Priors from the Contextum run (hook-log, 2026-12-14/15; tokens include cache reads). Used until a bucket has
+# min_samples rows. tokens p50, p90; wall minutes p50, p90.
+PRIORS = {
+    "tierflow:scout": (200_000, 565_000, 3, 8),
+    "tierflow:sprinter": (85_000, 242_000, 3, 8),
+    "tierflow:builder": (1_690_000, 5_230_000, 20, 60),
+    "tierflow:verifier": (364_000, 1_205_000, 10, 40),
+    "tierflow:leader": (818_000, 2_000_000, 8, 20),
+}
+REDACT = [
+    (re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"), "[email]"),
+    (re.compile(r"(?i)\b(\w*(?:password|passwd|secret|token|api[_-]?key)\w*)\s*[:=]\s*\S+"), r"\1=[redacted]"),
+    (re.compile(r"\b(sk|pk|ghp|glpat|xox[bp])[-_][A-Za-z0-9_-]{8,}"), "[key]"),
+    (re.compile(r"\b[0-9a-f]{12,}\b"), "<hash>"),
+]
+
+
+def _tune():
+    loader = importlib.machinery.SourceFileLoader("tf_tune", os.path.join(HERE, "tf-tune"))
+    spec = importlib.util.spec_from_loader("tf_tune", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def param(key):
+    try:
+        return _tune().get(key)
+    except Exception:  # a broken tf-tune never breaks measuring
+        return {"min_samples": 5, "deadline_mult": 1.5}.get(key)
+
+
+def append(row):
+    """Append one ledger row with only the schema fields. Never raises; returns True when written."""
+    try:
+        clean = {k: row[k] for k in FIELDS if k in row and row[k] is not None}
+        clean.setdefault("ts", int(time.time()))
+        if clean.get("result") not in RESULTS:
+            clean.pop("result", None)
+        for k in ("cmd_family",):
+            if k in clean:
+                clean[k] = redact(str(clean[k]))[:120]
+        os.makedirs(MDIR, exist_ok=True)
+        with open(LEDGER, "a", encoding="utf-8") as f:
+            f.write(json.dumps(clean, sort_keys=True) + "\n")
+        return True
+    except Exception:
+        return False
+
+
+def rows(since=0, src=None):
+    out = []
+    try:
+        with open(LEDGER, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(r, dict) or (since and r.get("ts", 0) < since) or (src and r.get("src") != src):
+                    continue
+                out.append(r)
+    except OSError:
+        pass
+    return out
+
+
+def redact(s):
+    for pat, rep in REDACT:
+        s = pat.sub(rep, s)
+    return s
+
+
+SKIP_SEG = re.compile(r"^(eval|cd|export|echo|source|\.|set|true|exit|B=|[A-Z_][A-Z0-9_]*=\S*$)")
+
+
+def cmd_family(cmd):
+    """'bash -c eval ... && nice -n 10 npm run test:v1; echo RC=$?' -> 'npm run test:v1'."""
+    s = str(cmd).strip()
+    s = re.sub(r"^(?:bash|sh)\s+-c\s+", "", s).strip("'\"")
+    s = re.sub(r"\$\([^()]*\)", "", s)
+    for seg in re.split(r"&&|\|\||;|\|", s):
+        toks = seg.strip().split()
+        while toks and (re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=\S*", toks[0]) or toks[0] in ("env", "time", "command")):
+            toks = toks[1:]
+        while toks and toks[0] in ("nice", "timeout", "ionice", "stdbuf"):
+            toks = toks[1:]
+            while toks and (toks[0].startswith("-") or re.fullmatch(r"\d+[smh]?", toks[0])):
+                toks = toks[1:]
+        if not toks or SKIP_SEG.match(" ".join(toks)) or toks[0] in ("eval", "cd", "echo", "export", "source", "."):
+            continue
+        keep = []
+        for t in toks:
+            if t.startswith("-") or len(keep) >= 3:
+                break
+            t = t.strip("'\"")
+            if t.startswith("/") and "/" in t[1:]:
+                t = os.path.basename(t)
+            keep.append(t)
+        if keep:
+            return redact(" ".join(keep))
+    return redact(" ".join(s.split()[:3]))
+
+
+def q(vals, p):
+    vals = sorted(v for v in vals if isinstance(v, (int, float)))
+    if not vals:
+        return None
+    return vals[min(len(vals) - 1, int(round(p * (len(vals) - 1))))]
+
+
+# ---- watcher registry ----
+
+def proc_alive(pid, start):
+    """True when the process exists and (on Linux) has the recorded start time, so a reused pid or a
+    reboot reads as gone."""
+    try:
+        pid = int(pid)
+        os.kill(pid, 0)
+    except (ValueError, TypeError, OverflowError, ProcessLookupError):
+        return False
+    except PermissionError:
+        pass
+    except OSError:
+        return False
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
+            fields = f.read().rsplit(")", 1)[1].split()
+        return not start or fields[19] == str(start)
+    except (OSError, IndexError):
+        return True
+
+
+def watch_rows(reg):
+    """(key, row or None) per job. None = still running."""
+    tasks = reg.get("tasks", reg) if isinstance(reg, dict) else {}
+    for name, t in (tasks.items() if isinstance(tasks, dict) else []):
+        if not isinstance(t, dict) or not t.get("startedAt"):
+            continue
+        key = f"{name}@{t.get('startedAt')}"
+        ex = t.get("exit") if isinstance(t.get("exit"), dict) else None
+        try:
+            start_ms = float(t["startedAt"])
+        except (TypeError, ValueError):
+            continue
+        if ex:
+            code = ex.get("code")
+            if ex.get("timedOut") or code == 124:
+                res = "timeout"
+            elif code == 0:
+                res = "pass"
+            else:
+                res = "fail"
+            end = ex.get("at") or t.get("lastOutput") or start_ms
+        else:
+            if proc_alive(t.get("pid"), t.get("start")):
+                yield key, None
+                continue
+            res, end = "lost", t.get("lastOutput") or t.get("heartbeat") or start_ms
+        try:
+            wall = max(0.0, (float(end) - start_ms) / 1000.0)
+        except (TypeError, ValueError):
+            wall = None
+        yield key, {"src": "watch", "ts": int(start_ms / 1000 + (wall or 0)), "step": str(name)[:40], "side": "local",
+                    "result": res, "wall_s": round(wall) if wall is not None else None,
+                    "deadline_s": t.get("deadline") if isinstance(t.get("deadline"), (int, float)) else None,
+                    "cmd_family": cmd_family(t.get("cmd", ""))}
+
+
+def ingest_watch(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            reg = json.load(f)
+    except (OSError, ValueError) as e:
+        print(f"tf-metrics: cannot read {path}: {type(e).__name__}", file=sys.stderr)
+        return 1
+    try:
+        with open(SEEN, encoding="utf-8") as f:
+            seen = set(json.load(f))
+    except (OSError, ValueError, TypeError):
+        seen = set()
+    n = running = 0
+    for key, row in watch_rows(reg):
+        if row is None:
+            running += 1
+            continue
+        if key in seen:
+            continue
+        if append(row):
+            seen.add(key)
+            n += 1
+    os.makedirs(MDIR, exist_ok=True)
+    tmp = SEEN + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(sorted(seen)[-5000:], f)
+    os.replace(tmp, SEEN)
+    print(f"ingested {n} running {running}")
+    return 0
+
+
+# ---- queries ----
+
+def since_arg(s):
+    if not s:
+        return 0
+    m = re.fullmatch(r"(\d+)([dh])", s)
+    if not m:
+        raise SystemExit("tf-metrics: --since wants Nd or Nh")
+    return int(time.time()) - int(m.group(1)) * (86400 if m.group(2) == "d" else 3600)
+
+
+def summary(rs):
+    n = len(rs)
+    judged = [r for r in rs if r.get("result")]
+    pas = sum(1 for r in judged if r["result"] == "pass")
+    tok = [r.get("tokens") for r in rs]
+    wall = [r.get("wall_s") for r in rs]
+    retry = sum(1 for r in rs if (r.get("attempt") or 1) > 1)
+    rew = sum(1 for r in rs if r.get("rework"))
+    pr = f"{round(100 * pas / len(judged))}%" if judged else "-"
+
+    def f(v):
+        return "-" if v is None else (f"{v / 1e6:.2f}M" if v >= 1e6 else (f"{v / 1e3:.0f}k" if v >= 1e3 else str(v)))
+
+    def m(v):
+        return "-" if v is None else f"{v / 60:.0f}m"
+    return (f"n={n} pass={pr} tok p50={f(q(tok, .5))} p90={f(q(tok, .9))} wall p50={m(q(wall, .5))} p90={m(q(wall, .9))}"
+            f" retry={retry} rework={rew}")
+
+
+def cmd_stats(a):
+    by = [x for x in (a.by or "role,side").split(",") if x]
+    groups = {}
+    for r in rows(since_arg(a.since), a.src):
+        groups.setdefault(tuple(str(r.get(k, "-")) for k in by), []).append(r)
+    if not groups:
+        print("no rows")
+        return 0
+    for key in sorted(groups):
+        print(f"{'|'.join(key)} {summary(groups[key])}")
+    return 0
+
+
+def estimate(role, model=None, effort=None, side=None, kind=None):
+    """dict tokens_p50/p90, wall_p50/p90 (seconds), n, src. Backs off from the narrowest bucket to role only."""
+    need = param("min_samples") or 5
+    rs = [r for r in rows() if r.get("src") in ("hook", "mission", "cloud") and r.get("role") == role]
+    tries = [dict(model=model, effort=effort, side=side, kind=kind), dict(model=model, side=side, kind=kind),
+             dict(model=model, side=side), dict(side=side), {}]
+    for f in tries:
+        sel = [r for r in rs if all(v is None or r.get(k) == v for k, v in f.items())]
+        if len(sel) >= need:
+            tok = [r.get("tokens") for r in sel if r.get("src") == "hook"]
+            wall = [r.get("wall_s") for r in sel]
+            pt = PRIORS.get(role, PRIORS["tierflow:builder"])
+            return {"tokens_p50": q(tok, .5) or pt[0], "tokens_p90": q(tok, .9) or pt[1],
+                    "wall_p50": q(wall, .5) or pt[2] * 60, "wall_p90": q(wall, .9) or pt[3] * 60, "n": len(sel), "src": "ledger"}
+    pt = PRIORS.get(role, PRIORS["tierflow:builder"])
+    return {"tokens_p50": pt[0], "tokens_p90": pt[1], "wall_p50": pt[2] * 60, "wall_p90": pt[3] * 60, "n": 0, "src": "prior"}
+
+
+def cmd_estimate(a):
+    e = estimate(a.role, a.model, a.effort, a.side, a.kind)
+    print(f"tokens p50={e['tokens_p50']} p90={e['tokens_p90']} wall_min p50={e['wall_p50'] / 60:.0f} p90={e['wall_p90'] / 60:.0f}"
+          f" n={e['n']} src={e['src']}")
+    return 0
+
+
+def suggest_deadline(cmd):
+    return suggest_deadline_for(cmd_family(cmd))
+
+
+def cmd_deadline(a):
+    fam, sec, n = suggest_deadline(a.command)
+    if sec is None:
+        print(f"no passing runs of '{fam}'")
+        return 3
+    print(f"deadline={sec}s ({sec // 60}m) family='{fam}' n={n} mult={param('deadline_mult')}")
+    return 0
+
+
+def anomalies():
+    out = []
+    rs = rows(since_arg("30d"))
+    watch = [r for r in rs if r.get("src") == "watch"]
+    fams = {}
+    for r in watch:
+        fams.setdefault(r.get("cmd_family", "?"), []).append(r)
+    caps = []
+    for fam, xs in fams.items():
+        bad = [r for r in xs if r.get("result") in ("fail", "timeout") and isinstance(r.get("wall_s"), (int, float))]
+        # our own deadline is not a hidden cap
+        bad = [r for r in bad if not (r.get("deadline_s") and abs(r["wall_s"] - r["deadline_s"]) <= 0.03 * r["deadline_s"])]
+        # A limit inside a tool ends long runs at almost the same second; quick identical failures are just failures.
+        walls = sorted(r["wall_s"] for r in bad if r["wall_s"] >= 300)
+        best = []
+        for w in walls:
+            grp = [x for x in walls if abs(x - w) <= 0.01 * w]
+            if len(grp) > len(best):
+                best = grp
+        if len(best) >= 2:
+            caps.append(f"CAP? {fam} fails at ~{round(sum(best) / len(best) / 60)}m (n={len(best)}): a limit inside the tool?")
+    out += caps[:2]
+    for fam, xs in fams.items():
+        tos = [r for r in xs if r.get("result") == "timeout"]
+        if tos and any(r.get("result") == "pass" for r in xs):
+            _, sec, n = suggest_deadline_for(fam)
+            if sec:
+                out.append(f"TIMEOUT-VAR {fam}: {len(tos)} timeouts, {n} passes; suggest deadline {sec // 60}m")
+    hook = [r for r in rs if r.get("src") == "hook"]
+    roles = {}
+    for r in hook:
+        roles.setdefault(r.get("role", "?"), []).append(r)
+    capped = [f"{k.replace('tierflow:', '')} {sum(1 for r in v if r.get('result') == 'capped')}/{len(v)}"
+              for k, v in roles.items() if any(r.get("result") == "capped" for r in v)]
+    if capped:
+        out.append("TURN-CAPS " + ", ".join(capped))
+    lost = [r for r in watch if r.get("result") == "lost"]
+    if lost:
+        out.append(f"LOST {len(lost)} job(s) with no exit: " + ", ".join(str(r.get("step")) for r in lost[-2:]))
+    tfh = [r for r in hook if str(r.get("role", "")).startswith("tierflow:")]
+    miss = sum(1 for r in tfh if not r.get("result"))
+    if tfh and miss:
+        out.append(f"NO-RECEIPT {miss}/{len(tfh)} subagent runs")
+    return out[:5] or ["none"]
+
+
+def suggest_deadline_for(fam):
+    ok = [r.get("wall_s") for r in rows(src="watch") if r.get("cmd_family") == fam and r.get("result") == "pass"
+          and isinstance(r.get("wall_s"), (int, float))]
+    if not ok:
+        return fam, None, 0
+    sec = q(ok, .9) * (param("deadline_mult") or 1.5)
+    return fam, int(-(-sec // 300) * 300), len(ok)
+
+
+def cmd_compact(a):
+    rs = rows()
+    keep = rs[-max(100, a.keep):]
+    os.makedirs(MDIR, exist_ok=True)
+    tmp = LEDGER + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        for r in keep:
+            f.write(json.dumps(r, sort_keys=True) + "\n")
+    os.replace(tmp, LEDGER)
+    print(f"kept {len(keep)} of {len(rs)}")
+    return 0
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="tf-metrics", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    s = sp.add_parser("stats")
+    s.add_argument("--by", default="")
+    s.add_argument("--since", default="")
+    s.add_argument("--src")
+    s = sp.add_parser("estimate")
+    s.add_argument("--role", required=True)
+    for k in ("model", "effort", "side", "kind"):
+        s.add_argument("--" + k)
+    s = sp.add_parser("deadline")
+    s.add_argument("command")
+    sp.add_parser("anomalies")
+    s = sp.add_parser("ingest-watch")
+    s.add_argument("path", nargs="?", default=os.path.join(STATE, "watch", "registry.json"))
+    s = sp.add_parser("cmd-family")
+    s.add_argument("command")
+    s = sp.add_parser("compact")
+    s.add_argument("--keep", type=int, default=20000)
+    a = ap.parse_args(argv)
+    if a.cmd == "stats":
+        return cmd_stats(a)
+    if a.cmd == "estimate":
+        role = a.role if a.role.startswith("tierflow:") else "tierflow:" + a.role
+        a.role = role
+        return cmd_estimate(a)
+    if a.cmd == "deadline":
+        return cmd_deadline(a)
+    if a.cmd == "anomalies":
+        print("\n".join(anomalies()))
+        return 0
+    if a.cmd == "ingest-watch":
+        return ingest_watch(a.path)
+    if a.cmd == "cmd-family":
+        print(cmd_family(a.command))
+        return 0
+    return cmd_compact(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

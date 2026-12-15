@@ -15,6 +15,16 @@ Usage:
   tf-cloud nudge <id> "<msg>"    send a follow-up to the step's cloud session (for example: rebase)
   tf-cloud verified <id|#PR> [yes|no]   the worker that ran the checks marks the PR (label tf:verified) and
                                  the step (worker-verified), so tf-bridge can report it
+  tf-cloud receipt <id>          the step's receipt file (.tierflow/receipts/<mission>/<id>.json on its branch) and
+                                 diff stat, 8 lines at most. Never a transcript
+  tf-cloud train [--apply] [--half 1|2] [--clean]   merge train: every worker-verified cloud draft, in train_order or
+                                 dependency order, merged onto one local worktree of the base (nothing pushed) for ONE
+                                 verifier run. A conflicting PR is dropped and named. On FAIL stage --half 1, then 2
+
+Briefs (1.7): when .tierflow/worker-rules.md is committed, the brief is 12 lines or fewer and points to repo files
+(rules, bootstrap, receipt path); detail longer than 400 characters needs --detail-ref <committed file>, else the
+1.6 full brief is used and the step records brief=legacy. Poll reads the receipt file first, the PR body second,
+and writes one ledger row per cloud result (tf-metrics). A receipt with result blocked marks the step blocked.
 
 Only steps with a write set (--files) and no machine needs go to the cloud. Merges are serial: one staged
 step at a time, verified here on the merged result, merged only on the user's yes.
@@ -356,7 +366,50 @@ def verify_policy(limit=12):
         return []
 
 
+def tracked_clean(path):
+    """The repo path is committed and unchanged here (so a cloud clone of the pushed branch has it)."""
+    rc, _ = git("ls-files", "--error-unmatch", "--", path)
+    if rc:
+        return False
+    rc, o = git("status", "--porcelain", "--", path)
+    return not rc and not o.strip()
+
+
+def brief_kind(m, sid):
+    """'lean' when the repo carries the worker rules and the step fits 12 lines, else 'legacy'."""
+    if os.environ.get("TF_CLOUD_LEAN", "1") == "0" or not tracked_clean(".tierflow/worker-rules.md"):
+        return "legacy"
+    s = m["steps"][sid]
+    if len(s.get("detail") or "") > 400 and not s.get("detail_ref"):
+        return "legacy"
+    return "lean"
+
+
+def lean_brief(m, sid, base, attempt=None):
+    s = m["steps"][sid]
+    mid = m["id"]
+    first = "First: bash .tierflow/bootstrap.sh; read .tierflow/worker-rules.md." if tracked_clean(".tierflow/bootstrap.sh") \
+        else "First: read .tierflow/worker-rules.md."
+    lines = [f"TierFlow cloud step {sid} of mission {mid}. {first}",
+             f"Goal: {str(m.get('goal', ''))[:200]}",
+             f"Step: {str(s.get('note', '') or '(see detail)')[:200]}"]
+    if s.get("detail_ref"):
+        lines.append(f"Detail file: {s['detail_ref']}" + (f" | {s['detail'][:200]}" if s.get("detail") else ""))
+    elif s.get("detail"):
+        lines.append(f"Detail: {s['detail'][:400]}")
+    lines.append(f"Edit only: {', '.join(split_list(s.get('files')))}")
+    if s.get("accept"):
+        lines.append(f"Accept: {s['accept']}")
+    lines += [f"Model: {s.get('model') or 'sonnet'}, effort {s.get('effort') or 'medium'}.",
+              f"Branch: {branch_for(m, sid, attempt)} from {base}. Draft PR into {base} titled \"[tf {mid} {sid}] <summary>\". Never merge.",
+              f"Receipt: .tierflow/receipts/{mid}/{sid}.json on the branch, and the same keys in the PR body.",
+              "Blocked or unsure: result blocked with the reason in the receipt, push, open the draft PR, stop. Ask nothing."]
+    return "\n".join(lines)[:2000]
+
+
 def brief(m, sid, base, attempt=None):
+    if brief_kind(m, sid) == "lean":
+        return lean_brief(m, sid, base, attempt)
     s = m["steps"][sid]
     mid = m["id"]
     branch = branch_for(m, sid, attempt)
@@ -474,6 +527,80 @@ def pr_number(s):
     return g.group(1) if g else ""
 
 
+def metrics():
+    try:
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("tf_metrics", os.path.join(HERE, "tf-metrics"))
+        spec = importlib.util.spec_from_loader("tf_metrics", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+    except Exception:  # noqa: BLE001 - measuring never breaks the flow
+        return None
+
+
+def receipt_path(mid, sid):
+    return f".tierflow/receipts/{mid}/{sid}.json"
+
+
+def read_receipt(owner, name, mid, sid, ref):
+    """The receipt JSON from the step branch, or None."""
+    if not ref:
+        return None
+    rc, o = out(*gh(), "api", f"repos/{owner}/{name}/contents/{receipt_path(mid, sid)}?ref={ref}")
+    if rc:
+        return None
+    try:
+        import base64
+        d = json.loads(o)
+        data = json.loads(base64.b64decode(d.get("content", "")).decode("utf-8", "replace")) if d.get("encoding") == "base64" else d
+        return data if isinstance(data, dict) else None
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+RESULT_MAP = {"done": "pass", "failed": "fail", "partial": "partial", "blocked": "blocked", "escalate": "escalate"}
+
+
+def measure_cloud(m, sid, s, pr, rcpt):
+    """One ledger row per cloud result: from the receipt file, else the PR body."""
+    met = metrics()
+    if not met:
+        return
+    body = re.search(r"RESULT:\s*(\w+)", pr.get("body") or "")
+    res = (rcpt or {}).get("result") or (body.group(1) if body else "")
+    wall = None
+    try:
+        if rcpt and isinstance(rcpt.get("wall_min"), (int, float)):
+            wall = int(rcpt["wall_min"] * 60)
+        elif s.get("started") and pr.get("created_at"):
+            from datetime import datetime
+            made = datetime.fromisoformat(pr["created_at"].replace("Z", "+00:00")).timestamp()
+            wall = max(0, int(made - float(s["started"])))
+    except (ValueError, TypeError):
+        wall = None
+    try:
+        att = int(s.get("attempt") or 1)
+    except ValueError:
+        att = 1
+    model = (rcpt or {}).get("model") or s.get("model")
+    met.append({"src": "cloud", "mission": m.get("id"), "step": sid, "attempt": att, "role": s.get("agent") or "tierflow:builder",
+                "side": "cloud", "model": str(model).lower()[:24] if model else None, "effort": s.get("effort") or None,
+                "turns": (rcpt or {}).get("turns") if isinstance((rcpt or {}).get("turns"), int) else None, "wall_s": wall,
+                "result": RESULT_MAP.get(str(res).lower()), "receipt": "file" if rcpt else "body", "brief": s.get("brief") or None,
+                "fc_tokens": int(s["fc_tokens"]) if str(s.get("fc_tokens", "")).isdigit() else None})
+    env = (rcpt or {}).get("env")
+    if isinstance(env, dict) and env:
+        try:
+            d = os.path.join(STATE, "cloud-probes")
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, re.sub(r"[^A-Za-z0-9._-]", "_", f"{m.get('id')}-{sid}") + ".json"), "w", encoding="utf-8") as f:
+                json.dump({"env": env, "at": int(time.time())}, f)
+        except OSError:
+            pass
+
+
 def poll_steps(p, owner, name, m):
     """Find the PR of each cloud step in flight, record it, and return one report line per step."""
     lines, found = [], False
@@ -486,36 +613,160 @@ def poll_steps(p, owner, name, m):
             lines.append(f"{sid} cloud running (no PR yet) session={s.get('session', '-')}")
             continue
         merged = bool(pr.get("merged_at"))
+        head = pr.get("head", {}).get("ref", s.get("branch", ""))
+        rcpt = read_receipt(owner, name, m["id"], sid, head) if s.get("state") == "doing" or s.get("pr") != pr.get("html_url") else None
         line = f"{sid} cloud pr={pr.get('html_url')} state={'merged' if merged else pr.get('state')}"
         receipt = re.search(r"RESULT:\s*(\w+)", pr.get("body") or "")
-        line += f" result={receipt.group(1) if receipt else '?'}"
+        result = (rcpt or {}).get("result") or (receipt.group(1) if receipt else "?")
+        line += f" result={result}"
         wv = worker_verified(pr)
-        line += f" worker-verified={wv or '?'}"
+        if rcpt and rcpt.get("verified") in ("yes", "no") and wv != "yes":
+            wv = rcpt["verified"]
+        line += f" worker-verified={wv or '?'}" + (" receipt=file" if rcpt else "")
         lines.append(line)
-        head = pr.get("head", {}).get("ref", s.get("branch", ""))
         if pr.get("state") == "closed" and not merged:
             record(p, sid, "fail", pr=pr.get("html_url", ""), branch=head, note="cloud PR closed without merge")
         elif merged and s.get("merged") != "yes":
             record(p, sid, "done", pr=pr.get("html_url", ""), branch=head, merged="yes",
                    note=f"merged outside tierflow; verify, then tf-cloud land {sid} to update this checkout")
         elif s.get("state") == "doing" or s.get("pr") != pr.get("html_url") or (wv and s.get("wverified") != wv):
-            record(p, sid, "done", pr=pr.get("html_url", ""), branch=head, **({"worker_verified": wv} if wv else {}),
-                   note=f"cloud PR ready, result={receipt.group(1) if receipt else '?'}; next: tf-cloud stage {sid}")
+            if s.get("state") == "doing" or s.get("pr") != pr.get("html_url"):
+                measure_cloud(m, sid, s, pr, rcpt)
+            if str(result).lower() == "blocked":
+                blocker = str((rcpt or {}).get("blocker") or "see the PR")[:200]
+                record(p, sid, "blocked", pr=pr.get("html_url", ""), branch=head, **({"worker_verified": wv} if wv else {}),
+                       note=f"cloud worker blocked: {blocker}")
+            else:
+                record(p, sid, "done", pr=pr.get("html_url", ""), branch=head, **({"worker_verified": wv} if wv else {}),
+                       note=f"cloud PR ready, result={result}; next: tf-cloud train (or stage {sid})")
     if not found:
         lines.append("no cloud steps in flight")
     return lines
 
 
+def show_receipt(owner, name, m, sid):
+    s = step_or_die(m, sid)
+    head = s.get("branch") or branch_for(m, sid)
+    r = read_receipt(owner, name, m["id"], sid, head)
+    lines = []
+    if r:
+        lines.append(f"{sid} result={r.get('result', '?')} verified={r.get('verified', '?')} model={r.get('model', '?')}"
+                     f" turns={r.get('turns', '?')} wall_min={r.get('wall_min', '?')}")
+        checks = [c for c in r.get("checks") or [] if isinstance(c, dict)]
+        if checks:
+            bad = [c for c in checks if c.get("rc") != 0]
+            lines.append(f"checks {len(checks) - len(bad)}/{len(checks)} rc=0" + (": failed " + "; ".join(str(c.get("cmd"))[:60] for c in bad[:2]) if bad else ""))
+        for k in ("blocker", "assumed"):
+            if r.get(k):
+                lines.append(f"{k}: " + (", ".join(map(str, r[k])) if isinstance(r[k], list) else str(r[k]))[:150])
+    else:
+        lines.append(f"{sid} no receipt file on {head} (the PR body keys still count)")
+    num = pr_number(s)
+    if num:
+        rc, o = out(*gh(), "api", f"repos/{owner}/{name}/pulls/{num}/files?per_page=100")
+        try:
+            fs = json.loads(o) if not rc else []
+            lines.append(f"diff #{num}: files={len(fs)} +{sum(int(x.get('additions') or 0) for x in fs)} -{sum(int(x.get('deletions') or 0) for x in fs)}"
+                         + (" | " + ", ".join(str(x.get("filename")) for x in fs[:3]) if fs else ""))
+        except (ValueError, TypeError, AttributeError):
+            lines.append(f"diff #{num}: unknown")
+    print("\n".join(x[:200] for x in lines[:8]))
+    return 0
+
+
+def train_candidates(m):
+    """Worker-verified, unmerged cloud drafts in train_order (coord rules) or dependency order."""
+    steps = m.get("steps", {})
+    cands = [sid for sid, s in steps.items() if s.get("where") == "cloud" and s.get("state") == "done" and s.get("pr")
+             and s.get("merged") != "yes" and s.get("wverified") == "yes"]
+    order = []
+    d = os.environ.get("TF_COORD_DIR")
+    if not d:
+        rc, top = git("rev-parse", "--show-toplevel")
+        d = os.path.join(top.strip(), ".tierflow") if not rc else ""
+    try:
+        with open(os.path.join(d, "coord-rules.json"), encoding="utf-8") as f:
+            order = [str(x).lstrip("#") for x in json.load(f).get("train_order", [])]
+    except (OSError, ValueError, AttributeError, TypeError):
+        order = []
+    done, ordered = set(), []
+
+    def visit(sid, depth=0):
+        if sid in done or sid not in cands or depth > 50:
+            return
+        for d in split_list(steps[sid].get("deps")):
+            visit(d, depth + 1)
+        done.add(sid)
+        ordered.append(sid)
+    pos = {n: i for i, n in enumerate(order)}
+    for sid in sorted(cands, key=lambda x: pos.get(pr_number(steps[x]), len(pos))):
+        visit(sid)
+    return ordered
+
+
+def train(m, base, apply, half, clean):
+    wt = os.path.join(STATE, "worktrees", re.sub(r"[^A-Za-z0-9._-]", "_", f"{m['id']}-train"))
+    if clean or apply:
+        git("worktree", "remove", "--force", wt)
+        if clean:
+            print("train worktree removed")
+            return 0
+    steps = m.get("steps", {})
+    cands = train_candidates(m)
+    if half in (1, 2) and len(cands) > 1:
+        mid_ = (len(cands) + 1) // 2
+        cands = cands[:mid_] if half == 1 else cands[mid_:]
+    nums = " ".join("#" + pr_number(steps[x]) for x in cands)
+    accepts = []
+    for x in cands:
+        a = steps[x].get("accept")
+        if a and a not in accepts:
+            accepts.append(a)
+    if not cands:
+        print("TRAIN-PLAN none: no worker-verified cloud drafts")
+        return 3
+    if not apply:
+        print(f"TRAIN-PLAN prs={nums} accept={' && '.join(accepts) or '-'}")
+        return 0
+    branches = [steps[x].get("branch") or branch_for(m, x) for x in cands]
+    rc, o = git("fetch", "-q", "origin", base, *branches)
+    if rc:
+        print(f"tf-cloud: fetch failed: {o[-300:]}", file=sys.stderr)
+        return 4
+    rc, o = git("worktree", "add", "-q", "--detach", wt, f"origin/{base}")
+    if rc:
+        print(f"tf-cloud: worktree failed: {o[-300:]}", file=sys.stderr)
+        return 4
+    merged, dropped = [], []
+    for sid, br in zip(cands, branches):
+        rc, _ = git("-c", "user.name=tierflow", "-c", "user.email=tierflow@localhost", "merge", "-q", "--no-ff", "--no-edit",
+                    f"origin/{br}", cwd=wt)
+        if rc:
+            git("merge", "--abort", cwd=wt)
+            dropped.append("#" + pr_number(steps[sid]))
+        else:
+            merged.append("#" + pr_number(steps[sid]))
+    accepts = [steps[x].get("accept") for x in cands if "#" + pr_number(steps[x]) in merged and steps[x].get("accept")]
+    print(f"TRAIN-STAGED path={wt} prs={' '.join(merged) or '-'}" + (f" dropped={' '.join(dropped)}" if dropped else "")
+          + f" accept={' && '.join(dict.fromkeys(accepts)) or '-'}")
+    return 0 if merged else 3
+
+
 def main(argv):
     ap = argparse.ArgumentParser(prog="tf-cloud", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
-    for n in ("check", "mode", "split", "brief", "dispatch", "poll", "stage", "land", "unstage", "nudge", "verified"):
+    for n in ("check", "mode", "split", "brief", "dispatch", "poll", "stage", "land", "unstage", "nudge", "verified",
+              "receipt", "train"):
         s = sp.add_parser(n)
         s.add_argument("--project")
         if n == "mode":
             s.add_argument("value", choices=("auto", "on", "off"))
-        if n in ("brief", "dispatch", "stage", "land", "unstage", "nudge"):
+        if n in ("brief", "dispatch", "stage", "land", "unstage", "nudge", "receipt"):
             s.add_argument("id")
+        if n == "train":
+            s.add_argument("--apply", action="store_true")
+            s.add_argument("--half", type=int, choices=(1, 2))
+            s.add_argument("--clean", action="store_true")
         if n == "dispatch":
             s.add_argument("--dry-run", action="store_true")
         if n == "nudge":
@@ -594,7 +845,7 @@ def main(argv):
             return 4
         record(p, a.id, "doing", agent=steps[a.id].get("agent") or "tierflow:builder", where="cloud",
                cloud_session=sid, branch=branch_for(m, a.id, attempt), attempt=attempt, pr="", merged="", verify="",
-               started=int(time.time()),
+               started=int(time.time()), brief=brief_kind(m, a.id),
                note=f"cloud {url.group(0) if url else sid}")
         print(f"{a.id} cloud session={sid}" + (f" url={url.group(0)}" if url else ""))
         return 0
@@ -612,6 +863,10 @@ def main(argv):
     if a.cmd == "poll":
         print("\n".join(poll_steps(p, owner, name, m)))
         return 0
+    if a.cmd == "receipt":
+        return show_receipt(owner, name, m, a.id)
+    if a.cmd == "train":
+        return train(m, base, a.apply, a.half, a.clean)
     s = step_or_die(m, a.id)
     wt = worktree(m, a.id)
     if a.cmd == "unstage":

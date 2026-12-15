@@ -23,6 +23,9 @@ Usage:
                                           TF_AVAIL_MB) replace the host values for tests. Policy off: always LAUNCH.
   tf-budget record <label> [--note T]     stdin: `claude -p ... --output-format json`; logs the start's token count
   tf-budget report                        the logged starts, and the before/after difference
+  tf-budget forecast [--project P]        budgets are forecasts, never limits: tokens spent on the active mission (ledger)
+                                          against the forecasts made when its steps started, plus the open steps' p50/p90.
+                                          BUDGET: spent .. | open fc p50 .. p90 .. | ratio .. ok|over. Always rc 0.
 
 Policy: $TF_STATE/budget.json (default ~/.claude/tierflow). Off = every check says ALLOW and lean prints no flags.
 """
@@ -232,6 +235,56 @@ def cmd_report(a, p):
     return 0
 
 
+def _tool(name):
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(os.path.dirname(os.path.realpath(__file__)), name))
+    spec = importlib.util.spec_from_loader(name.replace("-", "_"), loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def human(n):
+    return f"{n / 1e6:.1f}M" if n >= 1e6 else (f"{n / 1e3:.0f}k" if n >= 1e3 else str(int(n)))
+
+
+def cmd_forecast(a, p):
+    """A forecast and an alert. It never stops or refuses work."""
+    import subprocess
+    args = [sys.executable, "-I", os.path.join(os.path.dirname(os.path.realpath(__file__)), "tf-mission"), "show", "--json"]
+    if a.project:
+        args += ["--project", a.project]
+    try:
+        o = subprocess.run(args, capture_output=True, text=True, timeout=20).stdout
+        m = json.loads(o[o.index("{"):])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        print("BUDGET: no active mission")
+        return 0
+    met, tune = _tool("tf-metrics"), _tool("tf-tune")
+    start_cost = tune.get("cloud_start_tokens")
+    open_p50 = open_p90 = started_fc = started_p90 = 0
+    for s in m.get("steps", {}).values():
+        role = s.get("agent") or ""
+        if not role.startswith("tierflow:"):
+            continue
+        side = s.get("where") if s.get("where") in ("local", "cloud") else "local"
+        e = met.estimate(role, side=side)
+        extra = start_cost if side == "cloud" else 0
+        if s.get("state") in ("todo", "fail", "blocked", "doing"):
+            open_p50 += e["tokens_p50"] + extra
+            open_p90 += e["tokens_p90"] + extra
+        if str(s.get("fc_tokens", "")).isdigit():
+            started_fc += int(s["fc_tokens"]) + extra
+            started_p90 += e["tokens_p90"] + extra
+    spent = sum(int(r.get("tokens") or 0) for r in met.rows() if r.get("mission") == m.get("id"))
+    ratio = spent / started_fc if started_fc else 0.0
+    over = bool(started_p90) and spent > tune.get("budget_alert_ratio") * started_p90
+    print(f"BUDGET: spent {human(spent)} | open fc p50 {human(open_p50)} p90 {human(open_p90)} | ratio {ratio:.2f} "
+          f"{'over' if over else 'ok'} | mission {m.get('id')}")
+    return 0
+
+
 def main(argv):
     ap = argparse.ArgumentParser(prog="tf-budget", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd")
@@ -256,6 +309,8 @@ def main(argv):
     l.add_argument("--json", action="store_true")
     l.add_argument("--keep")
     l.add_argument("--keep-mcp", action="store_true")
+    fc = sub.add_parser("forecast")
+    fc.add_argument("--project")
     r = sub.add_parser("record")
     r.add_argument("label")
     r.add_argument("--note")
@@ -273,6 +328,8 @@ def main(argv):
     if a.cmd == "show":
         print(json.dumps(p, indent=2))
         return 0
+    if a.cmd == "forecast":
+        return cmd_forecast(a, p)
     return {"check": cmd_check, "load": cmd_load, "batch": cmd_batch, "lean": cmd_lean, "record": cmd_record, "report": cmd_report}[a.cmd](a, p)
 
 

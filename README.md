@@ -204,6 +204,50 @@ Every new session or subagent loads a large fixed context (system prompt, plugin
 
 Measured once in a repository with its own CLAUDE.md, `claude -p "ok"` on Haiku: 50,904 input tokens (cache creation 37,139 + cache read 13,763 + 2) normally, 35,235 lean: 15,669 fewer (31%), and the call cost fell from $0.0076 to $0.0037. An interactive session with many plugins and MCP servers starts higher, so it saves more. The coordinator, bridge and run skills read the policy before they start a session or a subagent.
 
+## Placement, measured budgets and self-tuning (1.7)
+
+**Where each task runs.** `tf-route` adds `place=local|cloud why=<rule>` to every line, with the model and effort for
+that side. Deploy, secrets, Docker, e2e, GPU, host daemons and local data stay here (`why=hard:<word>`); small edits stay
+here because a cloud session costs more to start (`small`); long or CPU-heavy work that needs only the repository goes to
+the cloud (`heavy`), and so does builder work when this machine's heavy slots are full (`busy`). Pass what you know:
+`--files`, `--needs`, `--est-min`. `--no-place` prints the 1.6 line.
+
+**Same toolbox on both sides.** `tf-doctor init` writes `.tierflow/capabilities.json` (what each side has, which checks
+are fast, which tests map to which paths), `worker-rules.md` (the cloud worker's contract) and `bootstrap.sh` (installs
+the kit in a cloud session, checks toolchains, runs setup). Review and commit them. `tf-doctor parity` compares this
+machine, the capability file and the newest cloud receipt. `.tierflow/.gitignore` is a whitelist: local data stays out.
+
+**Lean handoff.** With the rules committed, a cloud brief is 12 lines and points to repo files. The worker runs the fast
+checks before it pushes and returns a branch, a draft PR and a small receipt file
+`.tierflow/receipts/<mission>/<step>.json`. `tf-cloud receipt <step>` reads it with the diff stat; nobody reads a
+transcript. A blocker comes back in the receipt, never as a question. `tf-cloud train --apply` merges every
+worker-verified draft onto one local worktree, so the local side checks the combined tip once.
+
+**Measure, don't cap.** `tf-metrics` keeps a ledger (`~/.claude/tierflow/metrics/ledger.jsonl`) of every subagent (from
+the SubagentStop hook: tokens, model, turns, wall time, result, step), mission step, cloud receipt and watched job. It
+holds no task text. `tf-metrics stats`, `estimate`, `deadline "<cmd>"` and `anomalies` (hidden caps inside tools,
+deadline-bound jobs, turn caps, lost jobs) read it. `tf-budget forecast` and the `BUDGET:` digest line compare what a
+mission spent with the forecasts made when its steps started; `over` is an alert, never a stop.
+
+**Self-tuning.** `tf-tune tick` judges open trials (kept, or rolled back when the numbers got worse) and applies at most one
+small, bounded change per pass to the routing and budget numbers or a learned routing override. It runs by itself from
+`tf-coord tick` (hourly) and from SessionStart (every 6 hours, detached). It can never touch hooks, permissions, settings,
+the coordinator's lead and merge rules, cloud mode, secrets or deploy. `tf-tune log` shows every change,
+`tf-tune rollback <id>` undoes one, `tf-tune freeze` stops it.
+
+**Recovery.** `tf-coord tick` takes back a cloud step that went silent (no PR and no commit for `cloud_stuck_min`) and asks
+for a local rerun, and reports watched jobs lost to a reboot once.
+
+| Command | Does |
+|---|---|
+| `tf-doctor probe \| parity \| init \| tests --files a,b` | Toolbox on both sides |
+| `tf-metrics stats \| estimate \| deadline \| anomalies \| ingest-watch` | The ledger |
+| `tf-tune show \| fit \| tick \| log \| rollback <id> \| freeze` | The tuner |
+| `tf-cloud receipt <step>`, `tf-cloud train [--apply] [--half 1\|2]` | Receipts and the merge train |
+| `tf-budget forecast` | Spent vs forecast |
+
+Design: [spec](docs/specs/2026-12-15-tierflow-1.7-placement-and-self-tuning.md), [plan](docs/plans/2026-12-15-tierflow-1.7-plan.md).
+
 ## Optional: other model providers
 
 Run `/tierflow:setup`. You do not need this with a normal Claude account.
@@ -220,7 +264,7 @@ tierflow never stores your key and never edits your Claude settings. It writes a
 
 ## Terminal commands (optional)
 
-Inside Claude Code, the `tf-*` tools work right after the plugin install. To use `tf-launch`, `tf-mission`, `tf-route`, `tf-setup`, `tf-cloud`, `tf-bridge`, `tf-coord` and `tf-budget` in your own terminal too, run the installer:
+Inside Claude Code, the `tf-*` tools work right after the plugin install. To use `tf-launch`, `tf-mission`, `tf-route`, `tf-setup`, `tf-cloud`, `tf-bridge`, `tf-coord`, `tf-budget`, `tf-metrics`, `tf-tune` and `tf-doctor` in your own terminal too, run the installer:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/vahidkaargar/tierflow/main/install.sh | bash -s -- --yes
