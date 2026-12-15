@@ -43,7 +43,8 @@ STEPS = ("todo", "doing", "done", "pass", "fail", "blocked")
 FIELDS = {"files": ("files", 600), "deps": ("deps", 200), "needs": ("needs", 200), "accept": ("accept", 600),
           "detail": ("detail", 4000), "where": ("where", 8), "verify": ("verify", 8),
           "cloud_session": ("session", 120), "branch": ("branch", 200), "pr": ("pr", 300), "merged": ("merged", 8),
-          "attempt": ("attempt", 4), "worker_verified": ("wverified", 4)}
+          "attempt": ("attempt", 4), "worker_verified": ("wverified", 4),
+          "kind": ("kind", 24), "started": ("started", 12)}
 
 
 def now():

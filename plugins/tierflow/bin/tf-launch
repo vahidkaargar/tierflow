@@ -4,6 +4,7 @@
 Usage:
   tf-launch [claude args...]     export profile env, set the auth token, exec claude
   tf-launch --print              show the variables it would set (key redacted); start nothing
+  tf-launch --heavy [claude args]  first run tf-budget load --heavy; when it says WAIT, print that line and exit 10 (start nothing)
   tf-launch --lean [claude args] lean start (session budget policy): no MCP servers, skills or plugins; see tf-budget lean
 
 Sets (gateway/9router profile only): ANTHROPIC_BASE_URL, ANTHROPIC_DEFAULT_{HAIKU,SONNET,OPUS}_MODEL,
@@ -74,6 +75,17 @@ def main(argv):
     if argv and argv[0] in ("-h", "--help"):
         print(__doc__.strip())
         return 0
+    if argv and argv[0] == "--heavy":
+        argv = argv[1:]
+        if "--print" not in argv[:1]:
+            try:
+                out = subprocess.run([sys.executable, "-I", os.path.join(os.path.dirname(os.path.abspath(__file__)), "tf-budget"), "load", "--heavy"],
+                                     capture_output=True, text=True, timeout=10)
+                if out.returncode == 10:
+                    print(out.stdout.strip())
+                    return 10
+            except (OSError, subprocess.TimeoutExpired):
+                pass
     p = profile()
     env = build(p)
     if argv and argv[0] == "--print":

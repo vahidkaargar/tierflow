@@ -722,7 +722,94 @@ has "$(grep '^CMDS=' "$D/install.sh")" "tf-budget" "installer links tf-budget"
 for sk in coord bridge run; do has "$(cat "$D/plugins/tierflow/skills/$sk/SKILL.md")" "tf-budget check session" "$sk skill carries the budget policy"; done
 has "$(cat "$D/README.md")" "Session budget policy" "README documents the policy"
 
-eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$D/plugins/tierflow/.claude-plugin/plugin.json")" "1.5.2" "plugin version"
-eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"][0]["version"])' "$D/.claude-plugin/marketplace.json")" "1.5.2" "marketplace version"
+# 1.6.0: coordinator owns local and cloud: load check, LOCAL line, gates, tick
+B(){ python3 -I "$D/plugins/tierflow/bin/tf-budget" "$@" 2>&1; }
+has "$(B load --cores 4 --load 2 --avail-mb 9000)" "LAUNCH load=2 cores=4 avail=9000" "load check launches"
+rc=0; out="$(B load --cores 4 --load 6 --avail-mb 9000)" || rc=$?; eq "$rc" "10" "load at cores+2 waits"; has "$out" "WAIT load=6 cores=4 avail=9000 reason=load" "wait by load"
+has "$(B load --cores 4 --load 5.9 --avail-mb 100)" "LAUNCH" "light work ignores memory"
+rc=0; out="$(B load --heavy --cores 4 --load 1 --avail-mb 3499)" || rc=$?; eq "$rc" "10" "heavy waits for memory"; has "$out" "reason=memory" "wait by memory"
+has "$(B load --heavy --cores 4 --load 1 --avail-mb 3500)" "LAUNCH" "heavy launches at 3500 MB"
+has "$(TF_LOAD=1 TF_CORES=2 TF_AVAIL_MB=4000 B load --heavy)" "LAUNCH load=1 cores=2 avail=4000" "env overrides"
+B off >/dev/null; has "$(B load --heavy --cores 1 --load 99 --avail-mb 1)" "LAUNCH" "policy off always launches"; B on >/dev/null
+FB="$TF_STATE/fakebin"; mkdir -p "$FB"; printf '#!/bin/sh\necho started > "%s/claude-ran"\n' "$TF_STATE" > "$FB/claude"; chmod +x "$FB/claude"
+rc=0; out="$(TF_LOAD=50 TF_CORES=2 PATH="$FB:$PATH" python3 -I "$D/plugins/tierflow/bin/tf-launch" --heavy -p x 2>&1)" || rc=$?
+eq "$rc" "10" "tf-launch --heavy waits (rc 10)"; has "$out" "WAIT load=50" "tf-launch prints the WAIT line"
+[ ! -e "$TF_STATE/claude-ran" ] && ok || { echo "FAIL: tf-launch --heavy started claude on WAIT"; exit 1; }
+TF_LOAD=1 TF_CORES=2 TF_AVAIL_MB=9000 PATH="$FB:$PATH" python3 -I "$D/plugins/tierflow/bin/tf-launch" --heavy -p x >/dev/null 2>&1
+[ -e "$TF_STATE/claude-ran" ] && ok || { echo "FAIL: tf-launch --heavy did not start on LAUNCH"; exit 1; }
+
+export GIT_CONFIG_GLOBAL="$TF_STATE/gitconfig" TF_COORD_DIR="$TF_STATE/coord2" TF_PROJECT=tick TF_CLOUD_CMD="$CL/fake-claude" TF_GH="$CL/fake-gh"
+K(){ ( cd "$W" && python3 -I "$D/plugins/tierflow/bin/tf-coord" "$@" 2>&1 ); }
+export TF_LOAD=1 TF_CORES=4 TF_AVAIL_MB=9000
+rm -f "$CL/pr.json" "$CL/open.json"
+tm="$(basename "$(MW new "tick mission")" .json)"
+MW cloud on >/dev/null
+MW step T1 doing --agent tierflow:builder --where cloud --files src/a.py --cloud-session session_01T1 --attempt 1 --started 1000 --note "stuck one" >/dev/null
+MW step T2 fail --agent tierflow:builder --where cloud --files src/b.py --cloud-session session_01T2 --attempt 2 --note "failed twice" >/dev/null
+MW step T3 todo --agent tierflow:builder --where local --needs heavy --note "build image" >/dev/null
+MW step T4 doing --agent tierflow:builder --where local --note "local work" >/dev/null
+MW step T5 done --agent tierflow:builder --where local --note "local done" >/dev/null
+dg="$(K digest)"
+has "$dg" "LOCAL: 1 doing, 1 todo, 1 done, 0 failed | T3 todo; T4 doing; T5 done" "digest LOCAL line"
+has "$dg" "CLOUD: 1 run, 1 todo, 0 done | T1 doing -; T2 fail -" "digest CLOUD line next to it"
+[ "$(printf '%s\n' "$dg" | wc -l | tr -d ' ')" -le 5 ] && ok || { echo "FAIL: digest over report_lines"; exit 1; }
+# gates
+eq "$(K gate G1 show)" "G1=unset" "gate unset"
+eq "$(K gate G1 pass)" "G1=pass" "gate pass"
+K gate G2 fail >/dev/null
+eq "$(K gate G2 show)" "G2=fail" "gate fail persists"
+has "$(cat "$TF_COORD_DIR/gates.json")" '"G1": "pass"' "gates.json written"
+has "$(K rules show)" "gates=G1:pass,G2:fail" "rules show lists gates"
+rc=0; K gate 'bad id' pass >/dev/null || rc=$?; eq "$rc" "6" "bad gate id rejected"
+# tick without --apply changes nothing
+t0="$(K tick)"
+has "$t0" "POLL T1 cloud running (no PR yet)" "tick polls the cloud"
+has "$t0" "RETRY? T1 stuck attempt 2" "stuck cloud step found (dry)"
+has "$t0" "LEAD L" "step over the retry cap becomes a lead"
+has "$t0" "LOCAL-HEAVY: LAUNCH T3" "heavy local step: load allows"
+[ "$(printf '%s\n' "$t0" | wc -l | tr -d ' ')" -le 8 ] && ok || { echo "FAIL: tick over 8 lines"; exit 1; }
+has "$(MW show)" "T1: doing" "dry tick did not touch T1"
+eq "$(grep -c . "$TF_COORD_DIR/decisions.log" 2>/dev/null || echo 0)" "0" "dry tick logged nothing"
+nl="$(python3 -I -c 'import json,sys;print(len(json.load(open(sys.argv[1]))["leads"]))' "$TF_COORD_DIR/leads.json")"
+eq "$nl" "1" "one lead queued"
+K tick >/dev/null
+eq "$(python3 -I -c 'import json,sys;print(len(json.load(open(sys.argv[1]))["leads"]))' "$TF_COORD_DIR/leads.json")" "1" "no duplicate lead on the next tick"
+# apply: T1 retried (attempt 1 < 2), T2 is over the cap, nothing else eligible
+t1="$(K tick --apply)"
+has "$t1" "RETRY T1 stuck attempt 2 ok" "apply retries the stuck step"
+eq "$(MW show --json | python3 -I -c 'import json,sys;s=json.load(sys.stdin)["steps"]["T1"];print(s["attempt"],s["state"],s["branch"].endswith("-r2"))')" "2 doing True" "retry dispatched attempt 2 on a new branch"
+has "$(cat "$TF_COORD_DIR/decisions.log")" "retry T1 stuck attempt 2" "retry logged with did"
+# free slots: cap 3, T1 doing -> 2 free; add eligible steps
+MW step T2 done --where cloud --pr https://github.com/acme/app/pull/9 --verify pass >/dev/null
+MW step U1 todo --agent tierflow:builder --files src/c1.py --note u1 >/dev/null
+MW step U2 todo --agent tierflow:builder --files src/c2.py --note u2 >/dev/null
+MW step U3 todo --agent tierflow:builder --files src/c3.py --note u3 >/dev/null
+MW step U4 todo --agent tierflow:builder --files src/c4.py --note u4 --kind deploy >/dev/null
+( cd "$W" && for f in c1 c2 c3 c4; do echo x > src/$f.py; done && git add -A && git commit -qm c && git push -q origin main )
+t2="$(K tick)"
+has "$t2" "CLOUD-SLOTS free=2 next=U1,U2" "free slots and next eligible steps"
+case "$t2" in *"next="*U4*) echo "FAIL: deploy step offered to cloud"; exit 1;; *) ok;; esac
+has "$t2" "deploy" "deploy step goes to a lead"
+t3="$(K tick --apply)"
+has "$t3" "dispatched=U1,U2" "apply dispatches up to the free count"
+eq "$(MW show --json | python3 -I -c 'import json,sys;s=json.load(sys.stdin)["steps"];print(s["U1"]["state"],s["U2"]["state"],s["U3"]["state"],s["U4"]["state"])')" "doing doing todo todo" "only free-count steps started, deploy never"
+has "$(cat "$TF_COORD_DIR/leads/L2.md" 2>/dev/null || echo none)" "deploy" "deploy lead has detail file"
+# merge train
+printf '{"train_gates":["G1","G2"],"train_order":[41,42,43]}' > "$TF_COORD_DIR/coord-rules.json"
+has "$(K tick)" "TRAIN: waiting gates G2" "train waits for a failing gate"
+K gate G2 pass >/dev/null
+printf '[{"number":41,"state":"open","draft":false,"title":"a","base":{"ref":"main"},"head":{"ref":"x"},"body":"","labels":[{"name":"tf:verified"}]},{"number":42,"state":"open","draft":false,"title":"b","base":{"ref":"main"},"head":{"ref":"y"},"body":"","labels":[]},{"number":43,"state":"open","draft":false,"title":"c","base":{"ref":"main"},"head":{"ref":"z"},"body":"WORKER-VERIFIED: yes","labels":[]}]' > "$CL/open.json"
+has "$(K tick)" "TRAIN: #41 #43" "train lists worker-verified open PRs in order"
+has "$(K rules show)" "train_gates=G1,G2 train_order=41,42,43" "rules show prints train keys"
+rm "$TF_COORD_DIR/coord-rules.json" "$CL/open.json"
+CS="$(cat "$D/plugins/tierflow/skills/coord/SKILL.md")"
+has "$CS" "tf-coord tick --apply" "coord skill runs tick"
+has "$CS" "train_gates" "coord skill documents gates and train keys"
+has "$(cat "$D/README.md")" "tf-coord tick" "README documents tick"
+MW status DONE >/dev/null
+unset GIT_CONFIG_GLOBAL TF_COORD_DIR TF_PROJECT TF_LOAD TF_CORES TF_AVAIL_MB TF_CLOUD_CMD TF_GH
+
+eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$D/plugins/tierflow/.claude-plugin/plugin.json")" "1.6.0" "plugin version"
+eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"][0]["version"])' "$D/.claude-plugin/marketplace.json")" "1.6.0" "marketplace version"
 has "$(grep '^CMDS=' "$D/install.sh")" "tf-bridge" "installer links tf-bridge"
 echo "all $n checks passed"

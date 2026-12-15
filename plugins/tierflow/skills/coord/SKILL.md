@@ -12,8 +12,14 @@ Roles: the LEADER (Claude Duet or another remote session) only decides. You run 
 2. Reply `Coord ready.` and start the loop.
 
 ## Loop (each tick, or when a worker reports)
-1. `tf-coord digest` for state. `tf-cloud poll` to pick up cloud PRs.
-2. For each next action, ask `tf-coord decide <kind> "<one line>"` first.
+1. `tf-coord tick --apply` (one monitor pass, 8 lines at most), then `tf-coord digest`. Tick polls cloud PRs, retries failed or
+   stuck cloud steps up to `retry_max` (then queues a `gate-fail` lead), starts the next eligible cloud steps up to the free
+   slots (`TF_CLOUD_MAX`), and never merges or deploys. Then act on its lines:
+   - `LOCAL-HEAVY: LAUNCH`: start the heavy local step (`tf-launch --heavy`). `WAIT`: do not start it; check again next tick.
+   - `TRAIN: #A #B`: the gates in `train_gates` all pass. Merge those PRs in that order, one at a time, each only after
+     `tf-cloud stage` + verifier + `tf-cloud land`. `TRAIN: waiting gates X`: do nothing yet.
+   - `LEAD L<n> ...`: a lead was queued; go to step 3.
+2. For any other action, ask `tf-coord decide <kind> "<one line>"` first.
    Kinds: start, retry (add `--attempt N`), route, merge-order, merge, label, rebase, nudge, requeue,
    deploy, spec, security, gate-conflict, gate-fail, scope.
    - `SELF`: do it with the normal TierFlow tools (`/tierflow:run`, `tf-route`, `tf-cloud split|dispatch|nudge`,
@@ -24,6 +30,15 @@ Roles: the LEADER (Claude Duet or another remote session) only decides. You run 
      Use `--urgent` only for a security problem or a broken main branch. Carry on with other work.
 3. `tf-coord flush`. If it prints a batch, send it to the leader (below). `WAIT` or `none`: send nothing.
 4. When the leader replies, `tf-coord answer "<reply>"` and act on each `OK` line.
+
+## Gates and rules keys
+- `tf-coord gate <id> pass|fail|show` records a gate result (for example a check that ran) in `.tierflow/gates.json`;
+  `tf-coord rules show` prints `gates=<id:state,...>`.
+- `train_gates` (default `[]`): gate ids that must all be `pass` before tick prints a TRAIN line. `train_order`
+  (default `[]`): PR numbers in merge order; TRAIN lists only those that are worker-verified and open.
+- `retry_max` (default 2): attempts tick may start before a failure becomes a lead. `TF_CLOUD_STUCK_MIN` (default 90):
+  minutes a cloud step may run with no PR before tick calls it stuck. A step marked `--kind deploy` is never dispatched:
+  tick queues a lead. A local step with `--needs heavy` is checked by `tf-budget load --heavy` (LOCAL-HEAVY line).
 
 ## Sending leads
 - If a tool that messages the leader's chat is in this session (for example `send_message` to the Claude Duet

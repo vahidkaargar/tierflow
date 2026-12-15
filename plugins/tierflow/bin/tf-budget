@@ -16,6 +16,11 @@ Usage:
   tf-budget lean [--args] [--keep p1,p2] [--keep-mcp] [--json]
                                           flags for a lean start: no MCP servers, no skills or slash commands,
                                           every plugin off except --keep. --args prints them shell-quoted for `claude`.
+  tf-budget load [--heavy] [--cores N] [--load X] [--avail-mb N]
+                                          LAUNCH load=.. cores=.. avail=.. (rc 0) when the 1-minute load average is below
+                                          cores+2 and, with --heavy, free+cache memory is at least 3500 MB; else
+                                          WAIT load=.. reason=load|memory (rc 10). Overrides (or TF_LOAD, TF_CORES,
+                                          TF_AVAIL_MB) replace the host values for tests. Policy off: always LAUNCH.
   tf-budget record <label> [--note T]     stdin: `claude -p ... --output-format json`; logs the start's token count
   tf-budget report                        the logged starts, and the before/after difference
 
@@ -81,6 +86,47 @@ def cmd_check(a, p):
     why = "not read-heavy" if not a.read_heavy else f"result may exceed {p['subagent_max_result_lines']} lines"
     print(f"INLINE: {why}; do it in this session, no subagent")
     return 11
+
+
+HEAVY_MB = 3500
+
+
+def avail_mb():
+    """Free + cache memory in MB (MemAvailable), or None when the host does not say."""
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            info = {x.split(":")[0]: int(x.split()[1]) for x in f if ":" in x and len(x.split()) > 1}
+        kb = info.get("MemAvailable", info.get("MemFree", 0) + info.get("Cached", 0))
+        return kb // 1024 if kb else None
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def num(v, env, default):
+    if v is None and os.environ.get(env, "").strip():
+        try:
+            v = float(os.environ[env])
+        except ValueError:
+            v = None
+    return default() if v is None else v
+
+
+def cmd_load(a, p):
+    if not p["enabled"]:
+        print("LAUNCH policy=off")
+        return 0
+    cores = int(num(a.cores, "TF_CORES", lambda: os.cpu_count() or 1))
+    load = num(a.load, "TF_LOAD", lambda: os.getloadavg()[0] if hasattr(os, "getloadavg") else 0.0)
+    mb = num(a.avail_mb, "TF_AVAIL_MB", avail_mb)
+    shown = f"load={load:g} cores={cores} avail={'?' if mb is None else int(mb)}"
+    if load >= cores + 2:
+        print(f"WAIT {shown} reason=load")
+        return 10
+    if a.heavy and mb is not None and mb < HEAVY_MB:
+        print(f"WAIT {shown} reason=memory")
+        return 10
+    print(f"LAUNCH {shown}")
+    return 0
 
 
 def cmd_batch(a, p):
@@ -198,6 +244,11 @@ def main(argv):
     c.add_argument("--read-heavy", action="store_true")
     c.add_argument("--result-lines", type=int)
     c.add_argument("--tier", choices=["fast", "main", "deep"])
+    ld = sub.add_parser("load")
+    ld.add_argument("--heavy", action="store_true")
+    ld.add_argument("--cores", type=int)
+    ld.add_argument("--load", type=float)
+    ld.add_argument("--avail-mb", type=int)
     b = sub.add_parser("batch")
     b.add_argument("--max", type=int)
     l = sub.add_parser("lean")
@@ -222,7 +273,7 @@ def main(argv):
     if a.cmd == "show":
         print(json.dumps(p, indent=2))
         return 0
-    return {"check": cmd_check, "batch": cmd_batch, "lean": cmd_lean, "record": cmd_record, "report": cmd_report}[a.cmd](a, p)
+    return {"check": cmd_check, "load": cmd_load, "batch": cmd_batch, "lean": cmd_lean, "record": cmd_record, "report": cmd_report}[a.cmd](a, p)
 
 
 if __name__ == "__main__":

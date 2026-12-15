@@ -474,6 +474,38 @@ def pr_number(s):
     return g.group(1) if g else ""
 
 
+def poll_steps(p, owner, name, m):
+    """Find the PR of each cloud step in flight, record it, and return one report line per step."""
+    lines, found = [], False
+    for sid, s in m.get("steps", {}).items():
+        if s.get("where") != "cloud" or s.get("state") not in ("doing", "done"):
+            continue
+        found = True
+        pr = find_pr(owner, name, s, m["id"], sid)
+        if not pr:
+            lines.append(f"{sid} cloud running (no PR yet) session={s.get('session', '-')}")
+            continue
+        merged = bool(pr.get("merged_at"))
+        line = f"{sid} cloud pr={pr.get('html_url')} state={'merged' if merged else pr.get('state')}"
+        receipt = re.search(r"RESULT:\s*(\w+)", pr.get("body") or "")
+        line += f" result={receipt.group(1) if receipt else '?'}"
+        wv = worker_verified(pr)
+        line += f" worker-verified={wv or '?'}"
+        lines.append(line)
+        head = pr.get("head", {}).get("ref", s.get("branch", ""))
+        if pr.get("state") == "closed" and not merged:
+            record(p, sid, "fail", pr=pr.get("html_url", ""), branch=head, note="cloud PR closed without merge")
+        elif merged and s.get("merged") != "yes":
+            record(p, sid, "done", pr=pr.get("html_url", ""), branch=head, merged="yes",
+                   note=f"merged outside tierflow; verify, then tf-cloud land {sid} to update this checkout")
+        elif s.get("state") == "doing" or s.get("pr") != pr.get("html_url") or (wv and s.get("wverified") != wv):
+            record(p, sid, "done", pr=pr.get("html_url", ""), branch=head, **({"worker_verified": wv} if wv else {}),
+                   note=f"cloud PR ready, result={receipt.group(1) if receipt else '?'}; next: tf-cloud stage {sid}")
+    if not found:
+        lines.append("no cloud steps in flight")
+    return lines
+
+
 def main(argv):
     ap = argparse.ArgumentParser(prog="tf-cloud", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
@@ -562,6 +594,7 @@ def main(argv):
             return 4
         record(p, a.id, "doing", agent=steps[a.id].get("agent") or "tierflow:builder", where="cloud",
                cloud_session=sid, branch=branch_for(m, a.id, attempt), attempt=attempt, pr="", merged="", verify="",
+               started=int(time.time()),
                note=f"cloud {url.group(0) if url else sid}")
         print(f"{a.id} cloud session={sid}" + (f" url={url.group(0)}" if url else ""))
         return 0
@@ -577,33 +610,7 @@ def main(argv):
         print(f"tf-cloud: {reason}", file=sys.stderr)
         return 1
     if a.cmd == "poll":
-        found = False
-        for sid, s in steps.items():
-            if s.get("where") != "cloud" or s.get("state") not in ("doing", "done"):
-                continue
-            found = True
-            pr = find_pr(owner, name, s, m["id"], sid)
-            if not pr:
-                print(f"{sid} cloud running (no PR yet) session={s.get('session', '-')}")
-                continue
-            merged = bool(pr.get("merged_at"))
-            line = f"{sid} cloud pr={pr.get('html_url')} state={'merged' if merged else pr.get('state')}"
-            receipt = re.search(r"RESULT:\s*(\w+)", pr.get("body") or "")
-            line += f" result={receipt.group(1) if receipt else '?'}"
-            wv = worker_verified(pr)
-            line += f" worker-verified={wv or '?'}"
-            print(line)
-            head = pr.get("head", {}).get("ref", s.get("branch", ""))
-            if pr.get("state") == "closed" and not merged:
-                record(p, sid, "fail", pr=pr.get("html_url", ""), branch=head, note="cloud PR closed without merge")
-            elif merged and s.get("merged") != "yes":
-                record(p, sid, "done", pr=pr.get("html_url", ""), branch=head, merged="yes",
-                       note=f"merged outside tierflow; verify, then tf-cloud land {sid} to update this checkout")
-            elif s.get("state") == "doing" or s.get("pr") != pr.get("html_url") or (wv and s.get("wverified") != wv):
-                record(p, sid, "done", pr=pr.get("html_url", ""), branch=head, **({"worker_verified": wv} if wv else {}),
-                       note=f"cloud PR ready, result={receipt.group(1) if receipt else '?'}; next: tf-cloud stage {sid}")
-        if not found:
-            print("no cloud steps in flight")
+        print("\n".join(poll_steps(p, owner, name, m)))
         return 0
     s = step_or_die(m, a.id)
     wt = worktree(m, a.id)
