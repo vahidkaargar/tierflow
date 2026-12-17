@@ -521,13 +521,28 @@ PROBE = os.path.join(STATE, "env-probe.json")
 
 
 def _probe_has(name):
-    """True or False when env-probe.json knows the tool, None when it does not say."""
+    """True when env-probe.json says the tool is there, False when it says it is not, None when it does not say.
+    It speaks in the `tools` map, in a version key (null = not installed) and in the `mcp` and `plugins` lists."""
     try:
         with open(PROBE, encoding="utf-8") as f:
-            tools = json.load(f).get("tools")
+            d = json.load(f)
+        if not isinstance(d, dict):
+            return None
+        seen = []
+        tools = d.get("tools")
         if isinstance(tools, dict) and name in tools:
-            return bool(tools[name])
-    except (OSError, ValueError, AttributeError):
+            seen.append(bool(tools[name]))
+        if name in ("node", "npm", "uv", "gh", "git", "docker") and name in d:
+            seen.append(bool(d[name]))
+        for key in ("mcp", "plugins"):
+            lst = d.get(key)
+            if isinstance(lst, list) and name in lst:
+                seen.append(True)
+        if True in seen:
+            return True
+        if False in seen:
+            return False
+    except (OSError, ValueError, AttributeError, TypeError):
         pass
     return None
 
@@ -707,8 +722,8 @@ def validate_rule(text, rules):
         name = tm.group(1).lower()
         if name in _NO_TOOLS or name.startswith("tf-") or name.startswith("tf_"):
             return "tool name not allowed"
-        if tm.group(2).lower() == "missing" and _probe_has(name) is True:
-            return "env-probe says the tool is present"
+        if tm.group(2).lower() == "missing" and _probe_has(name) is not False:
+            return "env-probe does not say the tool is missing"
     if norm(text) in {norm(t) for t in rules.values()}:
         return "duplicate rule"
     return None

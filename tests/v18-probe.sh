@@ -94,6 +94,18 @@ for i in 1 2 3 4 5 6 7 8 9 10; do [ "$(grep -c . "$P/chain.log" 2>/dev/null || e
 CL="$(cat "$P/chain.log")"
 eq "$(printf '%s\n' "$CL" | sed -n 1p)" "tf-doctor probe --save" "chain starts with tf-doctor probe --save"
 eq "$(printf '%s\n' "$CL" | sed -n 2p | cut -d' ' -f1)" "tf-metrics" "ingest-watch follows the probe"
+# a failing probe link does not stop ingest-watch and tick (joined with ';')
+printf '#!/usr/bin/env python3\nimport sys\nopen("%s/chain.log","a").write("tf-doctor "+" ".join(sys.argv[1:])+"\\n")\nsys.exit(3)\n' "$P" > "$SP/bin/tf-doctor"
+HS3="$P/hstate3"; mkdir -p "$HS3"; rm -f "$P/chain.log"
+printf '{"session_id":"sz"}' | env -u TF_TUNE_CMD TF_STATE="$HS3" python3 -I "$SP/hooks/tf-hook.py" session-start >/dev/null
+for i in 1 2 3 4 5 6 7 8 9 10; do [ "$(grep -c . "$P/chain.log" 2>/dev/null || echo 0)" -ge 3 ] && break; sleep 0.5; done
+CL3="$(cat "$P/chain.log")"
+has "$CL3" "tf-metrics ingest-watch" "ingest-watch runs after a failed probe"; has "$CL3" "tf-tune tick --quiet" "tick runs after a failed probe"
+# probe --save is atomic: valid JSON, no temp file left, written by rename
+AS="$P/atomic"; mkdir -p "$AS"; (cd "$P/work" && HOME="$FH" TF_STATE="$AS" python3 -I "$DOC" probe --save >/dev/null)
+python3 -I -c 'import json,sys;json.load(open(sys.argv[1]))' "$AS/env-probe.json" && ok || { echo "FAIL: saved probe is not JSON"; exit 1; }
+eq "$(ls "$AS")" "env-probe.json" "no temp file left after probe --save"
+has "$(cat "$DOC")" "os.replace(tmp, dest)" "tf-doctor saves by rename"
 # fresh stamp: nothing runs again
 rm -f "$P/chain.log"; printf '{"session_id":"sy"}' | env -u TF_TUNE_CMD TF_STATE="$HS2" python3 -I "$SP/hooks/tf-hook.py" session-start >/dev/null
 sleep 1; [ ! -e "$P/chain.log" ] && ok || { echo "FAIL: chain ran with a fresh stamp"; exit 1; }

@@ -30,9 +30,8 @@ has "$s" "step S<n> pass --evidence" "SKILL.md passes evidence on a step"
 has "$s" "status DONE --evidence" "SKILL.md passes evidence on DONE"
 has "$t" "pass --evidence" "human-steps mission link passes evidence"
 has "$s" "env-probe.json" "SKILL.md reads probe"
-if git -C "$D" rev-parse HEAD >/dev/null 2>&1; then
-  old="$(git -C "$D" show HEAD:plugins/tierflow/skills/run/SKILL.md | wc -l)"; new="$(wc -l < "$RS")"
-  [ $((new - old)) -le 12 ] && ok || { echo "FAIL: SKILL.md grew by $((new - old)) lines"; exit 1; }
-fi
+SKILL_MAX=79  # fixed limit: the run skill stays short
+new="$(wc -l < "$RS")"
+[ "$new" -le "$SKILL_MAX" ] && ok || { echo "FAIL: SKILL.md has $new lines, limit $SKILL_MAX"; exit 1; }
 if find "$D/plugins" -name "*step-by-step*" | grep -q .; then echo "FAIL: step-by-step file under plugins/"; exit 1; fi; ok
 [ -z "${standalone:-}" ] || echo "v18-human: $n checks passed"

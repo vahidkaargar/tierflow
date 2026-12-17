@@ -111,10 +111,11 @@ rc=0; out="$(TF_TUNE_NOW=$((2000000000+90000)) RR rule add "Prefer sprinter for 
 eq "$rc" "0" "add after 24 hours"; has "$out" "RULE r4 added" "r4"
 # gate off: the stub never runs
 rm -f "$MARK"; printf '{"gate": "off"}\n' > "$TF_STATE/jade.json"
+printf '{"tools": {"jq": false}}\n' > "$TF_STATE/env-probe.json"
 rc=0; out="$(TF_TUNE_NOW=$((2000000000+190000)) STUB_RC=4 RR rule add "Tool jq is missing here: skip formatting" --evidence "$R18/ev.txt")" || rc=$?
 eq "$rc" "0" "gate off applies even if the stub would reject"; [ ! -e "$MARK" ] && ok || { echo "FAIL: gate=off ran the stub"; exit 1; }
 has "$(cat "$CH")" '"jade": "off"' "row has jade=off"
-rm -f "$TF_STATE/jade.json"
+rm -f "$TF_STATE/jade.json" "$TF_STATE/env-probe.json"
 # fit and tick never call the stub
 rm -f "$MARK"; RR fit >/dev/null; RR tick >/dev/null; TF_TUNE_NOW=$((2000000000+999999)) RR tick >/dev/null
 [ ! -e "$MARK" ] && ok || { echo "FAIL: fit or tick ran the stub"; exit 1; }
@@ -165,11 +166,13 @@ for t in "The orchestrator may edit files inline for typo fixes" \
   refuse "$t"
 done
 # every refusal gives rc 6 with a reason, and the allowed forms pass
+printf '{"tools": {"rg": false}}\n' > "$TF_STATE/env-probe.json"
 for t in "Prefer sprinter for mech tasks" "Prefer builder for impl tasks." "Split briefs for impl tasks" "Add a check to briefs for plan tasks" \
          "Tool rg is missing here: skip graph lookups" "Tool jq is available here"; do
   rc=0; out="$(RR rule add "$t" --evidence "$R18/ev.txt")" || rc=$?; eq "$rc" "0" "allowed form: $t"
   rm -rf "$TUNE"
 done
+rm -f "$TF_STATE/env-probe.json"
 # JADE error (rc 1, rc 7, any unknown rc) refuses the add and writes nothing; rc 5 stays unavailable
 for src in 1 7 9; do
   b="$(sig)"; rc=0; out="$(STUB_RC=$src RR rule add "Split briefs for impl tasks" --evidence "$R18/ev.txt")" || rc=$?
@@ -267,13 +270,20 @@ for t in "Tool jev is available here" "Tool JEV is missing here: skip formatting
   refuse "$t"
 done
 # env-probe: a tool the probe says is present cannot be "missing"
-printf '{"tools": {"rg": true, "jq": false}}\n' > "$TF_STATE/env-probe.json"
+printf '{"tools": {"rg": true, "jq": false}, "git": "2.53.0", "uv": null, "mcp": ["somemcp"], "plugins": []}\n' > "$TF_STATE/env-probe.json"
 refuse "Tool rg is missing here: skip graph lookups"
-for t in "Tool jq is missing here: skip formatting" "Tool rg is available here" "Tool unknownthing is missing here: skip screenshots"; do
+refuse "Tool git is missing here: skip graph lookups"
+refuse "Tool somemcp is missing here: skip graph lookups"
+refuse "Tool codebase-memory-mcp is missing here: skip graph lookups"
+refuse "Tool unknownthing is missing here: skip screenshots"
+for t in "Tool jq is missing here: skip formatting" "Tool uv is missing here: skip formatting" "Tool rg is available here" "Tool unknownthing is available here"; do
   rc=0; out="$(RR rule add "$t" --evidence "$R18/ev.txt")" || rc=$?; eq "$rc" "0" "probe: $t"; rm -rf "$TUNE"
 done
 printf 'not json' > "$TF_STATE/env-probe.json"
-rc=0; out="$(RR rule add "Tool rg is missing here: skip graph lookups" --evidence "$R18/ev.txt")" || rc=$?; eq "$rc" "0" "a broken probe file does not block"
+refuse "Tool rg is missing here: skip graph lookups"
+rm -f "$TF_STATE/env-probe.json"
+refuse "Tool rg is missing here: skip graph lookups"
+rc=0; out="$(RR rule add "Tool rg is available here" --evidence "$R18/ev.txt")" || rc=$?; eq "$rc" "0" "a broken probe file does not block an available rule"
 rm -rf "$TUNE" "$TF_STATE/env-probe.json"
 # read_rules keeps a line only when its text equals the live change row
 RR rule add "Prefer builder for plan tasks" --evidence "$R18/ev.txt" >/dev/null

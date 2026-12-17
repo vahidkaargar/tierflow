@@ -303,8 +303,15 @@ def main(argv):
         p = probe()
         if a.save:
             os.makedirs(STATE, exist_ok=True)
-            with open(os.path.join(STATE, "env-probe.json"), "w", encoding="utf-8") as f:
-                json.dump(p, f, indent=1)
+            dest = os.path.join(STATE, "env-probe.json")
+            tmp = f"{dest}.{os.getpid()}.tmp"
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(p, f, indent=1)
+                os.replace(tmp, dest)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
         print(json.dumps(p, sort_keys=True) if a.json else " ".join(_fmt(k, v) for k, v in p.items()))
         return 0
     if a.cmd == "parity":

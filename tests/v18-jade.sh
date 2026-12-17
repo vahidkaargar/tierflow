@@ -85,7 +85,7 @@ has "$rec" "--risk high" "stub got --risk"; has "$rec" "--json" "stub got --json
 # claim cut to 400
 long="$(head -c 900 /dev/zero | tr "\0" "q")"
 TJ verify --claim "$long" --evidence-file "$J18/ev.txt" >/dev/null
-q="$(tr -cd q < "$J18_REC" | wc -c | tr -d " ")"; eq "$q" "400" "claim cut to 400 chars"
+q="$(tr ' ' '\n' < "$J18_REC" | grep -E '^q+$' | awk '{ n += length($0) } END { print n + 0 }')"; eq "$q" "400" "claim cut to 400 chars"
 # choice
 TJ choice --claim c --evidence-file "$J18/ev.txt" --option "opt-one" --option "opt-two" >/dev/null
 rec="$(cat "$J18_REC")"

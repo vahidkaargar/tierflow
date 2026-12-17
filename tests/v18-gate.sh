@@ -125,6 +125,7 @@ for src in 1 9 139; do
   has "$(gget '"\n".join(m["log"])')" "jade verify S1 error rc=$src" "error rc $src: log has raw rc"
   has "$(grep '"src": "jade"' "$LEDGER")" '"result": "error"' "error rc $src: ledger result"
   rc=0; STUB_RC=$src GM step S1 done --evidence "$J2/ev.txt" --project "$GP" >/dev/null || rc=$?; eq "$rc" "4" "error rc $src: done refused"
+  gnew  # a mission with no open step: DONE reaches the gate
   rc=0; STUB_RC=$src GM status DONE --evidence "$J2/ev.txt" --project "$GP" >/dev/null || rc=$?
   eq "$rc" "4" "error rc $src: DONE refused"; eq "$(gget 'm["status"]')" "IN_PROGRESS" "error rc $src: mission not DONE"
 done
@@ -214,6 +215,87 @@ case "$v" in *FAKEPEMBODY*|*BEGIN*) echo "FAIL: PEM survives [$v]"; exit 1;; *) 
 has "$v" "before" "PEM: text before kept"; has "$v" "after" "PEM: text after kept"
 v="$(RP "$(printf 'x\n-----BEGIN PRIVATE KEY-----\nFAKEPEMTAIL1')")"
 case "$v" in *FAKEPEMTAIL*) echo "FAIL: cut PEM survives"; exit 1;; *) ok;; esac
+
+# 1.8 final fixes: stale verify, DONE needs passed steps, lock, gate=on unavailable
+gjade on; gnew
+STUB_RC=0 GM step S1 done --evidence "$J2/ev.txt" --verify pass --worker-verified yes --project "$GP" >/dev/null
+eq "$(gget 'm["steps"]["S1"]["verify"]')" "pass" "stale: verify stored on accept"
+rc=0; STUB_RC=4 GM step S1 pass --evidence "$J2/ev.txt" --project "$GP" >/dev/null || rc=$?
+eq "$rc" "4" "stale: reject rc 4"
+eq "$(gget 'm["steps"]["S1"].get("verify","")')" "" "stale: refusal clears verify"
+eq "$(gget 'm["steps"]["S1"].get("wverified","")')" "" "stale: refusal clears worker_verified"
+gjade auto; gnew
+STUB_RC=0 GM step S1 done --evidence "$J2/ev.txt" --verify pass --worker-verified yes --project "$GP" >/dev/null
+GM step S1 doing --project "$GP" >/dev/null
+eq "$(gget 'm["steps"]["S1"].get("verify","")')" "" "stale: move to doing clears verify"
+eq "$(gget 'm["steps"]["S1"].get("wverified","")')" "" "stale: move to doing clears worker_verified"
+# status DONE needs every step passed while the gate runs
+gjade auto; gnew; rm -f "$J2_MARK"
+GM step S1 pass --project "$GP" >/dev/null; GM step S2 doing --project "$GP" >/dev/null
+rc=0; STUB_RC=0 GM status DONE --evidence "$J2/ev.txt" --project "$GP" >/dev/null || rc=$?
+eq "$rc" "6" "DONE with an open step: rc 6"; eq "$(gget 'm["status"]')" "IN_PROGRESS" "DONE refused: still IN_PROGRESS"
+[ ! -e "$J2_MARK" ] && ok || { echo "FAIL: jade ran before the step check"; exit 1; }
+GM step S2 done --project "$GP" >/dev/null
+rc=0; STUB_RC=0 GM status DONE --evidence "$J2/ev.txt" --project "$GP" >/dev/null || rc=$?
+eq "$rc" "6" "DONE with a done step not merged: rc 6"
+GM step S2 done --merged yes --project "$GP" >/dev/null
+rc=0; STUB_RC=0 GM status DONE --evidence "$J2/ev.txt" --project "$GP" >/dev/null || rc=$?
+eq "$rc" "0" "DONE with pass + merged done: rc 0"
+gjade auto; gnew; GM step S1 doing --project "$GP" >/dev/null
+rc=0; GM status DONE --project "$GP" >/dev/null || rc=$?; eq "$rc" "0" "auto, no evidence: DONE keeps 1.7 behaviour"
+gjade off; gnew; GM step S1 doing --project "$GP" >/dev/null
+rc=0; GM status DONE --evidence "$J2/ev.txt" --project "$GP" >/dev/null || rc=$?; eq "$rc" "0" "off: DONE keeps 1.7 behaviour"
+# gate on: unavailable refuses; auto continues
+gjade on; gnew
+for how in stub missing; do
+  gnew; rc=0
+  if [ "$how" = stub ]; then out="$(STUB_RC=5 GM step S1 pass --evidence "$J2/ev.txt" --project "$GP")" || rc=$?
+  else out="$(TF_JADE_CMD=/nonexistent GM step S1 pass --evidence "$J2/ev.txt" --project "$GP")" || rc=$?; fi
+  eq "$rc" "4" "on + unavailable ($how): rc 4"; eq "$(gget 'm["steps"]["S1"]["state"]')" "fail" "on + unavailable ($how): not passed"
+  has "$out" "unavailable" "on + unavailable ($how): message"
+done
+gnew
+rc=0; STUB_RC=5 GM status DONE --evidence "$J2/ev.txt" --project "$GP" >/dev/null || rc=$?
+eq "$rc" "4" "on + unavailable: DONE refused"; eq "$(gget 'm["status"]')" "IN_PROGRESS" "on + unavailable: DONE not set"
+gjade auto; gnew
+rc=0; STUB_RC=5 GM step S1 pass --evidence "$J2/ev.txt" --project "$GP" >/dev/null || rc=$?
+eq "$rc" "0" "auto + unavailable continues"
+# lock: the jade call runs outside it; a slow gate loses no concurrent write
+cat > "$J2/slow.sh" <<"SLOWEOF"
+#!/bin/bash
+touch "$J2_MARK.slow"
+sleep 3
+exit 0
+SLOWEOF
+waitslow(){ for _ in $(seq 100); do [ -e "$J2_MARK.slow" ] && return 0; sleep 0.1; done; echo "FAIL: slow stub never started"; exit 1; }
+chmod +x "$J2/slow.sh"
+rm -f "$J2_MARK.slow"
+gjade on; gnew; GM step S5 doing --project "$GP" >/dev/null
+rm -f "$J2/slow.rc"; ( set +e; TF_JADE_CMD="$J2/slow.sh" GM step S1 pass --evidence "$J2/ev.txt" --project "$GP" >"$J2/slow.out" 2>&1; echo $? >"$J2/slow.rc" ) &
+slowpid=$!
+waitslow
+rc=0; GM step S5 fail --project "$GP" >/dev/null || rc=$?; eq "$rc" "0" "concurrent step during slow gate: rc 0"
+rc=0; GM backlog "item during gate" --owner o --prio P2 --next n --project "$GP" >/dev/null || rc=$?; eq "$rc" "0" "concurrent backlog during slow gate: rc 0"
+wait $slowpid || true
+eq "$(cat "$J2/slow.rc")" "0" "slow gate call: rc 0"
+eq "$(gget 'm["steps"]["S1"]["state"]')" "pass" "slow gate: S1 passed"
+eq "$(gget 'm["steps"]["S5"]["state"]')" "fail" "slow gate: concurrent S5 write kept"
+eq "$(gget 'len(m["backlog"])')" "1" "slow gate: concurrent backlog kept"
+# the step changed while the gate ran: refused, not overwritten
+gnew; GM step S1 doing --project "$GP" >/dev/null
+rm -f "$J2_MARK.slow"
+rm -f "$J2/slow.rc"; ( set +e; TF_JADE_CMD="$J2/slow.sh" GM step S1 pass --evidence "$J2/ev.txt" --project "$GP" >"$J2/slow.out" 2>&1; echo $? >"$J2/slow.rc" ) &
+slowpid=$!; waitslow
+GM step S1 blocked --project "$GP" >/dev/null; wait $slowpid || true
+eq "$(cat "$J2/slow.rc")" "6" "step changed during gate: rc 6"; eq "$(gget 'm["steps"]["S1"]["state"]')" "blocked" "step changed during gate: not overwritten"
+# a held lock gives rc 6 busy
+gnew
+( python3 -I -c 'import fcntl,os,sys,time
+d=os.path.dirname(sys.argv[1]); f=open(os.path.join(d,".lock"),"a"); fcntl.flock(f,fcntl.LOCK_EX); time.sleep(4)' "$GMP" ) &
+holdpid=$!; sleep 1
+rc=0; out="$(TF_LOCK_WAIT=1 GM backlog "x" --owner o --prio P1 --next n --project "$GP")" || rc=$?
+eq "$rc" "6" "held lock: rc 6"; has "$out" "busy" "held lock: busy message"; wait $holdpid || true
+gjade auto
 
 export TF_STATE="$J2_OLD_STATE"; [ -n "$J2_OLD_CMD" ] && export TF_JADE_CMD="$J2_OLD_CMD" || unset TF_JADE_CMD
 unset J2_MARK; [ -n "$J2_OLD_TEST" ] && export TF_TEST="$J2_OLD_TEST" || unset TF_TEST
