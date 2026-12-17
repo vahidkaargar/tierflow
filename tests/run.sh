@@ -811,8 +811,9 @@ MW status DONE >/dev/null
 unset GIT_CONFIG_GLOBAL TF_COORD_DIR TF_PROJECT TF_LOAD TF_CORES TF_AVAIL_MB TF_CLOUD_CMD TF_GH
 
 . "$D/tests/v17.sh"
+. "$D/tests/v18.sh"
 
-eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$D/plugins/tierflow/.claude-plugin/plugin.json")" "1.7.0" "plugin version"
-eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"][0]["version"])' "$D/.claude-plugin/marketplace.json")" "1.7.0" "marketplace version"
+eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$D/plugins/tierflow/.claude-plugin/plugin.json")" "1.8.0" "plugin version"
+eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"][0]["version"])' "$D/.claude-plugin/marketplace.json")" "1.8.0" "marketplace version"
 has "$(grep '^CMDS=' "$D/install.sh")" "tf-bridge" "installer links tf-bridge"
 echo "all $n checks passed"

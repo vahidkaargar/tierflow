@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""tf-jade: thin adapter over a decision-check command (default `jev`). Stdlib only, no policy beyond the exit map.
+
+Usage:
+  tf-jade available                                   rc 0 + "jade=yes cmd=<name>" when the command resolves on PATH, else rc 5 + "jade=no"
+  tf-jade verify --claim T --evidence-file F [--risk low|medium|high|critical] [--json]
+  tf-jade choice --claim T --evidence-file F --option A --option B [--option C] [--risk R] [--json]
+
+Command: `jev` on PATH. Only with TF_TEST=1 do $TF_JADE_CMD (split with shlex; tests point it at a stub) and
+TF_JADE_TIMEOUT count; otherwise both are ignored. The call is
+`<cmd> verify <claim> --state-file <F> --json [--risk R]` (choice: `<cmd> choice <claim> ... -o A -o B`).
+Evidence is a file of raw output. A missing, empty or directory file is refused (rc 6); a file above 64 KiB is cut
+to its last 64 KiB in a temporary file. The claim is cut to 400 chars. No evidence text is printed.
+Exit map: command rc 0 -> 0 accept, 3 -> 3 abstain, 4 -> 4 reject, 6 or 2 -> 6 invalid,
+5, a missing binary or a timeout (TF_JADE_TIMEOUT with TF_TEST=1, else 120 s) -> 5 unavailable,
+any other rc or a death by signal -> 7 error (the line says `JADE error rc=<raw rc>`; a signal is rc=-<signal>).
+A call held for human approval times out as unavailable: never approved, rephrased or retried here.
+The command runs in its own session with output in temp files, so a background child that keeps stdout open
+cannot hide its exit code; on timeout the whole process group is killed.
+"""
+import json
+import os
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+
+MAX_EVIDENCE = 64 * 1024
+MAX_CLAIM = 400
+RISKS = ("low", "medium", "high", "critical")
+CODES = {"accept": 0, "abstain": 3, "reject": 4, "unavailable": 5, "invalid": 6, "error": 7}
+
+
+def say(word, detail=""):
+    print(("JADE " + word + (" " + detail if detail else "")).strip())
+    return CODES[word]
+
+
+def test_mode():
+    return os.environ.get("TF_TEST") == "1"
+
+
+def resolve():
+    raw = os.environ.get("TF_JADE_CMD", "").strip() if test_mode() else ""
+    try:
+        argv = shlex.split(raw) if raw else ["jev"]
+    except ValueError:
+        return None
+    if not argv:
+        return None
+    exe = argv[0]
+    if os.sep in exe:
+        found = exe if os.path.isfile(exe) and os.access(exe, os.X_OK) else None
+    else:
+        found = shutil.which(exe)
+    return [found] + argv[1:] if found else None
+
+
+def timeout():
+    if not test_mode():
+        return 120.0
+    try:
+        t = float(os.environ.get("TF_JADE_TIMEOUT", "120"))
+        return t if t > 0 else 120.0
+    except ValueError:
+        return 120.0
+
+
+def parse(args):
+    """Returns (opts, error). Manual parse so every bad call is rc 6, not rc 2."""
+    o = {"claim": None, "evidence": None, "risk": None, "options": [], "json": False}
+    flags = {"--claim": "claim", "--evidence-file": "evidence", "--risk": "risk"}
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--json":
+            o["json"] = True
+        elif a == "--option" and i + 1 < len(args):
+            o["options"].append(args[i + 1])
+            i += 1
+        elif a in flags and i + 1 < len(args):
+            o[flags[a]] = args[i + 1]
+            i += 1
+        else:
+            return o, "bad argument: " + a
+        i += 1
+    if not o["claim"] or not o["claim"].strip():
+        return o, "--claim is required"
+    if not o["evidence"]:
+        return o, "--evidence-file is required"
+    if o["risk"] is not None and o["risk"] not in RISKS:
+        return o, "--risk must be one of " + "|".join(RISKS)
+    return o, None
+
+
+def evidence_file(path):
+    """Returns (path_to_use, tmp_to_delete, error)."""
+    if not os.path.isfile(path):
+        return None, None, "evidence file missing or not a file"
+    try:
+        size = os.path.getsize(path)
+        if size == 0:
+            return None, None, "evidence file is empty"
+        if size <= MAX_EVIDENCE:
+            return path, None, None
+        with open(path, "rb") as f:
+            f.seek(size - MAX_EVIDENCE)
+            tail = f.read()
+        fd, tmp = tempfile.mkstemp(prefix="tf-jade-")
+        with os.fdopen(fd, "wb") as w:
+            w.write(tail)
+        return tmp, tmp, None
+    except OSError as e:
+        return None, None, "evidence file unreadable: " + (e.strerror or "error")
+
+
+def option_arg(opt):
+    """Returns the jev form name=description, or None when the name has a space or the description is empty."""
+    name, sep, desc = opt.partition("=")
+    if not name or any(c.isspace() for c in name):
+        return None
+    if sep:
+        return opt if desc.strip() else None
+    return name + "=" + name
+
+
+def call(mode, o):
+    if mode == "choice" and len(o["options"]) < 2:
+        return say("invalid", "choice needs at least two --option")
+    pairs = [option_arg(x) for x in o["options"]]
+    if None in pairs:
+        return say("invalid", "option needs a name without spaces, optionally name=description")
+    path, tmp, err = evidence_file(o["evidence"])
+    if err:
+        return say("invalid", err)
+    try:
+        cmd = resolve()
+        if cmd is None:
+            return say("unavailable", "command not found")
+        argv = cmd + [mode, o["claim"][:MAX_CLAIM], "--state-file", path, "--json"]
+        if o["risk"]:
+            argv += ["--risk", o["risk"]]
+        if mode == "choice":
+            for opt in pairs:
+                argv += ["-o", opt]
+        out_path = None
+        try:
+            fd, out_path = tempfile.mkstemp(prefix="tf-jade-out-")
+            with os.fdopen(fd, "wb") as fout, open(os.devnull, "wb") as ferr:
+                proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=fout, stderr=ferr, start_new_session=True)
+                try:
+                    rc = proc.wait(timeout=timeout())
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    proc.wait()
+                    return say("unavailable", "timeout")
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)  # a child left behind by a finished command
+            except OSError:
+                pass
+            with open(out_path, "r", errors="replace") as f:
+                stdout = f.read()
+        except OSError as e:
+            return say("unavailable", e.strerror or "cannot run")
+        finally:
+            if out_path:
+                try:
+                    os.unlink(out_path)
+                except OSError:
+                    pass
+        words = {0: "accept", 3: "abstain", 4: "reject", 6: "invalid", 2: "invalid", 5: "unavailable"}
+        word = words.get(rc, "error")
+        code = say(word, "rc=%d" % rc if word == "error" or rc not in words else "")
+        if o["json"]:
+            try:
+                print(json.dumps(json.loads(stdout)))
+            except ValueError:
+                pass
+        return code
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def main(argv):
+    if not argv or argv[0] not in ("available", "verify", "choice"):
+        print("usage: tf-jade available | verify | choice (see the file header)")
+        return 6
+    mode = argv[0]
+    if mode == "available":
+        cmd = resolve()
+        if cmd:
+            print("jade=yes cmd=" + os.path.basename(cmd[0]))
+            return 0
+        print("jade=no")
+        return 5
+    o, err = parse(argv[1:])
+    if err:
+        return say("invalid", err)
+    return call(mode, o)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

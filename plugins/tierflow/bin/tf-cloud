@@ -44,6 +44,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 STATE = os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
@@ -91,11 +92,26 @@ def load(project):
         sys.exit(2)
 
 
-def record(project, sid, state, **fields):
+def record(project, sid, state, evidence=None, **fields):
+    """Run `tf-mission step`. evidence is raw text for the JADE gate (written to a temp file, deleted after).
+    Returns the rc; a non-zero rc is printed and the caller must report it."""
     args = ["step", sid, state] + (["--project", project] if project else [])
     for k, v in fields.items():
         args += ["--" + k.replace("_", "-"), str(v)]
-    rc, o = mission_cmd(*args)
+    tmp = None
+    try:
+        if evidence is not None and state in ("pass", "done"):
+            fd, tmp = tempfile.mkstemp(prefix="tf-cloud-ev-")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(str(evidence).strip()[-60000:] or "(no output)")
+            args += ["--evidence", tmp]
+        rc, o = mission_cmd(*args)
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
     if rc:
         print(o, file=sys.stderr)
     return rc
@@ -604,6 +620,13 @@ def measure_cloud(m, sid, s, pr, rcpt):
 def poll_steps(p, owner, name, m):
     """Find the PR of each cloud step in flight, record it, and return one report line per step."""
     lines, found = [], False
+
+    def rec(sid, state, **kw):
+        rc = record(p, sid, state, **kw)
+        if rc:
+            lines.append(f"{sid} mission record failed rc={rc}: the step is not updated (see above)")
+        return rc
+
     for sid, s in m.get("steps", {}).items():
         if s.get("where") != "cloud" or s.get("state") not in ("doing", "done"):
             continue
@@ -624,21 +647,23 @@ def poll_steps(p, owner, name, m):
             wv = rcpt["verified"]
         line += f" worker-verified={wv or '?'}" + (" receipt=file" if rcpt else "")
         lines.append(line)
+        ev = "\n".join([line, "PR body:", str(pr.get("body") or "")[:4000], "Receipt file:",
+                        json.dumps(rcpt, default=str)[:2000] if rcpt else "(none)"])
         if pr.get("state") == "closed" and not merged:
-            record(p, sid, "fail", pr=pr.get("html_url", ""), branch=head, note="cloud PR closed without merge")
+            rec(sid, "fail", pr=pr.get("html_url", ""), branch=head, note="cloud PR closed without merge")
         elif merged and s.get("merged") != "yes":
-            record(p, sid, "done", pr=pr.get("html_url", ""), branch=head, merged="yes",
-                   note=f"merged outside tierflow; verify, then tf-cloud land {sid} to update this checkout")
+            rec(sid, "done", evidence=ev, pr=pr.get("html_url", ""), branch=head, merged="yes",
+                note=f"merged outside tierflow; verify, then tf-cloud land {sid} to update this checkout")
         elif s.get("state") == "doing" or s.get("pr") != pr.get("html_url") or (wv and s.get("wverified") != wv):
             if s.get("state") == "doing" or s.get("pr") != pr.get("html_url"):
                 measure_cloud(m, sid, s, pr, rcpt)
             if str(result).lower() == "blocked":
                 blocker = str((rcpt or {}).get("blocker") or "see the PR")[:200]
-                record(p, sid, "blocked", pr=pr.get("html_url", ""), branch=head, **({"worker_verified": wv} if wv else {}),
-                       note=f"cloud worker blocked: {blocker}")
+                rec(sid, "blocked", pr=pr.get("html_url", ""), branch=head, **({"worker_verified": wv} if wv else {}),
+                    note=f"cloud worker blocked: {blocker}")
             else:
-                record(p, sid, "done", pr=pr.get("html_url", ""), branch=head, **({"worker_verified": wv} if wv else {}),
-                       note=f"cloud PR ready, result={result}; next: tf-cloud train (or stage {sid})")
+                rec(sid, "done", evidence=ev, pr=pr.get("html_url", ""), branch=head, **({"worker_verified": wv} if wv else {}),
+                    note=f"cloud PR ready, result={result}; next: tf-cloud train (or stage {sid})")
     if not found:
         lines.append("no cloud steps in flight")
     return lines
@@ -920,13 +945,18 @@ def main(argv):
             if rc:
                 print(f"tf-cloud: merge failed: {o[-300:]}", file=sys.stderr)
                 return 4
-            record(p, a.id, "done", merged="yes", note="merged on GitHub")
+            if record(p, a.id, "done", evidence=f"PR #{num} merge on GitHub, output:\n{o}", merged="yes", note="merged on GitHub"):
+                print(f"tf-cloud: PR #{num} may be merged, but the mission record failed (see above). Check the PR, then update the mission by hand.",
+                      file=sys.stderr)
+                return 4
         git("worktree", "remove", "--force", wt)
         rc, o = git("pull", "--ff-only", "origin", base)
         if rc:
             print(f"tf-cloud: merged, but this checkout was not updated: {o[-300:]}", file=sys.stderr)
             return 5
-        record(p, a.id, "pass", note=f"merged PR #{num} and pulled")
+        if record(p, a.id, "pass", evidence=f"PR #{num} merged and pulled, git output:\n{o}", note=f"merged PR #{num} and pulled"):
+            print(f"tf-cloud: PR #{num} merged and pulled, but the mission record failed (see above): {a.id} is not marked pass.", file=sys.stderr)
+            return 4
         print(f"landed {a.id} (PR #{num}). Next: tf-cloud split")
         return 0
     return 6

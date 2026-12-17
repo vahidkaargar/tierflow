@@ -434,7 +434,7 @@ def tune_in_background():
         bindir = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "bin")
         cmd = os.environ.get("TF_TUNE_CMD") or " && ".join(
             f"{shlex.quote(sys.executable)} -I {shlex.quote(os.path.join(bindir, t))} {a}"
-            for t, a in (("tf-metrics", "ingest-watch"), ("tf-tune", "tick --quiet")))
+            for t, a in (("tf-doctor", "probe --save"), ("tf-metrics", "ingest-watch"), ("tf-tune", "tick --quiet")))
         with open(os.path.join(STATE, "tuning", "last-run.log"), "a", encoding="utf-8") as log_f:
             subprocess.Popen(["/bin/sh", "-c", cmd], stdin=subprocess.DEVNULL, stdout=log_f, stderr=subprocess.STDOUT,
                              start_new_session=True, close_fds=True)

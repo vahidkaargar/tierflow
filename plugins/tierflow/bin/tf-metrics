@@ -37,7 +37,8 @@ SEEN = os.path.join(MDIR, "watch-seen.json")
 FIELDS = ("ts", "src", "project", "mission", "step", "attempt", "role", "model", "effort", "side", "kind", "size",
           "tokens", "turns", "wall_s", "brief_lines", "result", "rework", "cmd_family", "deadline_s", "brief",
           "receipt", "fc_tokens")
-RESULTS = ("pass", "fail", "partial", "escalate", "blocked", "timeout", "lost", "capped", "done")
+RESULTS = ("pass", "fail", "partial", "escalate", "blocked", "timeout", "lost", "capped", "done",
+           "accept", "abstain", "reject", "unavailable", "invalid", "error")  # the last six: src=jade rows
 # Priors from the Contextum run (hook-log, 2026-12-14/15; tokens include cache reads). Used until a bucket has
 # min_samples rows. tokens p50, p90; wall minutes p50, p90.
 PRIORS = {

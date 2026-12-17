@@ -10,9 +10,10 @@ Usage:
              [--detail "plan text a cloud worker needs"] [--where auto|local|cloud] [--verify pass|fail]
              [--cloud-session ID] [--branch B] [--pr URL] [--merged yes] [--attempt N] [--worker-verified yes|no]
              [--detail-ref <committed file>] [--model M] [--effort E] [--fc-tokens N] [--brief lean|legacy]
+             [--evidence F] [--risk low|medium|high|critical]   JADE gate on pass (see below)
              The extra fields feed tf-cloud (local/cloud split). Given fields replace old ones; others stay.
   tf-mission backlog "<what>" --owner O --prio P1|P2|P3 --next "<exact step>" [--why W] [--deps D] [--project P]
-  tf-mission status IN_PROGRESS|DONE|BLOCKED [--project P]     IN_PROGRESS reopens a BLOCKED mission
+  tf-mission status IN_PROGRESS|DONE|BLOCKED [--project P] [--evidence F] [--risk R]     IN_PROGRESS reopens a BLOCKED mission
   tf-mission show [--project P] [--json]
   tf-mission cloud on|off [--project P]   the user's yes (or no) to cloud steps for this mission
   tf-mission adopt [--project P]     resume a mission here (after /clear, or when its window was closed)
@@ -22,22 +23,33 @@ Claude Code process (CLAUDE_PID) means /clear, a dead one means the window was c
 plain terminal (no session id) may change any mission. This stops accidents, not a determined agent.
 Project default: env TF_PROJECT, else the current directory name. Active mission = newest IN_PROGRESS,
 this session's own first.
-Exit: 0 ok, 2 no mission this session may use, 6 bad input.
+JADE gate: `step <id> pass`, `step <id> done` and `status DONE` may carry --evidence F (a file of raw output). $TF_STATE/jade.json
+{"gate": "auto|on|off"} (missing or broken = auto). off: no call. auto: a pass without evidence goes on and logs
+"jade skipped: no evidence" when tf-jade is available. on: a pass without evidence is refused (rc 6). With evidence,
+tf-jade verify runs: accept goes on (note jade=accept); abstain or reject records the step as fail (DONE stays
+IN_PROGRESS) and exits 4, and so does error (any tf-jade rc but 0,3,4,5,6; the raw rc is in the log line); unavailable goes on (note jade=unavailable); invalid changes nothing and exits 6.
+Every call adds one log line and one ledger row (src=jade), never the claim or the evidence text.
+Exit: 0 ok, 2 no mission this session may use, 4 refused by the JADE gate, 6 bad input.
 """
 import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import time
 from datetime import datetime
 
 STATE = os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+PEM = re.compile(r"-----BEGIN [A-Z0-9 ]+-----.*?(?:-----END [A-Z0-9 ]+-----|\Z)", re.S)
 REDACT = [
     (re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"), "[email]"),
-    (re.compile(r"(?i)bearer\s+\S+"), "bearer [redacted]"),
-    (re.compile(r"(?i)(password|passwd|secret|token|api[_-]?key)\s*[:=]\s*\S+"), r"\1 [redacted]"),
+    (re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]+@"), "[url-auth]@"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]*)?"), "[jwt]"),
+    (re.compile(r"(?i)\bauthorization[\"']?\s*[:=]\s*(?:basic|bearer|token|digest)?\s*[^\s\"',}]+"), "authorization [redacted]"),
+    (re.compile(r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9+/=._~-]{6,}"), "[auth] [redacted]"),
+    (re.compile(r"(?i)\b([\w-]*?(?:password|passwd|secret|token|api[_-]?key|[_-]pass|[_-]pwd)(?:[_-](?:access|secret|key|token|id))*)[\"']?\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|\S+)"), r"\1 [redacted]"),
     (re.compile(r"\b(sk|pk|ghp|glpat|xox[bp])[-_][A-Za-z0-9_-]{8,}"), "[key]"),
 ]
 STEPS = ("todo", "doing", "done", "pass", "fail", "blocked")
@@ -98,7 +110,7 @@ def adoptable(m):
 
 
 def red(s, n=300):
-    s = " ".join(str(s).split())[:n]
+    s = " ".join(PEM.sub(" [pem removed] ", str(s)).split())[:n]
     for p, r in REDACT:
         s = p.sub(r, s)
     return s
@@ -201,6 +213,79 @@ def measure(path, m, sid, st, prev, new):
         pass
 
 
+def gate_mode():
+    """auto|on|off from $TF_STATE/jade.json. A missing, broken or unknown value is auto."""
+    try:
+        with open(os.path.join(STATE, "jade.json"), encoding="utf-8") as f:
+            g = json.load(f).get("gate")
+    except (OSError, ValueError, AttributeError):
+        return "auto"
+    return g if g in ("auto", "on", "off") else "auto"
+
+
+def jade(args):
+    """Run bin/tf-jade next to this file. Returns (word, text). Never raises: a broken call is unavailable."""
+    jb = os.path.join(os.path.dirname(os.path.realpath(__file__)), "tf-jade")
+    t = 120.0
+    if os.environ.get("TF_TEST") == "1":  # the timeout seam, like the command, is for tests only
+        try:
+            t = float(os.environ.get("TF_JADE_TIMEOUT", "120"))
+        except ValueError:
+            pass
+    try:
+        p = subprocess.run([sys.executable, "-I", jb] + args, capture_output=True, text=True, timeout=max(t, 1) + 15)
+    except (subprocess.TimeoutExpired, OSError):
+        return "unavailable", "JADE unavailable"
+    word = {0: "accept", 3: "abstain", 4: "reject", 5: "unavailable", 6: "invalid"}.get(p.returncode, "error")
+    first = (p.stdout.strip().splitlines() or [""])[0]
+    if p.returncode == 5 and "JADE invalid" in p.stdout:
+        word = "invalid"
+    if word == "error" and not re.search(r"rc=-?\d+", first):
+        first = f"JADE error rc={p.returncode}"  # tf-jade itself broke: keep its own rc
+    return word, first
+
+
+def jade_available():
+    return jade(["available"])[0] == "accept"
+
+
+def jade_row(path, m, sid, word):
+    """One ledger row per gate call: no claim, no evidence. Never fails the command."""
+    try:
+        _metrics().append({"src": "jade", "kind": "jade-verify", "result": word, "mission": m.get("id"), "step": sid,
+                           "project": os.path.basename(os.path.dirname(path))})
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def gate(a, path, m):
+    """The JADE gate for `step <id> pass` and `status DONE`. Returns (word, error_text). word is None when the
+    gate did not run (the command goes on as before). The log line and ledger row are written here."""
+    mode = gate_mode()
+    if mode == "off":
+        return None, None
+    sid = a.id if a.cmd == "step" else "DONE"
+    if not a.evidence:
+        if mode == "on":
+            return "invalid", "a pass needs --evidence while the JADE gate is on"
+        if jade_available():
+            m["log"].append(f"{now()} jade skipped: no evidence")
+        return None, None
+    if a.cmd == "step":
+        st = m["steps"].get(a.id, {})
+        what = st.get("accept") or "the step"  # only the text stored earlier, never words from this call
+        claim = red(f'step {a.id} of "{m["goal"]}": {what} is done', 400)
+        risk = a.risk or "low"
+    else:
+        claim = red(f'mission "{m["goal"]}" is complete: every step passed and the final verifier run passed', 400)
+        risk = a.risk or "medium"
+    word, text = jade(["verify", "--claim", claim, "--evidence-file", a.evidence, "--risk", risk])
+    raw = re.search(r"rc=-?\d+", text or "") if word == "error" else None
+    m["log"].append(f"{now()} jade verify {sid} {word}" + (" " + raw.group(0) if raw else ""))
+    jade_row(path, m, None if sid == "DONE" else sid, word)
+    return word, text
+
+
 def need(project, allowed, status="IN_PROGRESS"):
     """The first mission this caller is allowed to use, else exit 2 and say why."""
     found = missions(project, status)
@@ -237,6 +322,8 @@ def main(argv):
             s.add_argument("state", choices=STEPS)
             s.add_argument("--agent", default="")
             s.add_argument("--note", default="")
+            s.add_argument("--evidence")
+            s.add_argument("--risk", choices=("low", "medium", "high", "critical"))
             for f in FIELDS:
                 choices = {"where": ("auto", "local", "cloud"), "verify": ("pass", "fail", ""), "merged": ("yes", ""), "worker_verified": ("yes", "no", "")}.get(f)
                 s.add_argument("--" + f.replace("_", "-"), dest=f, choices=choices)
@@ -253,6 +340,8 @@ def main(argv):
             s.add_argument("--deps", default="none")
         if n == "status":
             s.add_argument("value", choices=("IN_PROGRESS", "DONE", "BLOCKED"))
+            s.add_argument("--evidence")
+            s.add_argument("--risk", choices=("low", "medium", "high", "critical"))
     a = ap.parse_args(argv)
     if a.cmd == "new":
         # The random end stops two sessions that start in the same second from sharing one file.
@@ -287,19 +376,58 @@ def main(argv):
     if a.cmd == "log":
         m["log"].append(red(f"{now()} {a.event} agent={a.agent} tier={a.tier} effort={a.effort}"))
     elif a.cmd == "step":
+        done = a.state in ("pass", "done")
+        if done and a.accept is not None and gate_mode() != "off" and (a.evidence or gate_mode() == "on"):
+            print("tf-mission: --accept cannot be given on a pass or done call the JADE gate checks; set it earlier with another state", file=sys.stderr)
+            return 6
+        if a.verify == "pass" and not done:
+            print("tf-mission: --verify pass needs a pass or done call that the gate accepted", file=sys.stderr)
+            return 6
+        word, text = gate(a, path, m) if done else (None, None)
+        if word == "invalid":
+            if text.startswith("a pass"):
+                print("tf-mission: " + text, file=sys.stderr)
+            else:
+                write(path, m)  # the log line stays; the step does not change
+                print(text)
+            return 6
+        note = a.note
+        if word == "accept" or word == "unavailable":
+            note = (note + f" jade={word}").strip()
+        elif word:
+            note = (note + f" jade gate: {word}").strip()
+            a.state = "fail"
         st = m["steps"].setdefault(a.id, {})
         prev = st.get("state")
-        st.update({"state": a.state, "agent": a.agent or st.get("agent", ""), "note": red(a.note)})
+        st.update({"state": a.state, "agent": a.agent or st.get("agent", ""), "note": red(note)})
+        refused = word in ("abstain", "reject", "error")
         for f, (key, n) in FIELDS.items():
-            if getattr(a, f) is not None:
+            if getattr(a, f) is not None and not (refused and f in ("verify", "merged", "worker_verified")):
                 st[key] = red(getattr(a, f), n)
         measure(path, m, a.id, st, prev, a.state)
         m["log"].append(f"{now()} step {a.id} {a.state}")
+        if word in ("abstain", "reject", "error"):
+            write(path, m)
+            print(f"JADE gate: {word}: {a.id} not passed")
+            return 4
     elif a.cmd == "backlog":
         m["backlog"].append({"id": f"B{len(m['backlog']) + 1}", "what": red(a.what), "owner": red(a.owner), "prio": a.prio,
                              "deps": red(a.deps), "why": red(a.why or a.what), "next": red(a.next)})
         m["log"].append(f"{now()} backlog B{len(m['backlog'])}")
     elif a.cmd == "status":
+        if a.value == "DONE":
+            word, text = gate(a, path, m)
+            if word == "invalid":
+                if text.startswith("a pass"):
+                    print("tf-mission: " + text, file=sys.stderr)
+                else:
+                    write(path, m)
+                    print(text)
+                return 6
+            if word in ("abstain", "reject", "error"):
+                write(path, m)
+                print(f"JADE gate: {word}: mission not done")
+                return 4
         m["status"] = a.value
         m["log"].append(f"{now()} status {a.value}")
     elif a.cmd == "cloud":
