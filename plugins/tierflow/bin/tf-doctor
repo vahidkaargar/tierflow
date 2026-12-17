@@ -3,8 +3,9 @@
 
 Usage:
   tf-doctor probe [--json] [--save]   this side: TierFlow version, python, node, npm, uv, gh, git, docker
-                                      (and whether it runs), cores, memory, boot id. --save writes
-                                      $TF_STATE/env-probe.json
+                                      (and whether it runs), cores, memory, boot id, optional
+                                      tools (true/false), MCP server names and plugin names (names only).
+                                      --save writes $TF_STATE/env-probe.json
   tf-doctor parity                    one line per tool: ok, drift <local> vs <cloud>, or missing <side>,
                                       from the local probe, .tierflow/capabilities.json and the newest cloud
                                       probe in a receipt (.tierflow/receipts/**.json or $TF_STATE/cloud-probes/).
@@ -39,6 +40,7 @@ DEFAULT_CAPS = {
     "fast_checks": [],
     "test_map": {},
 }
+OPTIONAL_TOOLS = ("jev", "jade", "gh", "docker", "tailscale", "ssh", "rsync", "jq", "rg", "uv", "make", "shellcheck")
 TOOLS = ("python", "node", "npm", "uv", "gh", "git", "docker")
 
 
@@ -121,6 +123,38 @@ def kit_version():
         return None
 
 
+def _json_file(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def mcp_names():
+    """Sorted MCP server NAMES from ~/.claude.json (top level + current project block). Values are never kept."""
+    d = _json_file(os.path.join(os.path.expanduser("~"), ".claude.json"))
+    names = set()
+    if isinstance(d, dict):
+        blocks = [d]
+        proj = d.get("projects")
+        if isinstance(proj, dict) and isinstance(proj.get(os.getcwd()), dict):
+            blocks.append(proj[os.getcwd()])
+        for b in blocks:
+            m = b.get("mcpServers")
+            if isinstance(m, dict):
+                names.update(k for k in m if isinstance(k, str))
+    return sorted(names)
+
+
+def plugin_names():
+    """Sorted plugin names: the keys of installed_plugins.json (or its plugins map). No directory listing."""
+    d = _json_file(os.path.join(os.path.expanduser("~"), ".claude", "plugins", "installed_plugins.json"))
+    if isinstance(d, dict) and isinstance(d.get("plugins"), dict):
+        d = d["plugins"]
+    return sorted(k for k in d if isinstance(k, str)) if isinstance(d, dict) else []
+
+
 def probe():
     out = {"tierflow": kit_version(), "python": ".".join(map(str, sys.version_info[:3]))}
     for t, cmd in (("node", ["node", "--version"]), ("npm", ["npm", "--version"]), ("uv", ["uv", "--version"]),
@@ -138,7 +172,18 @@ def probe():
             out["boot_id"] = f.read().strip()
     except OSError:
         out["boot_id"] = None
+    out["tools"] = {t: bool(shutil.which(t)) for t in OPTIONAL_TOOLS}
+    out["mcp"] = mcp_names()
+    out["plugins"] = plugin_names()
     return out
+
+
+def _fmt(k, v):
+    if k == "tools":
+        return "tools=" + (",".join(t for t, ok in v.items() if ok) or "-")
+    if isinstance(v, list):
+        return f"{k}=" + (",".join(v) or "-")
+    return f"{k}={v if v is not None else chr(45)}"
 
 
 def cloud_probe(top):
@@ -258,9 +303,16 @@ def main(argv):
         p = probe()
         if a.save:
             os.makedirs(STATE, exist_ok=True)
-            with open(os.path.join(STATE, "env-probe.json"), "w", encoding="utf-8") as f:
-                json.dump(p, f, indent=1)
-        print(json.dumps(p, sort_keys=True) if a.json else " ".join(f"{k}={v if v is not None else '-'}" for k, v in p.items()))
+            dest = os.path.join(STATE, "env-probe.json")
+            tmp = f"{dest}.{os.getpid()}.tmp"
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(p, f, indent=1)
+                os.replace(tmp, dest)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+        print(json.dumps(p, sort_keys=True) if a.json else " ".join(_fmt(k, v) for k, v in p.items()))
         return 0
     if a.cmd == "parity":
         return cmd_parity()

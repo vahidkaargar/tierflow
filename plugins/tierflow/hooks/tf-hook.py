@@ -17,11 +17,13 @@ resumed session does not look closed to tf-mission, and every 6 hours it starts 
 tuning pass (tf-metrics ingest-watch, tf-tune tick --quiet) that returns at once.
 Any error exits 0: a hook never breaks a session.
 """
+import fcntl
 import hashlib
 import json
 import os
 import re
 import sys
+import time
 from datetime import datetime
 
 STATE = os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
@@ -432,9 +434,9 @@ def tune_in_background():
         import shlex
         import subprocess
         bindir = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "bin")
-        cmd = os.environ.get("TF_TUNE_CMD") or " && ".join(
+        cmd = os.environ.get("TF_TUNE_CMD") or " ; ".join(
             f"{shlex.quote(sys.executable)} -I {shlex.quote(os.path.join(bindir, t))} {a}"
-            for t, a in (("tf-metrics", "ingest-watch"), ("tf-tune", "tick --quiet")))
+            for t, a in (("tf-doctor", "probe --save"), ("tf-metrics", "ingest-watch"), ("tf-tune", "tick --quiet")))
         with open(os.path.join(STATE, "tuning", "last-run.log"), "a", encoding="utf-8") as log_f:
             subprocess.Popen(["/bin/sh", "-c", cmd], stdin=subprocess.DEVNULL, stdout=log_f, stderr=subprocess.STDOUT,
                              start_new_session=True, close_fds=True)
@@ -458,11 +460,28 @@ def session_start(inp, m):
                 continue
             if mission.get("status") not in ("IN_PROGRESS", "BLOCKED"):
                 continue
-            mission["pid"] = int(pid)
-            with open(path + ".tmp", "w", encoding="utf-8") as fh:
-                json.dump(mission, fh, indent=2, ensure_ascii=False)
-            os.replace(path + ".tmp", path)
-            os.utime(path, (age.st_atime, age.st_mtime))  # resuming must not restart the 6-hour lock
+            with open(os.path.join(os.path.dirname(path), ".lock"), "a") as lk:
+                end = time.monotonic() + 2.0  # same lock as tf-mission; never block the 5 s hook
+                while True:
+                    try:
+                        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except OSError:
+                        if time.monotonic() >= end:
+                            lk = None
+                            break
+                        time.sleep(0.05)
+                if lk is None:
+                    continue  # busy: skip the write
+                with open(path, encoding="utf-8") as fh:  # read again under the lock
+                    mission = json.load(fh)
+                if not isinstance(mission, dict) or mission.get("session") != sid or mission.get("status") not in ("IN_PROGRESS", "BLOCKED"):
+                    continue
+                mission["pid"] = int(pid)
+                with open(path + ".tmp", "w", encoding="utf-8") as fh:
+                    json.dump(mission, fh, indent=2, ensure_ascii=False)
+                os.replace(path + ".tmp", path)
+                os.utime(path, (age.st_atime, age.st_mtime))  # resuming must not restart the 6-hour lock
         except (OSError, ValueError):
             continue
     return None

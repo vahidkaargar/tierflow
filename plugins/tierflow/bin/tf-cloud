@@ -752,6 +752,16 @@ def train(m, base, apply, half, clean):
     return 0 if merged else 3
 
 
+def gate_mode():
+    """auto|on|off from $TF_STATE/jade.json (same file as tf-mission). Missing or broken = auto."""
+    try:
+        with open(os.path.join(STATE, "jade.json"), encoding="utf-8") as f:
+            g = json.load(f).get("gate")
+    except (OSError, ValueError, AttributeError):
+        return "auto"
+    return g if g in ("auto", "on", "off") else "auto"
+
+
 def main(argv):
     ap = argparse.ArgumentParser(prog="tf-cloud", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
@@ -776,6 +786,9 @@ def main(argv):
             s.add_argument("value", nargs="?", default="yes", choices=("yes", "no"))
     a = ap.parse_args(argv)
     p = a.project
+    if a.cmd in ("land", "poll", "verified") and gate_mode() == "on":  # before any GitHub call
+        print("tf-cloud: JADE gate is on: cloud steps are not supported yet; set gate to auto or off", file=sys.stderr)
+        return 6
 
     if a.cmd == "mode":
         os.makedirs(STATE, exist_ok=True)

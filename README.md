@@ -248,6 +248,33 @@ for a local rerun, and reports watched jobs lost to a reboot once.
 
 Design: [spec](docs/specs/2026-12-15-tierflow-1.7-placement-and-self-tuning.md), [plan](docs/plans/2026-12-15-tierflow-1.7-plan.md).
 
+## Human steps, JADE gate and self-improvement (1.8)
+
+**Human steps.** When a mission step needs a person (a login, a click, a decision), the run skill writes a short card from
+`skills/run/human-steps.md`: what to do, what you should see, and how to reply. It never asks for a secret in chat.
+
+**JADE gate.** If the `jev` decision tool is installed, `tf-mission` can check a "done" claim against raw evidence before it
+accepts it. Only exit code 0 counts as yes. The gate is `auto` (on when `jev` exists), `on` or `off`. Set it in
+`$TF_STATE/jade.json`, for example `{"gate": "off"}`. Without `jev`, nothing changes.
+Under `gate=on`, `tf-cloud land`, `poll` and `verified` are refused (rc 6, before any GitHub call): cloud steps are not supported yet; set the gate to `auto` or `off`. A step counts as closed for `status DONE` only when it is `pass`, or `done` with `--merged yes` and `--verify pass`.
+
+**Self-improvement.** `tf-tune rule add` saves a short learned rule for later runs. A rule must be one of a few fixed
+forms (prefer builder or sprinter for a plan, impl or mech task, split or check briefs for those kinds, a tool is missing
+or available here; never for review or verify work, and never about `jev`, `jade` or a `tf-*` tool). It needs evidence
+(stored redacted), passes the same gate, and can be removed again. `tf-doctor probe` lists the tools, MCP servers and plugins on this machine, so the run skill
+knows what it can use. The probe never runs them.
+
+| Command | Does |
+|---|---|
+| `tf-jade available \| verify \| choice` | Asks `jev` and returns its exit code |
+| `tf-mission step ... --evidence F` | Closes a step with a raw evidence file, checked by the gate |
+| `tf-mission status DONE --evidence F` | Closes the mission the same way |
+| `$TF_STATE/jade.json` | Gate setting: `auto`, `on` or `off` |
+| `tf-tune rule add \| remove \| list` | Learned rules, with evidence |
+| `tf-doctor probe` | Tools, MCP servers and plugins on this machine |
+
+Design: [spec](docs/specs/2026-12-17-tierflow-1.8-human-steps-jade-self-improve.md), [plan](docs/plans/2026-12-17-tierflow-1.8-plan.md).
+
 ## Optional: other model providers
 
 Run `/tierflow:setup`. You do not need this with a normal Claude account.

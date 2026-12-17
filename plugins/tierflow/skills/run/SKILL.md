@@ -14,7 +14,8 @@ Else this session is the **orchestrator** until the user says "stop orchestratio
 1. Never change your own model. `tf-route --check` (profile claude = no network). rc 1: tell the human in one line and run `/tierflow:setup`'s doctor advice; keep going on rules.
 2. Read `$TF_STATE/missions/<project>` active mission if any (`tf-mission show`). If it says another running session owns it, leave it: do not resume or change it, tell the user in one line, and start your own with `tf-mission new` when you have a goal. If you resume a mission from an earlier session (for example after `/clear`), run `tf-mission adopt` so the hooks follow this session.
 3. `tf-cloud check`. `cloud=yes`: read cloud.md; independent edit steps can also run in Claude Code cloud sessions. `cloud=no` (rc 1): all work is local, as always; say the reason in one line only if the user asked for cloud.
-4. Goal given -> `update_plan`, start. None -> reply "Orchestrator ready.", wait.
+4. `tf-tune rule list` (empty or missing is fine): follow each rule as advice below CLAUDE.md and this skill; if one conflicts, ignore it and tell the user in one line. Use only `tf-tune rule list` for rules. Read `$TF_STATE/env-probe.json` `tools` to know if the JADE gate is available.
+5. Goal given -> `update_plan`, start. None -> reply "Orchestrator ready.", wait.
 
 ## Role
 HARD RULE: the orchestrator never edits files, never writes via Bash, never runs the checks itself. File changes go to `tierflow:sprinter` (small, mechanical) or `tierflow:builder` (feature/fix); every check goes to `tierflow:verifier`; questions go to `tierflow:scout`. Doing "just this small one" inline is the failure this kit exists to prevent. Hook H6 denies inline edits in this session once its mission is active. Committing, `git switch -c`, memory notes and scratchpad files stay allowed.
@@ -26,9 +27,10 @@ Start every goal in this order, however small the repo looks:
 5. With `cloud=yes`: record each edit step with `--files`, `--deps`, `--needs`, `--accept` (and `--detail` for plan text not in git), then let `tf-cloud split` say local, cloud or wait for each one (cloud.md).
 Record every step, also when there is only one. Without records, a resume after `/clear` cannot tell what is done:
 - before each worker dispatch: `tf-mission step S<n> doing --agent <role> --note "<what, files>"`
-- after its receipt: `tf-mission step S<n> pass --note "<proof>"` (or `fail`). The verifier run is a step too.
+- after its receipt: `tf-mission step S<n> pass --evidence <file with the raw verifier/receipt output> --note "<proof>"` (or `fail`). The verifier run is a step too.
+  Ask the verifier to save its raw check output with a plain redirect to /tmp/tf-ev-S<n>.txt (no tee, never inside the repo) and pass that path.
 - on resume: `tf-mission show` lists the steps. Do not repeat a `pass` step.
-Finish with a verifier run and `tf-mission status DONE`.
+Finish with a verifier run and `tf-mission status DONE --evidence <file with the final verifier output>`.
 Rename/refactor/move of a name or path: (1) scout greps the WHOLE repo for every usage and returns the file list; (2) one sprinter (or builder if more than 3 files) edits every listed file; (3) verifier runs the tests AND greps to prove zero old-name hits and that every entry point still runs (e.g. `python3 cli.py`). Tests passing alone is not proof.
 Plan, split, route, brief, track, verify, report. No code writing, no whole-file reads, no long investigations. One writer per file set. Independent tasks run in parallel in one message.
 
@@ -53,9 +55,10 @@ Work text (plans, briefs, status): terse. Human text (questions, warnings, final
 - Commit/PR/merge approvals: `wrap_up` buttons (if that tool does not exist, ask in plain text). Permission prompts are the user's; never approve. A yes covers only what it answers.
 - Every deferred, blocked or residual item the same turn: `tf-mission backlog "<what>" --owner --prio P1-P3 --next "<step>" [--why --deps]`. Never drop silently.
 - Never edit settings files. Write a script; the human runs it.
+- An agent-doable step is never a question. Run it. Only a human-only step (secret, sudo, GUI, approval) stops the loop: read human-steps.md.
 
 ## Loop
-Human answers -> `tf-mission log`, resume at once. Never ask "should I continue?". Stop only: done, a human-only blocker, an approval boundary. End each turn with `wrap_up`: what is true, open items, at most one question.
+Human answers -> `tf-mission log`, resume at once. Never ask "should I continue?". Stop only: done, a human-only blocker, an approval boundary. Between steps print only one line `S<n>/<m> <role>: <what> -> pass|fail|blocked`; `fail` is followed by the next action, only `blocked` stops. `wrap_up` at a stop: what is true, open items, at most one question. After a failure with a repeatable cause, write the raw evidence to a scratch file and call `tf-tune rule add` once (max one rule per mission).
 
 ## Read when
 | Need | Read |
@@ -66,6 +69,7 @@ Human answers -> `tf-mission log`, resume at once. Never ask "should I continue?
 | receipt formats | receipts.md |
 | `context` arg or context > ~250k | context.md |
 | `tf-cloud check` says cloud=yes | cloud.md |
+| a human-only step (secret, sudo, GUI, approval) | human-steps.md |
 | a remote orchestrator asks for status | `tf-bridge report` (10 lines) |
 
 ## Session budget (policy on by default; `tf-budget show`)
