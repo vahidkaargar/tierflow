@@ -36,7 +36,7 @@ Trim the Reply options that do not apply. When no output is needed in Claude Cod
 
 ## Mission link
 - Before the stop: `tf-mission step S<n> blocked --agent human --note "<what the human does>"`.
-- After the reply: `tf-mission log "human step S<n> <ok|fail|skip>"` and `tf-mission step S<n> pass --evidence <file with the raw reply or output> --note "<what>"` or `fail`. Then the loop resumes in the same turn.
+- After the reply: `tf-mission log "human step S<n> <ok|fail|skip>"` and `tf-mission step S<n> pass --evidence <file with the raw reply or output> --note "<what>"` or `fail`. Then the loop resumes in the same turn. Ask the verifier to save its raw check output with a plain redirect to /tmp/tf-ev-S<n>.txt (no tee, never inside the repo) and pass that path.
 - Last turn: one `Done` line, what is now true, any leftover.
 
 ## Anti-patterns

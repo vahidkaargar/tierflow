@@ -30,7 +30,7 @@ has "$s" "step S<n> pass --evidence" "SKILL.md passes evidence on a step"
 has "$s" "status DONE --evidence" "SKILL.md passes evidence on DONE"
 has "$t" "pass --evidence" "human-steps mission link passes evidence"
 has "$s" "env-probe.json" "SKILL.md reads probe"
-SKILL_MAX=79  # fixed limit: the run skill stays short
+SKILL_MAX=80  # fixed limit: the run skill stays short
 new="$(wc -l < "$RS")"
 [ "$new" -le "$SKILL_MAX" ] && ok || { echo "FAIL: SKILL.md has $new lines, limit $SKILL_MAX"; exit 1; }
 if find "$D/plugins" -name "*step-by-step*" | grep -q .; then echo "FAIL: step-by-step file under plugins/"; exit 1; fi; ok

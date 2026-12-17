@@ -240,6 +240,9 @@ rc=0; STUB_RC=0 GM status DONE --evidence "$J2/ev.txt" --project "$GP" >/dev/nul
 eq "$rc" "6" "DONE with a done step not merged: rc 6"
 GM step S2 done --merged yes --project "$GP" >/dev/null
 rc=0; STUB_RC=0 GM status DONE --evidence "$J2/ev.txt" --project "$GP" >/dev/null || rc=$?
+eq "$rc" "6" "DONE with merged done, no verify: rc 6"
+GM step S2 done --merged yes --verify pass --project "$GP" >/dev/null
+rc=0; STUB_RC=0 GM status DONE --evidence "$J2/ev.txt" --project "$GP" >/dev/null || rc=$?
 eq "$rc" "0" "DONE with pass + merged done: rc 0"
 gjade auto; gnew; GM step S1 doing --project "$GP" >/dev/null
 rc=0; GM status DONE --project "$GP" >/dev/null || rc=$?; eq "$rc" "0" "auto, no evidence: DONE keeps 1.7 behaviour"
@@ -295,6 +298,57 @@ d=os.path.dirname(sys.argv[1]); f=open(os.path.join(d,".lock"),"a"); fcntl.flock
 holdpid=$!; sleep 1
 rc=0; out="$(TF_LOCK_WAIT=1 GM backlog "x" --owner o --prio P1 --next n --project "$GP")" || rc=$?
 eq "$rc" "6" "held lock: rc 6"; has "$out" "busy" "held lock: busy message"; wait $holdpid || true
+# phase 2 reopens the same mission file: a new mission made during the gate is not touched
+gnew; old="$GMP"; oldp="$GP"; gjade auto
+rm -f "$J2_MARK.slow"
+rm -f "$J2/slow.rc"; ( set +e; TF_JADE_CMD="$J2/slow.sh" GM status DONE --evidence "$J2/ev.txt" --project "$GP" >"$J2/slow.out" 2>&1; echo $? >"$J2/slow.rc" ) &
+slowpid=$!; waitslow
+newp="$(python3 -I "$JM" new newgoal --project "$GP")"
+wait $slowpid || true
+eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["status"])' "$newp")" "IN_PROGRESS" "new mission during DONE gate: not DONE"
+eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["status"])' "$old")" "DONE" "new mission during DONE gate: old mission handled by its own file"
+# the mission file is gone while the gate runs: rc 6, nothing written
+gnew; rm -f "$J2_MARK.slow"
+rm -f "$J2/slow.rc"; ( set +e; TF_JADE_CMD="$J2/slow.sh" GM status DONE --evidence "$J2/ev.txt" --project "$GP" >"$J2/slow.out" 2>&1; echo $? >"$J2/slow.rc" ) &
+slowpid=$!; waitslow
+rm -f "$GMP"; wait $slowpid || true
+eq "$(cat "$J2/slow.rc")" "6" "mission gone during gate: rc 6"; [ ! -e "$GMP" ] && ok || { echo "FAIL: file rewritten"; exit 1; }
+# a step is closed only when pass, or done+merged+verify pass
+gnew
+GM step S1 done --merged yes --verify fail --project "$GP" >/dev/null
+rc=0; out="$(STUB_RC=0 GM status DONE --evidence "$J2/ev.txt" --project "$GP")" || rc=$?
+eq "$rc" "6" "done merged verify=fail: DONE refused"; has "$out" "open: S1" "done merged verify=fail: S1 open"
+GM step S1 done --merged yes --verify pass --project "$GP" >/dev/null
+rc=0; out="$(STUB_RC=0 GM status DONE --evidence "$J2/ev.txt" --project "$GP")" || rc=$?
+eq "$rc" "0" "done merged verify=pass: DONE ok"
+# tf-cloud under gate=on: land, poll, verified refused before any GitHub call
+CLB="$J2/clbin"; mkdir -p "$CLB"; printf '#!/bin/sh\ntouch "%s/gh.called"\nexit 1\n' "$J2" > "$CLB/gh"; chmod +x "$CLB/gh"
+gnew; gjade on
+for sub in "land S1" "poll" "verified S1"; do
+  rc=0; out="$(PATH="$CLB:$PATH" python3 -I "$D/plugins/tierflow/bin/tf-cloud" $sub --project "$GP" 2>&1)" || rc=$?
+  eq "$rc" "6" "gate on: tf-cloud $sub rc 6"; has "$out" "JADE gate is on: cloud steps are not supported yet; set gate to auto or off" "gate on: tf-cloud $sub message"
+done
+[ ! -e "$J2/gh.called" ] && ok || { echo "FAIL: gh called under gate on"; exit 1; }
+gjade auto
+rc=0; out="$(PATH="$CLB:$PATH" python3 -I "$D/plugins/tierflow/bin/tf-cloud" poll --project "$GP" 2>&1)" || rc=$?
+case "$out" in *"JADE gate is on"*) echo "FAIL: refusal under auto"; exit 1;; *) ok;; esac
+# hook: session start skips the mission write while the lock is held
+gnew; gjade auto
+python3 -I - "$GMP" <<"HKEOF"
+import json,sys
+p=sys.argv[1]; m=json.load(open(p)); m["session"]="sess-hook"; m["pid"]=1; json.dump(m,open(p,"w"))
+HKEOF
+( python3 -I -c 'import fcntl,os,sys,time
+d=os.path.dirname(sys.argv[1]); f=open(os.path.join(d,".lock"),"a"); fcntl.flock(f,fcntl.LOCK_EX); time.sleep(5)' "$GMP" ) &
+holdpid=$!; sleep 1
+t0=$(date +%s)
+echo '{"session_id":"sess-hook"}' | CLAUDE_PID=4242 python3 -I "$D/plugins/tierflow/hooks/tf-hook.py" session-start >/dev/null 2>&1 || true
+t1=$(date +%s)
+eq "$(gget 'm["pid"]')" "1" "hook: busy lock, mission not written"
+[ $((t1-t0)) -le 4 ] && ok || { echo "FAIL: hook blocked $((t1-t0)) s"; exit 1; }
+wait $holdpid || true
+echo '{"session_id":"sess-hook"}' | CLAUDE_PID=4242 python3 -I "$D/plugins/tierflow/hooks/tf-hook.py" session-start >/dev/null 2>&1 || true
+eq "$(gget 'm["pid"]')" "4242" "hook: free lock, pid written"
 gjade auto
 
 export TF_STATE="$J2_OLD_STATE"; [ -n "$J2_OLD_CMD" ] && export TF_JADE_CMD="$J2_OLD_CMD" || unset TF_JADE_CMD

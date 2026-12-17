@@ -17,11 +17,13 @@ resumed session does not look closed to tf-mission, and every 6 hours it starts 
 tuning pass (tf-metrics ingest-watch, tf-tune tick --quiet) that returns at once.
 Any error exits 0: a hook never breaks a session.
 """
+import fcntl
 import hashlib
 import json
 import os
 import re
 import sys
+import time
 from datetime import datetime
 
 STATE = os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
@@ -458,11 +460,28 @@ def session_start(inp, m):
                 continue
             if mission.get("status") not in ("IN_PROGRESS", "BLOCKED"):
                 continue
-            mission["pid"] = int(pid)
-            with open(path + ".tmp", "w", encoding="utf-8") as fh:
-                json.dump(mission, fh, indent=2, ensure_ascii=False)
-            os.replace(path + ".tmp", path)
-            os.utime(path, (age.st_atime, age.st_mtime))  # resuming must not restart the 6-hour lock
+            with open(os.path.join(os.path.dirname(path), ".lock"), "a") as lk:
+                end = time.monotonic() + 2.0  # same lock as tf-mission; never block the 5 s hook
+                while True:
+                    try:
+                        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except OSError:
+                        if time.monotonic() >= end:
+                            lk = None
+                            break
+                        time.sleep(0.05)
+                if lk is None:
+                    continue  # busy: skip the write
+                with open(path, encoding="utf-8") as fh:  # read again under the lock
+                    mission = json.load(fh)
+                if not isinstance(mission, dict) or mission.get("session") != sid or mission.get("status") not in ("IN_PROGRESS", "BLOCKED"):
+                    continue
+                mission["pid"] = int(pid)
+                with open(path + ".tmp", "w", encoding="utf-8") as fh:
+                    json.dump(mission, fh, indent=2, ensure_ascii=False)
+                os.replace(path + ".tmp", path)
+                os.utime(path, (age.st_atime, age.st_mtime))  # resuming must not restart the 6-hour lock
         except (OSError, ValueError):
             continue
     return None

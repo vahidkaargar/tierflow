@@ -29,7 +29,8 @@ JADE gate: `step <id> pass`, `step <id> done` and `status DONE` may carry --evid
 tf-jade verify runs: accept goes on (note jade=accept); abstain or reject records the step as fail (DONE stays
 IN_PROGRESS) and exits 4, and so does error (any tf-jade rc but 0,3,4,5,6; the raw rc is in the log line); unavailable goes on (note jade=unavailable) unless the gate is on (then refused, rc 4); invalid changes nothing and exits 6.
 Every call adds one log line and one ledger row (src=jade), never the claim or the evidence text.
-Exit: 0 ok, 2 no mission this session may use, 4 refused by the JADE gate, 6 bad input.
+Exit: 0 ok, 2 no mission this session may use, 4 refused by the JADE gate, 6 bad input, or busy (the lock is held, or the
+mission changed during the gate call): retry.
 """
 import argparse
 import contextlib
@@ -341,8 +342,9 @@ def locked(project):
 
 
 def unmerged(m):
-    """Steps that are not pass (or done with merged=yes)."""
-    return [k for k, v in m["steps"].items() if not (v.get("state") == "pass" or (v.get("state") == "done" and v.get("merged") == "yes"))]
+    """Steps that are not closed: closed = pass, or done with merged=yes and verify=pass."""
+    return [k for k, v in m["steps"].items() if not (v.get("state") == "pass" or (
+        v.get("state") == "done" and v.get("merged") == "yes" and v.get("verify") == "pass"))]
 
 
 def need(project, allowed, status="IN_PROGRESS"):
@@ -424,8 +426,9 @@ def main(argv):
         return 6
 
 
-def prepare(a):
-    """The mission this call may change (exit 2 when none), with the owner fields refreshed."""
+def prepare(a, pin=None):
+    """The mission this call may change (exit 2 when none), with the owner fields refreshed.
+    pin = (path, mission id) from the first phase: the same file must still be there with the same id (else exit 6)."""
     allowed, status = writable, "IN_PROGRESS"
     if a.cmd == "adopt":
         allowed = adoptable
@@ -433,6 +436,12 @@ def prepare(a):
         blocked = missions(a.project, "BLOCKED")
         if any(adoptable(x) for _, x in blocked) or (blocked and not missions(a.project)):
             allowed, status = adoptable, "BLOCKED"  # reopening resumes it, so the same rule as adopt
+    if pin:
+        base = allowed
+        allowed = lambda x: base(x) and x.get("id") == pin[1]  # noqa: E731
+        if not any(p == pin[0] and allowed(x) for p, x in missions(a.project, status)):
+            print("tf-mission: the mission changed while the JADE gate ran; nothing written, run it again", file=sys.stderr)
+            sys.exit(6)
     path, m = need(a.project, allowed, status)
     if status == "BLOCKED" and session_id():  # a person reopening it in a terminal leaves the owner as is
         m.update(owner())
@@ -450,6 +459,7 @@ def mutate(a):
     gated = (a.cmd == "step" and a.state in ("pass", "done")) or (a.cmd == "status" and a.value == "DONE")
     with locked(a.project):
         path, m = prepare(a)
+        pin = (path, m.get("id"))
         if a.cmd == "step":
             done = a.state in ("pass", "done")
             if done and a.accept is not None and gate_mode() != "off" and (a.evidence or gate_mode() == "on"):
@@ -472,7 +482,7 @@ def mutate(a):
         snap = (m["steps"].get(a.id, {}).get("state"), m["steps"].get(a.id, {}).get("accept")) if a.cmd == "step" else None
     word, text = gate_run(plan)
     with locked(a.project):
-        path, m = prepare(a)
+        path, m = prepare(a, pin)
         if a.cmd == "step":
             st = m["steps"].get(a.id, {})
             if (st.get("state"), st.get("accept")) != snap:

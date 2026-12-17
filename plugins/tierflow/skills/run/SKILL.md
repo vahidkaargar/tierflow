@@ -28,6 +28,7 @@ Start every goal in this order, however small the repo looks:
 Record every step, also when there is only one. Without records, a resume after `/clear` cannot tell what is done:
 - before each worker dispatch: `tf-mission step S<n> doing --agent <role> --note "<what, files>"`
 - after its receipt: `tf-mission step S<n> pass --evidence <file with the raw verifier/receipt output> --note "<proof>"` (or `fail`). The verifier run is a step too.
+  Ask the verifier to save its raw check output with a plain redirect to /tmp/tf-ev-S<n>.txt (no tee, never inside the repo) and pass that path.
 - on resume: `tf-mission show` lists the steps. Do not repeat a `pass` step.
 Finish with a verifier run and `tf-mission status DONE --evidence <file with the final verifier output>`.
 Rename/refactor/move of a name or path: (1) scout greps the WHOLE repo for every usage and returns the file list; (2) one sprinter (or builder if more than 3 files) edits every listed file; (3) verifier runs the tests AND greps to prove zero old-name hits and that every entry point still runs (e.g. `python3 cli.py`). Tests passing alone is not proof.

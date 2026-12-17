@@ -256,7 +256,7 @@ Design: [spec](docs/specs/2026-12-15-tierflow-1.7-placement-and-self-tuning.md),
 **JADE gate.** If the `jev` decision tool is installed, `tf-mission` can check a "done" claim against raw evidence before it
 accepts it. Only exit code 0 counts as yes. The gate is `auto` (on when `jev` exists), `on` or `off`. Set it in
 `$TF_STATE/jade.json`, for example `{"gate": "off"}`. Without `jev`, nothing changes.
-`gate=on` does not support cloud steps yet (`tf-cloud` land/poll/verified are not gated).
+Under `gate=on`, `tf-cloud land`, `poll` and `verified` are refused (rc 6, before any GitHub call): cloud steps are not supported yet; set the gate to `auto` or `off`. A step counts as closed for `status DONE` only when it is `pass`, or `done` with `--merged yes` and `--verify pass`.
 
 **Self-improvement.** `tf-tune rule add` saves a short learned rule for later runs. A rule must be one of a few fixed
 forms (prefer builder or sprinter for a plan, impl or mech task, split or check briefs for those kinds, a tool is missing
