@@ -255,6 +255,15 @@ D6='{"session_id":"sG","cwd":"/x","hook_event_name":"UserPromptSubmit","prompt":
 has "$(jf "$(W3H user-prompt "$D6")" 'm["hookSpecificOutput"]["additionalContext"]')" "tf-watchd is down" "F6 failStreak 3 is down"
 printf '{"ts":1,"pid":1,"interval":60,"fails":1,"failStreak":2}' > "$WK/heartbeat"; rm -rf "$WK/cursors"
 eq "$(W3H user-prompt "$D6")" "" "F6 failStreak 2 is still up"
+# 17b. F6 gap: taskFails >= 3 shows a short warning (not "down") while the heartbeat is fresh
+rm -rf "$WK/cursors"
+printf '{"ts":%s,"pid":1,"interval":60,"fails":0,"failStreak":0,"taskFails":{"t1":3}}' "$(nowts)" > "$WK/heartbeat"
+o="$(jf "$(W3H user-prompt "$D6")" 'm["hookSpecificOutput"]["additionalContext"]')"
+has "$o" "watch: task scan failing" "taskFails 3 warns"
+case "$o" in *down*) echo "FAIL: taskFails line says down: $o"; exit 1;; *) ok;; esac
+eq "$(W3H user-prompt "$D6")" "" "taskFails warning repeats not at once"
+printf '{"ts":%s,"pid":1,"interval":60,"fails":0,"failStreak":0,"taskFails":{"t1":2}}' "$(nowts)" > "$WK/heartbeat"; rm -rf "$WK/cursors"
+eq "$(W3H user-prompt "$D6")" "" "taskFails 2 is silent"
 rm -f "$WK/installed" "$WK/heartbeat"
 
 # 15. existing events unchanged: pre-tool still denies settings edits

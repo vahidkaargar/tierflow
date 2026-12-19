@@ -141,7 +141,7 @@ chk("sd_notify WATCHDOG", "WATCHDOG=1" in msgs, True)
 hb = os.path.join(w.WATCH, "heartbeat")
 h1 = json.load(open(hb))
 chk("heartbeat pid", h1["pid"], p.pid)
-chk("heartbeat fields", sorted(h1) == sorted(["ts", "pid", "ver", "interval", "tasks", "loopMs", "fails", "failStreak", "modules"]), True)
+chk("heartbeat fields", sorted(h1) == sorted(["ts", "pid", "ver", "interval", "tasks", "loopMs", "fails", "failStreak", "taskFails", "modules"]), True)
 chk("heartbeat mode 0600", oct(os.stat(hb).st_mode & 0o777), "0o600")
 time.sleep(2.5)
 h2 = json.load(open(hb))
@@ -758,6 +758,18 @@ def f1():
         chk("F1 no stamp: leader killed", waitgone(L3.pid), True)
         chk("F1 no stamp: member not signalled", alive(M3), True)
         os.kill(M3, 9)
+        # E: task file written before the upgrade (no atReal, nothing but the old killed fields), leader gone:
+        # closes without signalling any group member
+        L4 = bg(["sh", "-c", "trap '' TERM; sleep 300 & wait"]); time.sleep(0.4)
+        M4 = kids(L4.pid)[0]
+        pg4 = L4.pid
+        os.kill(L4.pid, 9); waitgone(L4.pid)
+        mk("fe", source="run", sid="s1", cmd0="sh", pid=L4.pid, pgid=pg4, pidStart="1", safeKill=True,
+           state="kill_pending", killed={"at": 1, "sig": "TERM", "rule": "R5", "noticed": False})
+        w.kill_step(time.time() + 5)
+        chk("F1 pre-upgrade: leader gone, task closed", ld("fe")["state"], "killed")
+        chk("F1 pre-upgrade: orphaned member not signalled", alive(M4), True)
+        os.kill(M4, 9)
         chk("F1 killpg never used", calls, [])
     finally:
         os.killpg = real_killpg
@@ -885,6 +897,68 @@ def f6():
     chk("F9 check names the module", "advise" in buf.getvalue(), True)
     os.close(fd); del os.environ["TF_WATCH_CHECK_UNIT"]; del os.environ["NOTIFY_SOCKET"]
 guard("F6", f6)
+
+# ---- F6b: a task whose scan raises every loop is counted per task (no restart loop, check turns red)
+def f6b():
+    sp = os.path.join(W2, "notify6b.sock")
+    if os.path.exists(sp): os.unlink(sp)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); s.bind(sp); s.settimeout(0.3)
+    os.environ["NOTIFY_SOCKET"] = sp
+    def pings():
+        n = 0
+        while True:
+            try:
+                if s.recv(256) == b"WATCHDOG=1": n += 1
+            except socket.timeout:
+                return n
+    mk("tbad", source="run", sid="s6b", cmd0="x", pid=801, pgid=801, pidStart="1", startedAt=1, lastOutput=1)
+    mk("tok", source="run", sid="s6b", cmd0="x", startedAt=2, lastOutput=2)
+    real = w.proc_info
+    def pi(t):
+        if t["id"] == "tbad": raise RuntimeError("bad task")
+        return real(t)
+    w.proc_info = pi
+    d = w.Daemon()
+    hb = lambda: json.load(open(os.path.join(w.WATCH, "heartbeat")))
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            d.once(); h1 = hb()
+            chk("F6b taskFails after 1 loop", h1.get("taskFails"), {"tbad": 1})
+            chk("F6b section fails stay 0", (h1.get("fails"), h1.get("failStreak")), (0, 0))
+            pings()
+            d.once(); d.once(); h3 = hb()
+            chk("F6b taskFails after 3 loops", h3.get("taskFails"), {"tbad": 3})
+            chk("F6b watchdog still pings", pings(), 2)
+            open(w.INSTALLED, "w").close()
+            os.environ["TF_WATCH_CHECK_UNIT"] = "skip"
+            fd = w.acquire_daemon_lock()
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = w.cmd_check(None)
+            chk("F6b check rc 4", rc, 4)
+            chk("F6b check names task and loops", "task tbad scan failing 3 loops" in buf.getvalue(), True)
+            json.dump(dict(h3, taskFails={"tbad": 2}), open(w.HEARTBEAT, "w"))
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = w.cmd_check(None)
+            chk("F6b check rc 0 at 2 loops", rc, 0)
+            os.close(fd); del os.environ["TF_WATCH_CHECK_UNIT"]
+        w.proc_info = real
+        with contextlib.redirect_stderr(io.StringIO()):
+            d.once()
+        chk("F6b recovery clears taskFails", hb().get("taskFails"), {})
+        # cap at 20 entries
+        w.proc_info = lambda t: (_ for _ in ()).throw(RuntimeError("all bad"))
+        for i in range(25):
+            mk("c%02d" % i, source="run", sid="s6b", cmd0="x", pid=802, pgid=802, pidStart="1", startedAt=1, lastOutput=1)
+        with contextlib.redirect_stderr(io.StringIO()):
+            d.once()
+        chk("F6b taskFails capped at 20", len(hb().get("taskFails")), 20)
+    finally:
+        w.proc_info = real
+        del os.environ["NOTIFY_SOCKET"]
+        for x in w.list_tasks(): os.unlink(w.task_path(x["id"]))
+guard("F6b", f6b)
 
 # ---- F7: one bad task does not drop the others; notices are retried
 def f7():

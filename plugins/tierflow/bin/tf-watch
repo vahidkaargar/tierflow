@@ -550,11 +550,93 @@ def build_ctx(tasks, now_=None):
     return {"live_sids": live, "sessions_ok": ok, "procs": list_procs(now_) if need else []}
 
 
-def orphan_reason(p, live, sessions_ok, now_):
-    """R11 (pure, static part): why this CLAUDECODE=1 process looks left over, or None."""
+def _ppid_table():
+    """{pid: (ppid, lowercase name)} for every process (not only CLAUDECODE=1 ones); {} when unknown."""
+    out = {}
+    tbl = _fake_table()
+    if tbl is not None:
+        for k, e in tbl.items():
+            if isinstance(e, dict) and str(k).isdigit() and isinstance(e.get("ppid"), int):
+                nm = e.get("name") or os.path.basename((e.get("args") or "").split(" ")[0])
+                out[int(k)] = (e["ppid"], str(nm).lower())
+        return out
+    if _LINUX:
+        try:
+            names = os.listdir("/proc")
+        except OSError:
+            return out
+        for nm in names:
+            f = _linux_stat(int(nm)) if nm.isdigit() else None
+            if not f or len(f) < 20:
+                continue
+            try:
+                with open("/proc/%s/comm" % nm, encoding="utf-8", errors="replace") as fh:
+                    comm = fh.read().strip()
+            except OSError:
+                comm = ""
+            out[int(nm)] = (int(f[1]), comm.lower())
+        return out
+    for line in _ps(["-A", "-ww", "-o", "pid=,ppid=,comm="]).splitlines():
+        r = line.split(None, 2)
+        if len(r) == 3 and r[0].isdigit() and r[1].isdigit():
+            out[int(r[0])] = (int(r[1]), os.path.basename(r[2]).lower())
+    return out
+
+
+def _session_pids():
+    """Pids named by the live Claude Code session files (best effort, never raises)."""
+    d = sessions_dir()
+    out = set()
+    try:
+        for nm in os.listdir(d) if d and os.path.isdir(d) else []:
+            if not nm.endswith(".json"):
+                continue
+            try:
+                with open(os.path.join(d, nm), encoding="utf-8") as f:
+                    pid = json.load(f).get("pid")
+            except (OSError, ValueError, AttributeError):
+                pid = None
+            if pid is None and nm[:-5].isdigit():
+                pid = int(nm[:-5])
+            if isinstance(pid, int) and not isinstance(pid, bool) and pid > 1 and pid_exists(pid):
+                out.add(pid)
+    except OSError:
+        pass
+    return out
+
+
+def make_under_claude():
+    """Callable p -> True when a live Claude Code session process is among p's first 6 ancestors (stop at pid 1).
+    The process table is read once, on first use."""
+    cache = {}
+
+    def under(p):
+        if "t" not in cache:
+            cache["t"], cache["live"] = _ppid_table(), _session_pids()
+        cur = p.get("ppid")
+        for _ in range(6):
+            if not isinstance(cur, int) or cur <= 1:
+                return False
+            if cur in cache["live"]:
+                return True
+            ent = cache["t"].get(cur)
+            if ent is None:
+                return False
+            if "claude" in ent[1]:
+                return True
+            cur = ent[0]
+        return False
+    return under
+
+
+def orphan_reason(p, live, sessions_ok, now_, under_claude=None):
+    """R11 (pure, static part): why this CLAUDECODE=1 process looks left over, or None. under_claude(p) is true when
+    a live Claude Code session process is an ancestor: such a process is never an orphan, whatever its name or sid."""
     if now_ - (p.get("start_ts") or now_) <= 7200:
         return None
     if "claude" in (p.get("parent") or "").lower():  # still parented by a Claude Code process: never an orphan
+        return None
+    if under_claude is not None and under_claude(p):
         return None
     if sessions_ok and p.get("sid") and p["sid"] not in live:
         return "session gone"
@@ -581,8 +663,9 @@ def orphan_scan(now_=None, procs=None, save=True):
     except (OSError, ValueError):
         prev = {}
     cur, out = {}, []
+    under = make_under_claude()
     for p in procs:
-        why = orphan_reason(p, live, ok, now_)
+        why = orphan_reason(p, live, ok, now_, under)
         if not why:
             continue
         old = prev.get(str(p["pid"]))
@@ -733,11 +816,12 @@ def owes_notice(t, new):
     return new in TERMINAL or new == "stuck"
 
 
-def scan_once(now_=None, hold=None):
+def scan_once(now_=None, hold=None, failed=None):
     """One pass over stored, non-terminal tasks. Saves tracking + new state; returns the transitions:
     [{id, old, new, reason, kill, confidence, task}]. No signals sent, no notices written (daemon does that).
     A transition that owes a notice is saved with pendingNotice, which the daemon clears once the notice is written.
-    One task that cannot be scanned is logged and skipped; it never drops the others."""
+    One task that cannot be scanned is logged and skipped; it never drops the others. failed (optional list) gets
+    the ids of the tasks whose scan raised."""
     if now_ is None:
         now_ = now()
     out = []
@@ -748,6 +832,8 @@ def scan_once(now_=None, hold=None):
             tr = _scan_task(t, now_, hold, ctx)
         except Exception as e:  # noqa: BLE001
             print("tf-watchd: scan of task %s failed: %s: %s" % (t.get("id"), type(e).__name__, e), file=sys.stderr)
+            if failed is not None:
+                failed.append(str(t.get("id")))
             continue
         if tr is not None:
             out.append(tr)
@@ -1316,6 +1402,7 @@ def cmd_done(a):
 # ---- daemon: modules, process helpers, safe stops ----
 
 GRACE = 10                 # seconds between SIGTERM and SIGKILL
+TASK_FAIL_MAX = 3          # loops in a row in which one task scan raised: check fails (the watchdog still pings)
 FAIL_STREAK_MAX = 3        # loops in a row with a failed section: no watchdog ping, check fails
 ACTION_CAP = 50            # signals sent per day
 TRIAGE_TIMEOUT = 25        # seconds for one tf-watch-triage call (R8)
@@ -2039,6 +2126,7 @@ class Daemon:
         self.ver = _version()
         self.fails = 0        # sections that raised in the current loop
         self.fail_streak = 0  # consecutive loops with at least one failed section
+        self.task_fails = {}  # task id -> consecutive loops whose scan of that task raised
 
     def section(self, fn, *a):
         try:
@@ -2326,7 +2414,10 @@ class Daemon:
                 return True
             del self.conf[tid]
             return False
-        trs = self.section(scan_once, now_, hold) or []
+        bad = []
+        trs = self.section(scan_once, now_, hold, bad) or []
+        # a task whose scan raises every loop is not a failed section (no restart loop) but check must see it
+        self.task_fails = {i: self.task_fails.get(i, 0) + 1 for i in bad}
         self.conf = {k: v for k, v in self.conf.items() if k in seen}
         self.section(self.triage, now_)
         self.section(self.notify, trs, now_)
@@ -2350,6 +2441,7 @@ class Daemon:
         self.fail_streak = self.fail_streak + 1 if self.fails else 0
         hb = {"ts": now_, "pid": os.getpid(), "ver": self.ver, "interval": self.interval, "tasks": len(tasks),
               "loopMs": int((time.monotonic() - t_start) * 1000), "fails": self.fails, "failStreak": self.fail_streak,
+              "taskFails": dict(sorted(self.task_fails.items(), key=lambda kv: (-kv[1], kv[0]))[:20]),
               "modules": mods}
         self.section(write_json_atomic, HEARTBEAT, hb)
         if self.fail_streak < FAIL_STREAK_MAX:  # a daemon that keeps failing stops pinging: systemd restarts it
@@ -2488,6 +2580,11 @@ def cmd_check(a):
         streak = hb.get("failStreak")
         if isinstance(streak, int) and not isinstance(streak, bool) and streak >= FAIL_STREAK_MAX:
             problems.append("daemon sections failing for %d loops in a row" % streak)
+        tf_ = hb.get("taskFails")
+        if isinstance(tf_, dict):
+            for k_, v_ in sorted(tf_.items(), key=lambda kv: str(kv[0])):
+                if isinstance(v_, int) and not isinstance(v_, bool) and v_ >= TASK_FAIL_MAX:
+                    problems.append("task %s scan failing %d loops" % (re.sub(r"[^\w.@:-]", "?", str(k_))[:64], v_))
         mods = hb.get("modules")
         if isinstance(mods, dict):
             for k_, v_ in sorted(mods.items()):

@@ -553,6 +553,17 @@ def hb_state():
     return "fresh" if time.time() - st.st_mtime <= 3 * min(max(iv, 5), 3600) else "stale"
 
 
+def task_scan_failing():
+    """True when the daemon reports a task whose scan has raised for 3 loops in a row (heartbeat taskFails)."""
+    try:
+        with open(os.path.join(WATCH, "heartbeat"), encoding="utf-8") as f:
+            tf = json.loads(f.read(8192)).get("taskFails")
+        return isinstance(tf, dict) and any(isinstance(v, int) and not isinstance(v, bool) and v >= 3
+                                            for v in tf.values())
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
 def _sig(path):
     try:
         st = os.stat(path)
@@ -738,6 +749,16 @@ def watch_hook(inp, event, emit=None):
         if due:
             commits.append(lambda: _put(stamp, "1"))
             line = "tf-watchd is down: tf-watch check"
+    elif line is None and os.path.exists(os.path.join(WATCH, "installed")) and hb_state() == "fresh" \
+            and task_scan_failing():
+        stamp = os.path.join(cdir, sid + ".taskfail")
+        try:
+            due = time.time() - os.stat(stamp).st_mtime >= DOWN_EVERY
+        except OSError:
+            due = True
+        if due:
+            commits.append(lambda: _put(stamp, "1"))
+            line = "watch: task scan failing (tf-watch check)"
     out = {"hookSpecificOutput": {"hookEventName": event, "additionalContext": line}} if line is not None else None
     if out is not None and emit is not None:
         emit(out)

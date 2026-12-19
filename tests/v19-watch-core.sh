@@ -398,6 +398,29 @@ chk("R11 session gone", w.orphan_reason(P(ppid=50, parent="bash", sid="S-dead"),
 chk("R11 sessions unknown: no gone verdict", w.orphan_reason(P(ppid=50, parent="bash", sid="S-dead"), set(), False, NOW), None)
 chk("R11 mcp server reparented: spared", w.orphan_reason(P(args="node mcp-x.js"), {"S-live"}, True, NOW), None)
 chk("R11 mcp server, session gone", w.orphan_reason(P(args="node mcp-x.js", sid="S-dead"), {"S-live"}, True, NOW), "session gone")
+UC = lambda yes: (lambda p: yes)
+chk("R11 claude ancestor: reparented flag ignored", w.orphan_reason(P(), {"S-live"}, True, NOW, UC(True)), None)
+chk("R11 claude ancestor beats session gone", w.orphan_reason(P(ppid=50, parent="bash", sid="S-dead"), {"S-live"}, True, NOW, UC(True)), None)
+chk("R11 claude ancestor beats mcp name", w.orphan_reason(P(args="node mcp-x.js", sid="S-dead", ppid=50, parent="bash"), {"S-live"}, True, NOW, UC(True)), None)
+chk("R11 no claude ancestor: unchanged", w.orphan_reason(P(), {"S-live"}, True, NOW, UC(False)), "reparented")
+AT = os.path.join(os.environ.get("TMPDIR", "/tmp"), "anc-%d.json" % os.getpid())
+json.dump({"10": {"alive": True, "ppid": 1, "name": "claude"}, "11": {"alive": True, "ppid": 10, "name": "zsh"},
+           "12": {"alive": True, "ppid": 11, "name": "bash"}, "13": {"alive": True, "ppid": 12, "name": "node"},
+           "20": {"alive": True, "ppid": 1, "name": "sshd"}, "21": {"alive": True, "ppid": 20, "name": "bash"}}, open(AT, "w"))
+OLDP = os.environ.get("TF_WATCH_PROC")
+os.environ["TF_WATCH_PROC"] = AT
+u = w.make_under_claude()
+chk("R11 chain: grandchild of claude", u({"ppid": 13}), True)
+chk("R11 chain: direct", u({"ppid": 10}), True)
+chk("R11 chain: no claude above", u({"ppid": 21}), False)
+chk("R11 chain: parent gone", u({"ppid": 999}), False)
+chk("R11 chain: ppid 1", u({"ppid": 1}), False)
+json.dump({str(100 + i): {"alive": True, "ppid": 101 + i, "name": "bash"} for i in range(8)} | {"108": {"alive": True, "ppid": 1, "name": "claude"}}, open(AT, "w"))
+chk("R11 chain: claude beyond 6 ancestors ignored", w.make_under_claude()({"ppid": 102}), False)
+chk("R11 chain: claude at 6th ancestor", w.make_under_claude()({"ppid": 103}), True)
+os.unlink(AT)
+if OLDP is None: del os.environ["TF_WATCH_PROC"]
+else: os.environ["TF_WATCH_PROC"] = OLDP
 # R11 scan: three idle scans => ORPHAN; tracker file; never signals
 os.environ["TF_WATCH_SESSIONS_DIR"] = sd
 tbl = {"111": {"alive": True},
