@@ -74,6 +74,10 @@ def alerts():
     except OSError:
         return []
 def alive(pid):
+    if not os.path.isdir("/proc/self"):  # macOS: no /proc, ask ps for the state letter
+        r = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+        st = r.stdout.strip()
+        return bool(st) and st[0] not in "ZX"
     try:
         with open("/proc/%d/stat" % pid) as f:
             s = f.read()
@@ -320,6 +324,13 @@ base = time.time() + 10000
 runt([base + 60 * i for i in range(3)])
 chk("not before 3 idle scans", alive(pid), True)
 runt([base + 180 + 60 * i for i in range(3)])
+if sys.platform == "darwin":
+    # macOS hides the environment of Apple platform binaries (sleep): "env not readable" -> never reap (fail safe)
+    chk("macOS unreadable env: orphan not reaped", alive(pid), True)
+    chk("macOS unreadable env: no action rows", rows(os.path.join(w.WATCH, "actions.jsonl")), [])
+    os.kill(pid, 9)
+    fin()
+    sys.exit(0)
 chk("orphan of a gone session stopped", waitgone(pid), True)
 acts = rows(os.path.join(w.WATCH, "actions.jsonl"))
 chk("action row rule/pids", [(a["rule"], a["pids"], a["result"]) for a in acts][:1], [("orphan", [pid], "term")])
@@ -332,6 +343,7 @@ chk("no repeat notice", len([x for x in notices() if x["id"] == "pid%d" % pid]),
 fin()
 PYEOF
 PYT "$W2/t5.py"
+if [ "$(uname)" != Darwin ]; then  # macOS cannot read the env of Apple binaries: the reap CLI never lists them
 newstate s5b
 pid="$(python3 -I -c 'import os,subprocess,sys
 e=dict(os.environ); e["CLAUDECODE"]="1"; e["CLAUDE_CODE_SESSION_ID"]=sys.argv[1]
@@ -352,6 +364,7 @@ case "$st" in ""|Z|X) ok;; *) echo "FAIL: reap --yes left pid $pid running ($st)
 rc=0; out="$(TF_WATCH_NOW=$far TF_WATCH_REAP_SCOPE=S-dead-ccc WT reap 1 --yes)" || rc=$?
 eq "$rc" "6" "reap of an unlisted pid rc 6"
 has "$out" "not a listed" "reap says why it refused"
+fi
 
 # ---- 6. leftover of a tf-watch run job (tree diff) reaped after the job ended
 newstate s6
@@ -363,6 +376,12 @@ chk("run wrote the leaked processes", [x["cmd"] for x in t["leaked"]], ["sleep"]
 pg = t["pgid"]
 def members():
     out = []
+    if not os.path.isdir("/proc"):  # macOS
+        for line in subprocess.run(["ps", "-A", "-o", "pid=,pgid=,stat="], capture_output=True, text=True).stdout.splitlines():
+            q = line.split()
+            if len(q) == 3 and q[1] == str(pg) and q[2][0] not in "ZX":
+                out.append(int(q[0]))
+        return out
     for nm in os.listdir("/proc"):
         if nm.isdigit():
             f = w._linux_stat(int(nm))
@@ -396,6 +415,11 @@ b = time.time() + 100
 runt([b])
 chk("first sight: not yet", alive(pid), True)
 runt([b + 60, b + 120, b + 180])
+if sys.platform == "darwin":  # env of Apple platform binaries (tail) is unreadable: never reap
+    chk("macOS unreadable env: tail not reaped", alive(pid), True)
+    os.kill(pid, 9); os.kill(live, 9)
+    fin()
+    sys.exit(0)
 chk("stuck tail of a gone session stopped", waitgone(pid), True)
 acts = rows(os.path.join(w.WATCH, "actions.jsonl"))
 chk("action rule tail", [(a["rule"], a["pids"]) for a in acts][:1], [("tail", [pid])])

@@ -8,7 +8,7 @@ if ! command -v ok >/dev/null 2>&1; then
   D="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
   A2_STANDALONE=1
 fi
-A2="$(mktemp -d)"
+A2="$(mktemp -d /tmp/tfa.XXXXXX)"  # short path: tf-watch-advise masks 40+ char path runs, macOS TMPDIR is /var/folders/...
 ADV="$D/plugins/tierflow/bin/tf-watch-advise"
 FX="$D/tests/fixtures/watch"
 

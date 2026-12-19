@@ -384,6 +384,40 @@ def pid_exists(pid):
     return True
 
 
+def _darwin_env(pid):
+    """macOS: environment entries (bytes) of a same-user process via sysctl KERN_PROCARGS2 (stdlib ctypes, no root).
+    None when unreadable. macOS hides the environment of Apple platform binaries (sleep, sh ...); `ps -E` shows none."""
+    try:
+        import ctypes
+        import ctypes.util
+        libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+        mib = (ctypes.c_int * 3)(1, 49, int(pid))  # CTL_KERN, KERN_PROCARGS2
+        size = ctypes.c_size_t(0)
+        if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value < 8:
+            return None
+        buf = ctypes.create_string_buffer(size.value)
+        if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+            return None
+        raw = buf.raw[:size.value]
+        argc = int.from_bytes(raw[:4], "little")
+        parts = raw[4:].split(b"\0")
+        i = 0
+        while i < len(parts) and parts[i] == b"":  # exec path, then NUL padding
+            i += 1
+        i += 1
+        while i < len(parts) and parts[i] == b"":
+            i += 1
+        i += argc
+        env = []
+        for item in parts[i:]:
+            if not item:
+                break
+            env.append(item)
+        return env
+    except Exception:
+        return None
+
+
 def proc_env(pid):
     """{"claudecode": bool, "sid": str|None} from the process environment, or None when unreadable.
     Linux: /proc/<pid>/environ. macOS: best effort via `ps -E`."""
@@ -406,12 +440,16 @@ def proc_env(pid):
             elif item.startswith(b"CLAUDE_CODE_SESSION_ID="):
                 out["sid"] = item[len(b"CLAUDE_CODE_SESSION_ID="):].decode("utf-8", "replace") or None
         return out
-    txt = _ps(["-E", "-ww", "-o", "command=", "-p", str(pid)])
-    if not txt:
+    items = _darwin_env(pid)
+    if items is None:  # env not readable (Apple platform binaries hide it): callers must treat the process as unknown
         return None
-    m1 = re.search(r"(?:^|\s)CLAUDECODE=(\S+)", txt)
-    m2 = re.search(r"(?:^|\s)CLAUDE_CODE_SESSION_ID=(\S+)", txt)
-    return {"claudecode": bool(m1 and m1.group(1) == "1"), "sid": m2.group(1) if m2 else None}
+    out = {"claudecode": False, "sid": None}
+    for item in items:
+        if item.startswith(b"CLAUDECODE="):
+            out["claudecode"] = item[len(b"CLAUDECODE="):] == b"1"
+        elif item.startswith(b"CLAUDE_CODE_SESSION_ID="):
+            out["sid"] = item[len(b"CLAUDE_CODE_SESSION_ID="):].decode("utf-8", "replace") or None
+    return out
 
 
 def _boot_time():
@@ -474,9 +512,9 @@ def list_procs(now_=None):
                         "start_ts": (btime + int(f[19]) / clk) if btime else 0, "args": args, "cwd": cwd,
                         "cpu": (int(f[11]) + int(f[12])) / clk})
         return out
-    # macOS best effort: one ps call; the command column also carries the environment (-E)
+    # macOS best effort: one ps call for the columns, then the environment per process via sysctl (_darwin_env)
     names, rows = {}, []
-    for line in _ps(["-A", "-E", "-ww", "-o", "pid=,ppid=,etime=,time=,command="]).splitlines():
+    for line in _ps(["-A", "-ww", "-o", "pid=,ppid=,etime=,time=,command="]).splitlines():
         p = line.split(None, 4)
         if len(p) < 5 or not p[0].isdigit() or not p[1].isdigit():
             continue
@@ -484,10 +522,12 @@ def list_procs(now_=None):
         rows.append(p)
     for p in rows:
         pid = int(p[0])
-        if pid == me or not re.search(r"(?:^|\s)CLAUDECODE=1(?:\s|$)", p[4]):
+        if pid == me:
             continue
-        m = re.search(r"(?:^|\s)CLAUDE_CODE_SESSION_ID=(\S+)", p[4])
-        out.append({"pid": pid, "ppid": int(p[1]), "parent": names.get(int(p[1])), "sid": m.group(1) if m else None,
+        env = proc_env(pid)
+        if not env or not env["claudecode"]:
+            continue
+        out.append({"pid": pid, "ppid": int(p[1]), "parent": names.get(int(p[1])), "sid": env["sid"],
                     "start": None, "start_ts": now_ - _cpu_secs(p[2]), "args": p[4], "cwd": None,
                     "cpu": _cpu_secs(p[3])})
     return out
@@ -1346,8 +1386,9 @@ def cmd_run(a, cmd):
             try:
                 with open("/proc/%d/comm" % p_["pid"], encoding="utf-8", errors="replace") as fh:
                     leaked.append({"pid": p_["pid"], "cmd": fh.read().strip()[:40]})
-            except OSError:
-                leaked.append({"pid": p_["pid"], "cmd": ""})
+            except OSError:  # macOS: no /proc, ask ps for the command name
+                nm = os.path.basename(_ps(["-o", "comm=", "-p", str(p_["pid"])]).strip())
+                leaked.append({"pid": p_["pid"], "cmd": nm[:40]})
     update_task(tid, lastOutput=time.time(), leaked=leaked)
     _finish(tid, code, sig)
     return rc
@@ -1623,7 +1664,7 @@ def _proc_index(now_):
         if len(p) < 4 or not p[0].isdigit() or not p[1].isdigit() or p[3].startswith("Z"):
             continue
         out.append({"pid": int(p[0]), "pgrp": int(p[1]), "sess": None, "start": None,
-                    "start_ts": now_ - _cpu_secs(p[2])})
+                    "start_ts": time.time() - _cpu_secs(p[2])})  # etime is real elapsed time: never the seam clock now_
     return out
 
 
@@ -1805,8 +1846,8 @@ def leftover_targets(now_):
                 try:
                     with open("/proc/%d/comm" % p["pid"], encoding="utf-8", errors="replace") as f:
                         c0 = f.read().strip()
-                except OSError:
-                    c0 = ""
+                except OSError:  # macOS: no /proc
+                    c0 = os.path.basename(_ps(["-o", "comm=", "-p", str(p["pid"])]).strip())
                 out.append({"pid": p["pid"], "start": p["start"] or read_start(p["pid"]), "rule": "leftover",
                             "sid": t.get("sid"), "cmd0": c0, "evidence": "left over by job " + t["id"]})
     return out

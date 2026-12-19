@@ -10,7 +10,7 @@ fi
 declare -F no >/dev/null || no(){ case "$1" in *"$2"*) echo "FAIL: $3: [$1] has [$2]"; exit 1;; *) ok;; esac; }
 D="${D:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 DOC="$D/plugins/tierflow/bin/tf-doctor"; HK="$D/plugins/tierflow/hooks/tf-hook.py"
-P="$(mktemp -d)"; [ -z "${STANDALONE:-}" ] || trap 'chmod -R u+rwx "$P" 2>/dev/null; rm -rf "$P"' EXIT
+P="$(cd "$(mktemp -d)" && pwd -P)"; [ -z "${STANDALONE:-}" ] || trap 'chmod -R u+rwx "$P" 2>/dev/null; rm -rf "$P"' EXIT
 FH="$P/home"; FS="$P/state"; mkdir -p "$FH/.claude/plugins" "$FS" "$P/work"
 PR(){ (cd "$P/work" && HOME="$FH" TF_STATE="$FS" python3 -I "$DOC" "$@" 2>&1); }
 

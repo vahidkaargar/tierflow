@@ -53,7 +53,7 @@ INST(){
   local script="$1" h="$2"; shift 2
   env -i HOME="$h" PATH="$FB:$SYSPATH" CLOG="$CLOG" NLOG="$NLOG" SLOG="$SLOG" TF_TEST=1 "${VI_ENV[@]}" bash "$script" "$@" 2>&1
 }
-SNAP(){ ( cd "$1" && { find . | LC_ALL=C sort; find . -type f -exec cksum {} + | LC_ALL=C sort; find . -type l -exec readlink {} \; ; } ); }
+SNAP(){ ( cd "$1" && { find . -path ./Library -prune -o -print | LC_ALL=C sort; find . -path ./Library -prune -o -type f -exec cksum {} + | LC_ALL=C sort; find . -path ./Library -prune -o -type l -exec readlink {} \; ; } ); }  # macOS system python caches stdlib .pyc under ~/Library/Caches on first run
 NH(){ local d; d="$(mktemp -d "$VW/home.XXXXXX")"; echo "$d"; }
 
 # 1. dry-run uninstall: no claude call, home unchanged
