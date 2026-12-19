@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""tierflow hooks. Warn-first, stdlib only. Usage: tf-hook.py <pre-agent|pre-workflow|pre-tool|subagent-stop|session-start>
+"""tierflow hooks. Warn-first, stdlib only. Usage: tf-hook.py <pre-agent|pre-workflow|pre-tool|subagent-stop|session-start|user-prompt|post-tool>
 Env: TF_STATE (default ~/.claude/tierflow) holds hooks-mode (warn|block) and hook-log.jsonl.
 
   H1 pre-agent    : general-purpose/empty type, or a call-level model that is not a Claude alias.
@@ -15,6 +15,10 @@ H1, H5 and H6 act only in the session that owns an active mission. Other session
 session-start blocks nothing: it notes the Claude Code process on the session's own missions, so a
 resumed session does not look closed to tf-mission, and every 6 hours it starts one detached measuring and
 tuning pass (tf-metrics ingest-watch, tf-tune tick --quiet) that returns at once.
+user-prompt / post-tool (tf-watchd): print at most one line (<= 240 chars) of new tf-watch notices and findings for
+this session, from $TF_STATE/watch (notices.jsonl, findings.jsonl, cursors/<sid>). Main session only; subagents see
+nothing. Unchanged files cost two stat calls. Also: a once-an-hour "tf-watchd is down" line, a Bash/Monitor inbox
+hint for the daemon, and the session-start hand-off summary.
 Any error exits 0: a hook never breaks a session.
 """
 import fcntl
@@ -425,6 +429,8 @@ TUNE_EVERY = 6 * 3600
 def tune_in_background():
     """At most every 6 hours: ingest the watcher registry and run one tuner pass, detached. Returns at once."""
     try:
+        if hb_state() == "fresh":
+            return  # tf-watchd is alive and does the tuning duty
         stamp = os.path.join(STATE, "tuning", "last-run.txt")
         if os.path.exists(stamp) and datetime.now().timestamp() - os.path.getmtime(stamp) < TUNE_EVERY:
             return
@@ -487,6 +493,320 @@ def session_start(inp, m):
     return None
 
 
+# ---- tf-watchd delivery (UserPromptSubmit, PostToolUse) and hand-off (SessionStart) ----
+WATCH = os.path.join(STATE, "watch")
+SID_OK = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+LINE_MAX = 240
+DOWN_EVERY = 3600
+READ_MAX = 65536  # bytes read per file per call: a huge notices file never stalls a prompt
+MASK_RES = [re.compile(r"(?i)\b(bearer|basic|token|secret|passw(?:or)?d|api[_-]?key|authorization)([=:\s]+)\S+"),
+            re.compile(r"\b(?:sk|ghp|gho|xox[bap]|AKIA)[-_A-Za-z0-9]{12,}"),
+            re.compile(r"\b[A-Za-z0-9+/_=-]{32,}\b")]
+BAD_STATES = ("failed", "stuck", "lost", "killed", "orphan", "gone", "timeout")
+
+
+def mask(text):
+    for r in MASK_RES:
+        text = r.sub(lambda mo: (mo.group(1) + mo.group(2) if mo.lastindex == 2 else "") + "***", text)
+    return text
+
+
+def hb_state():
+    """'none' (no heartbeat), 'fresh' or 'stale' (mtime older than 3 intervals; interval from the file, default 60)."""
+    hb = os.path.join(WATCH, "heartbeat")
+    try:
+        st = os.stat(hb)
+    except OSError:
+        return "none"
+    iv = 60
+    try:
+        with open(hb, encoding="utf-8") as f:
+            iv = int(float(json.loads(f.read(4096)).get("interval", 60)))
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return "fresh" if time.time() - st.st_mtime <= 3 * min(max(iv, 5), 3600) else "stale"
+
+
+def _sig(path):
+    try:
+        st = os.stat(path)
+        return "%d.%d" % (st.st_size, st.st_mtime_ns)
+    except OSError:
+        return "-"
+
+
+def _read_cursor(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.loads(f.read(4096))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _put(path, text):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def _chunk(path, off):
+    """Complete lines of path from byte off (a line start) on, at most READ_MAX bytes. -> (records, new_off).
+    off past the end (truncated or rotated) or not at a line start: read from 0. A fresh reader (off None) starts at
+    the last READ_MAX bytes. The last partial line is left for the next call."""
+    try:
+        with open(path, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            skip_first = False
+            if off is None:
+                off = max(0, size - READ_MAX)
+                skip_first = off > 0
+            elif off > size:
+                off = 0
+            elif off > 0:
+                f.seek(off - 1)
+                if f.read(1) != b"\n":
+                    off = 0
+            f.seek(off)
+            data = f.read(READ_MAX)
+    except OSError:
+        return [], off or 0
+    end = data.rfind(b"\n") + 1
+    if end == 0 and len(data) >= READ_MAX:
+        end = len(data)  # one giant line: skip it rather than stall
+    body = data[:end]
+    if skip_first:
+        body = body[body.find(b"\n") + 1:]
+    recs = []
+    for ln in body.split(b"\n"):
+        try:
+            d = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(d, dict):
+            recs.append(d)
+    return recs, off + end
+
+
+def _sev(d, is_finding):
+    if is_finding:
+        try:
+            return min(3, max(1, int(d.get("severity", 2))))
+        except (TypeError, ValueError):
+            return 2
+    st, rc = str(d.get("state", "")), d.get("rc")
+    if st in BAD_STATES or (isinstance(rc, int) and rc != 0):
+        return 3
+    return 1 if st == "done" else 2
+
+
+def _wtext(d, is_finding):
+    if is_finding:
+        return str(d.get("line") or "%s %s" % (d.get("id", "?"), d.get("pattern", "")))
+    s = "%s %s" % (d.get("id", "?"), d.get("state", ""))
+    if isinstance(d.get("rc"), int):
+        s += " rc%d" % d["rc"]
+    r = str(d.get("reason") or "").strip()
+    return s + (" (%s)" % r[:60] if r else "")
+
+
+def _compose(items):
+    """items: [(sev, ts, text)] -> one line <= LINE_MAX, most severe first, '+N more' when it does not all fit."""
+    items.sort(key=lambda x: (-x[0], -x[1]))
+    head, used = "tf-watch: ", []
+    for i, it in enumerate(items):
+        rest = len(items) - i - 1
+        cand = head + ", ".join(used + [it[2]])
+        tail = " (+%d more: tf-watch advise)" % rest if rest else ""
+        if len(cand) + len(tail) > LINE_MAX:
+            if not used:
+                return (head + it[2])[:LINE_MAX - 3 - len(tail)] + "..." + (" (+%d more: tf-watch advise)" % rest if rest else "")
+            left = len(items) - i
+            return head + ", ".join(used) + " (+%d more: tf-watch advise)" % left
+        used.append(it[2])
+    return head + ", ".join(used)
+
+
+def _news(sid, cur, now):
+    """New records for this session from notices.jsonl and findings.jsonl; updates cur offsets and seqs."""
+    items = []
+    fresh_cut = now - 3600
+    for key, name, is_f in (("n", "notices.jsonl", False), ("f", "findings.jsonl", True)):
+        recs, new_off = _chunk(os.path.join(WATCH, name), cur.get(key + "o"))
+        first = cur.get(key + "o") is None
+        seqs = [r.get("seq") for r in recs if isinstance(r.get("seq"), int)]
+        last = cur.get(key, 0)
+        if seqs and max(seqs) < last:
+            last = 0  # seq restarted (file replaced)
+        top = last
+        for r in recs:
+            q = r.get("seq")
+            if not isinstance(q, int) or q <= last:
+                continue
+            top = max(top, q)
+            rs = r.get("sid")
+            ts = r.get("ts") if isinstance(r.get("ts"), (int, float)) else now
+            if rs == sid or (not rs and (not first or ts >= fresh_cut)):
+                if rs == sid and first and ts < fresh_cut:
+                    continue  # history from before this session's first prompt hour
+                items.append((_sev(r, is_f), ts, _wtext(r, is_f), (r.get("id"), r.get("pattern"))))
+        cur[key], cur[key + "o"] = top, new_off
+    seen, out = set(), []
+    for it in sorted(items, key=lambda x: (-x[0], -x[1])):
+        if it[3] in seen:
+            continue
+        seen.add(it[3])
+        out.append(it[:3])
+    return out
+
+
+def watch_hook(inp, event):
+    """Print at most one line for the main session. Fast path: both files unchanged since the last call -> only the
+    optional down check. Subagents (agent_id) deliver nothing and move no cursor."""
+    sid = inp.get("session_id")
+    if not isinstance(sid, str) or not SID_OK.match(sid):
+        return None
+    if event == "PostToolUse":
+        inbox_hint(inp, sid)
+    if inp.get("agent_id"):
+        return None
+    cdir = os.path.join(WATCH, "cursors")
+    nf, ff = os.path.join(WATCH, "notices.jsonl"), os.path.join(WATCH, "findings.jsonl")
+    sig = _sig(nf) + "|" + _sig(ff)
+    spath = os.path.join(cdir, sid + ".stat")
+    try:
+        with open(spath, encoding="utf-8") as f:
+            changed = f.read(256).strip() != sig
+    except OSError:
+        changed = sig != "-|-"
+    line = None
+    if changed:
+        cur = _read_cursor(os.path.join(cdir, sid))
+        items = _news(sid, cur, time.time())
+        _put(os.path.join(cdir, sid), json.dumps(cur, separators=(",", ":")))
+        _put(spath, sig)
+        if items:
+            line = _compose(items)
+    if line is None and os.path.exists(os.path.join(WATCH, "installed")) and hb_state() == "stale":
+        stamp = os.path.join(cdir, sid + ".down")
+        try:
+            due = time.time() - os.stat(stamp).st_mtime >= DOWN_EVERY
+        except OSError:
+            due = True
+        if due:
+            _put(stamp, "1")
+            line = "tf-watchd is down: tf-watch check"
+    if line is None:
+        return None
+    return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": line}}
+
+
+def inbox_hint(inp, sid):
+    """Bash and Monitor calls leave a small record for the daemon (label harness tasks, see behaviour).
+    Skipped when no daemon is alive: nobody would read it and the directory would only grow."""
+    tool = inp.get("tool_name")
+    if tool not in ("Bash", "Monitor") or hb_state() != "fresh":
+        return
+    ti = inp.get("tool_input") if isinstance(inp.get("tool_input"), dict) else {}
+    resp = inp.get("tool_response")
+    tid = None
+    if isinstance(resp, dict):
+        tid = resp.get("backgroundTaskId") or resp.get("taskId")
+    elif isinstance(resp, str):
+        mo = re.search(r"\bb[a-z0-9]{8}\b", resp)
+        tid = mo.group(0) if mo else None
+    if tid is not None and not isinstance(tid, str):
+        tid = None
+    rec = {"sid": sid, "ts": int(time.time()), "tool": tool, "cmd": mask(str(ti.get("command") or ""))[:200],
+           "run_in_background": bool(ti.get("run_in_background")), "backgroundTaskId": tid}
+    name = "%s-%d-%d.json" % (sid, int(time.time() * 1000), os.getpid())
+    _put(os.path.join(WATCH, "inbox", name), json.dumps(rec, separators=(",", ":")))
+
+
+def _project_names(cwd):
+    names, d = [], cwd
+    if isinstance(cwd, str) and cwd:
+        names.append(os.path.basename(cwd.rstrip("/")))
+        while d and d != "/" and d != os.path.dirname(d):
+            if os.path.exists(os.path.join(d, ".git")):
+                names.insert(0, os.path.basename(d))
+                break
+            d = os.path.dirname(d)
+    return [n for n in dict.fromkeys(names) if n and SID_OK.match(n)]
+
+
+def handoff_line(inp):
+    """One summary line from handoff/<project>.md (project = git root name or cwd name), shown once, then
+    renamed to .seen."""
+    for name in _project_names(inp.get("cwd")):
+        p = os.path.join(WATCH, "handoff", name + ".md")
+        try:
+            with open(p, encoding="utf-8", errors="replace") as f:
+                text = f.read(4096)
+            os.rename(p, p + ".seen")
+        except OSError:
+            continue
+        body = " ".join(x.strip() for x in text.splitlines() if x.strip() and not x.lstrip().startswith("#"))
+        if body:
+            return {"hookSpecificOutput": {"hookEventName": "SessionStart",
+                                           "additionalContext": ("tf-watch hand-off: " + mask(body))[:LINE_MAX]}}
+    return None
+
+
+INDEX_FRESH = 6 * 3600   # a saved index check younger than this is trusted
+INDEX_WAIT = 2.0         # seconds for a fresh `tf-doctor index --save` run
+
+
+def _git_root(cwd):
+    d = cwd if isinstance(cwd, str) and os.path.isabs(cwd) else None
+    while d and d != os.path.dirname(d):
+        if os.path.exists(os.path.join(d, ".git")):
+            return os.path.realpath(d)
+        d = os.path.dirname(d)
+    return None
+
+
+def index_line(inp):
+    """G1: one SessionStart line when the code index check of this repo has problems. Silent when ok, when cwd is not
+    a git repo, or when the check cannot finish in INDEX_WAIT seconds."""
+    root = _git_root(inp.get("cwd"))
+    if not root:
+        return None
+    path = os.path.join(STATE, "index-status", re.sub(r"[^A-Za-z0-9._-]+", "_", root.strip("/")) + ".json")
+    try:
+        fresh = time.time() - os.stat(path).st_mtime < INDEX_FRESH
+    except OSError:
+        fresh = False
+    if not fresh:
+        import shlex
+        import subprocess
+        bindir = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "bin")
+        cmd = [sys.executable, "-I", os.path.join(bindir, "tf-doctor"), "index", "--save", "--repo", root]
+        seam = os.environ.get("TF_HOOK_INDEX_CMD") if os.environ.get("TF_TEST") == "1" else None  # test-only seam
+        if seam:
+            cmd = shlex.split(seam)
+        try:
+            subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=INDEX_WAIT)
+        except (OSError, subprocess.SubprocessError):
+            return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            st = json.load(f)
+        probs = [str(x) for x in st.get("problems") or [] if str(x).strip()]
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not probs:
+        return None
+    more = " (+%d more: tf-doctor index)" % (len(probs) - 1) if len(probs) > 1 else ""
+    head = "tierflow: code index problem: "
+    first = " ".join(probs[0].split())[:max(20, LINE_MAX - len(head) - len(more))]
+    return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": head + first + more}}
+
+
 def main(argv):
     try:
         ev = argv[1] if len(argv) > 1 else ""
@@ -498,6 +818,11 @@ def main(argv):
             note_dispatch(inp)
         if ev == "pre-tool":
             out = h34(inp, m) or h6(inp, m)
+        elif ev in ("user-prompt", "post-tool"):
+            out = watch_hook(inp, "UserPromptSubmit" if ev == "user-prompt" else "PostToolUse")
+        elif ev == "session-start":
+            session_start(inp, m)
+            out = handoff_line(inp) or index_line(inp)
         else:
             out = {"pre-agent": h1, "pre-workflow": h5, "subagent-stop": h2,
                    "session-start": session_start}.get(ev, lambda *_: None)(inp, m)

@@ -275,6 +275,66 @@ knows what it can use. The probe never runs them.
 
 Design: [spec](docs/specs/2026-12-17-tierflow-1.8-human-steps-jade-self-improve.md), [plan](docs/plans/2026-12-17-tierflow-1.8-plan.md).
 
+## Watch service and live advisor (1.9)
+
+Claude Code sessions lose time on background work they cannot see well: a task that ends without a "done" notice, a wrapper that reports success while a step failed, a left-over process, an agent that sleeps on the wrong file. `tf-watchd` is a small service that runs next to Claude Code. It tracks background work, tells the owning session in one line when something is wrong, and does a short fixed list of safe stops. It uses only the Python standard library and sends nothing over the network.
+
+**What a session sees.** When there is news for that session, the hook adds one line (at most 240 characters, most severe first, "+N more: tf-watch advise" when there is more). Otherwise it is silent. Run `tf-watch advise` for full detail. Subagents see nothing.
+
+**The 12 patterns.** The service reads the tail of each task log and matches these cases. The rules live in `plugins/tierflow/watch/patterns.json`.
+
+| Pattern | What it means |
+|---|---|
+| `rc-mask` | The job exited 0 but a step inside it failed (`STEP=x RC=1`) |
+| `test-fail` | A test failed: first failing test and `file:line` for pytest, node --test, vitest, jest |
+| `lost-supervisor` | The process that supervised a job died; the job state is unknown |
+| `dead-session` | The session is gone but its task finished or still runs; result goes to the hand-off note |
+| `wrong-file` | You poll a file that stays empty while the real log is elsewhere |
+| `sleep-poll` | A sleep loop where `tf-watch wait` would do |
+| `monitor-churn` | The same file was watched again and again |
+| `escaped-fixture` | A job left processes behind (a test without cleanup) |
+| `leader-only-stop` | The group leader is dead but members still run |
+| `silent-output` | Output goes to a different file than the one you follow |
+| `stillborn-agent` | A subagent never started working |
+| `exit-marker-missing` | A task ended but the harness lost its notice |
+
+Learned or tuned patterns only give advice. They never act.
+
+**Safe stops (fixed in code, never learned).** The service only signals:
+1. a process whose parent is init and whose Claude Code session is gone;
+2. a process that appeared during a `tf-watch run` job and outlived it;
+3. a `tail -F` or until-loop watcher whose session is gone or whose log has been quiet for twice its limit;
+4. a task started with `--safe-kill` that is past its deadline or silence limit.
+
+Each stop re-checks the process start time, sends SIGTERM, waits 10 seconds, then SIGKILL. It never touches a process of a live session, an unregistered pid, or its own group. Every stop is written to `actions.jsonl` (cap 50 per day). A stuck notice is advice only: the AI triage below never stops anything.
+
+**Commands.**
+
+| Command | Does |
+|---|---|
+| `tf-watch run [--safe-kill] [--deadline S] [--silence S] -- cmd` | Run a command as a tracked job; one notice when it ends |
+| `tf-watch wait <id> --max 300` | Wait in the foreground: rc 0 done, 10 failed, 11 stuck, lost or killed, 12 cap reached |
+| `tf-watch status` / `tf-watch advise` | One line per task / full advice |
+| `tf-watch reap <pid>... [--yes]` | Stop listed leftovers (prints the plan without `--yes`) |
+| `tf-watch check` | Health gate: rc 0 ok, 3 not installed, 4 broken (one line per problem) |
+
+Use `tf-watch check` in a health gate or a cron check. A silent log is not health.
+
+**Install and uninstall.** `install.sh` links the commands but does not start the service. Enable it with `tf-watch-svc install --yes` (a systemd user unit on Linux, a LaunchAgent on macOS). Without `--yes` it only shows the plan. Remove it with `tf-watch-svc uninstall --yes`; the state under `$TF_STATE/watch/` is kept. Check with `tf-watch-svc status`. The service never runs `loginctl enable-linger`; it prints a hint instead.
+
+**AI triage is off by default.** When a task is unclear (quiet past half its limit, but CPU still moving), the service can ask an OpenAI-compatible endpoint for a verdict. It only runs when you set `TF_WATCH_LLM_URL` and a key (`TF_WATCH_KEY` or `TF_WATCH_KEY_CMD`). The input is the last lines of the log, masked and cut to 2 KB. Limits: 20 calls a day, one per task per 30 minutes. The verdict is added to the later stuck notice as plain text. It never starts a stop. Desktop alerts for stuck, lost or killed work go to the system journal and, when a desktop session exists, to `notify-send` (Linux) or the notification centre (macOS).
+
+Design: [spec](docs/specs/2026-12-19-tierflow-1.9-watchd-advisor.md), [plan](docs/plans/2026-12-19-tierflow-1.9-plan.md).
+
+## Code index checks (1.9)
+
+Scouts and builders find code faster with a code index (`codebase-memory-mcp`, `graphify`). A missing or stale index makes them miss files, so 1.9 checks it.
+
+- `tf-doctor index [--repo R] [--json] [--save]` checks that both servers are registered (config files only, no network) and that each has an index for the repo. It reports the commit and languages indexed, an index older than `HEAD`, and languages the index misses. It prints one line per problem with the fix, and returns rc 4 when there is a problem. `--save` writes `$TF_STATE/index-status/<repo>.json`.
+- At session start the hook reads that file when it is less than 6 hours old, or runs `tf-doctor index --save` with a 2 second limit. It adds one line only when there is a problem: `tierflow: code index problem: <first problem and fix> (+N more: tf-doctor index)`. When all is well, it is silent.
+- `tf-doctor arch [--repo R] [--write]` writes a short architecture summary (60 lines or fewer) to `.tierflow/ARCHITECTURE.md`.
+- Scouts end their receipt with `CONFIDENCE: high|low (reason)`. With no index they search with a bounded grep across all languages present and report `CONFIDENCE: low (no index)`. A worktree made by `tf-cloud` gets the untracked `_plan/` folder as a read-only link.
+
 ## Optional: other model providers
 
 Run `/tierflow:setup`. You do not need this with a normal Claude account.

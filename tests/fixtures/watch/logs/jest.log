@@ -1,0 +1,17 @@
+  console.log
+    warming up
+
+  ● Console
+
+    console.log src/b.test.js:3
+
+FAIL src/b.test.js
+  ● cart › totals tax
+
+    expect(received).toBe(expected)
+
+      12 |   const c = cart()
+    > 14 |   expect(c.total()).toBe(11)
+         at Object.<anonymous> (src/b.test.js:14:19)
+
+Tests: 1 failed, 4 passed, 5 total

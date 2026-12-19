@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""tf-watch-svc: install, remove and inspect the tf-watchd OS service (systemd user unit on Linux, LaunchAgent on
+macOS). The service runs `<python3> -I <realpath of tf-watch> daemon`. Stdlib only.
+
+Usage:
+  tf-watch-svc print [--dry-run]            the unit or plist that install would write (changes nothing)
+  tf-watch-svc install [--yes] [--force]    without --yes: show the plan and exit 0, change nothing
+  tf-watch-svc uninstall [--yes]            stop and remove the unit, drop the marker; state is kept
+  tf-watch-svc status                       installed or not, unit state when known
+  --dry-run  with install/uninstall: show the plan only.  --force  allow a path inside a git worktree.
+
+Files: Linux ~/.config/systemd/user/tf-watchd.service; macOS ~/Library/LaunchAgents/com.tierflow.watchd.plist;
+marker $TF_STATE/watch/installed (TF_STATE default ~/.claude/tierflow). TF_STATE is baked into the unit only
+when it is set at install time. Never runs `loginctl enable-linger`: prints a hint when Linger=no.
+Env (test-only seams, honoured only with TF_TEST=1): TF_WATCH_SVC_OS (linux|darwin), TF_WATCH_SVC_ROOT (sandbox
+home for unit paths), TF_WATCH_SVC_RUN (file: systemctl/launchctl argv are appended there, nothing is run).
+Exit: 0 ok, 3 status: not installed, 4 service command failed, 6 usage or refused.
+"""
+import argparse
+import os
+import plistlib
+import subprocess
+import sys
+
+LABEL = "com.tierflow.watchd"
+UNIT = "tf-watchd"
+TEST = os.environ.get("TF_TEST") == "1"
+
+
+def die(msg, rc=6):
+    print("tf-watch-svc: " + msg, file=sys.stderr)
+    sys.exit(rc)
+
+
+def state_dir():
+    return os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+
+
+def marker():
+    return os.path.join(state_dir(), "watch", "installed")
+
+
+def platform():
+    if TEST and os.environ.get("TF_WATCH_SVC_OS"):  # test-only seam
+        return os.environ["TF_WATCH_SVC_OS"]
+    return "darwin" if sys.platform == "darwin" else "linux"
+
+
+def root():
+    if TEST and os.environ.get("TF_WATCH_SVC_ROOT"):  # test-only seam
+        return os.environ["TF_WATCH_SVC_ROOT"]
+    return os.path.expanduser("~")
+
+
+def unit_path():
+    return os.path.join(root(), ".config", "systemd", "user", UNIT + ".service")
+
+
+def plist_path():
+    return os.path.join(root(), "Library", "LaunchAgents", LABEL + ".plist")
+
+
+def tf_watch():
+    here = os.path.dirname(os.path.realpath(__file__))
+    return os.path.realpath(os.path.join(here, "tf-watch"))
+
+
+def in_worktree(path):
+    d = os.path.dirname(os.path.realpath(path))
+    while True:
+        if os.path.isfile(os.path.join(d, ".git")):
+            return d
+        up = os.path.dirname(d)
+        if up == d:
+            return None
+        d = up
+
+
+def sd_quote(s):
+    if any(c in s for c in ' \t"\\'):
+        return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return s
+
+
+def argv():
+    return [sys.executable, "-I", tf_watch(), "daemon"]
+
+
+def linux_unit():
+    lines = ["[Unit]", "Description=tierflow background task watcher (tf-watchd)", "", "[Service]",
+             "Type=notify", "ExecStart=" + " ".join(sd_quote(a) for a in argv())]
+    if os.environ.get("TF_STATE"):
+        lines.append("Environment=" + sd_quote("TF_STATE=" + os.environ["TF_STATE"]))
+    lines += ["WatchdogSec=120", "Restart=always", "RestartSec=5", "Nice=10", "NoNewPrivileges=yes",
+              "StandardError=journal", "", "[Install]", "WantedBy=default.target", ""]
+    return "\n".join(lines)
+
+
+def mac_plist():
+    log = os.path.join(state_dir(), "watch", "daemon.log")
+    d = {"Label": LABEL, "ProgramArguments": argv(), "KeepAlive": True, "RunAtLoad": True,
+         "ThrottleInterval": 10, "StandardOutPath": log, "StandardErrorPath": log}
+    if os.environ.get("TF_STATE"):
+        d["EnvironmentVariables"] = {"TF_STATE": os.environ["TF_STATE"]}
+    return plistlib.dumps(d).decode()
+
+
+def content():
+    return mac_plist() if platform() == "darwin" else linux_unit()
+
+
+def target():
+    return plist_path() if platform() == "darwin" else unit_path()
+
+
+def run(cmd):
+    """Run a service-manager command; with the test seam only record it. Returns rc."""
+    rec = os.environ.get("TF_WATCH_SVC_RUN") if TEST else None  # test-only seam
+    if rec:
+        with open(rec, "a") as f:
+            f.write(" ".join(cmd) + "\n")
+        return 0
+    env = dict(os.environ)
+    if platform() != "darwin" and not env.get("XDG_RUNTIME_DIR"):
+        env["XDG_RUNTIME_DIR"] = "/run/user/%d" % os.getuid()
+    try:
+        return subprocess.run(cmd, env=env, timeout=30).returncode
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print("tf-watch-svc: %s: %s" % (cmd[0], e), file=sys.stderr)
+        return 127
+
+
+def capture(cmd):
+    if TEST and os.environ.get("TF_WATCH_SVC_RUN"):
+        return ""
+    env = dict(os.environ)
+    if platform() != "darwin" and not env.get("XDG_RUNTIME_DIR"):
+        env["XDG_RUNTIME_DIR"] = "/run/user/%d" % os.getuid()
+    try:
+        return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def atomic_write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def guard(force):
+    wt = in_worktree(tf_watch())
+    if wt and not force:
+        die("refusing: %s is inside a git worktree (%s); a removed worktree would break the service. "
+            "Install from the main checkout or pass --force." % (tf_watch(), wt))
+    if not os.path.isfile(tf_watch()):
+        die("tf-watch not found at " + tf_watch())
+
+
+def cmd_print(a):
+    sys.stdout.write(content())
+
+
+def cmd_install(a):
+    guard(a.force)
+    plat = platform()
+    tgt = target()
+    if not a.yes or a.dry_run:
+        print("would write %s and marker %s" % (tgt, marker()))
+        print("would run: " + ("launchctl bootstrap gui/%d %s" % (os.getuid(), tgt) if plat == "darwin"
+                              else "systemctl --user daemon-reload; systemctl --user enable --now " + UNIT))
+        print("nothing changed; add --yes to install")
+        return 0
+    text = content()
+    old = None
+    try:
+        with open(tgt) as f:
+            old = f.read()
+    except OSError:
+        pass
+    if old != text:
+        atomic_write(tgt, text)
+    os.makedirs(os.path.join(state_dir(), "watch"), exist_ok=True)
+    atomic_write(marker(), "installed\n")
+    uid = os.getuid()
+    if plat == "darwin":
+        run(["launchctl", "bootout", "gui/%d/%s" % (uid, LABEL)])  # idempotent: ignore "not loaded"
+        rc = run(["launchctl", "bootstrap", "gui/%d" % uid, tgt])
+    else:
+        rc = run(["systemctl", "--user", "daemon-reload"])
+        if rc == 0:
+            rc = run(["systemctl", "--user", "enable", "--now", UNIT])
+        user = os.environ.get("USER") or ""
+        lg = capture(["loginctl", "show-user", user, "-p", "Linger"]) if user else ""
+        if lg == "Linger=no":
+            print("hint: the service stops at logout. To keep it running, run once: loginctl enable-linger " + user)
+    print(("installed " if old == text else ("updated " if old else "installed ")) + tgt)
+    if rc != 0:
+        die("service manager command failed (rc %d); unit file is written" % rc, 4)
+    return 0
+
+
+def cmd_uninstall(a):
+    tgt = target()
+    if not a.yes or a.dry_run:
+        print("would stop the service, remove %s and marker %s (state kept)" % (tgt, marker()))
+        print("nothing changed; add --yes to uninstall")
+        return 0
+    uid = os.getuid()
+    if platform() == "darwin":
+        run(["launchctl", "bootout", "gui/%d/%s" % (uid, LABEL)])
+    else:
+        run(["systemctl", "--user", "disable", "--now", UNIT])
+    for p in (tgt, marker()):
+        try:
+            os.remove(p)
+        except FileNotFoundError:
+            pass
+    if platform() != "darwin":
+        run(["systemctl", "--user", "daemon-reload"])
+    print("removed " + tgt + " (state kept)")
+    return 0
+
+
+def cmd_status(a):
+    have = os.path.isfile(target())
+    mk = os.path.isfile(marker())
+    if not have and not mk:
+        print("not installed")
+        return 3
+    print("installed: unit=%s marker=%s" % ("yes" if have else "MISSING", "yes" if mk else "MISSING"))
+    if platform() == "darwin":
+        st = capture(["launchctl", "print", "gui/%d/%s" % (os.getuid(), LABEL)])
+        if st:
+            print("launchd: loaded")
+    else:
+        st = capture(["systemctl", "--user", "is-active", UNIT])
+        if st:
+            print("systemd: " + st)
+    return 0 if (have and mk) else 4
+
+
+class P(argparse.ArgumentParser):
+    def error(self, m):
+        die(m)
+
+
+def main():
+    p = P(prog="tf-watch-svc")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    for name, fn in (("print", cmd_print), ("install", cmd_install), ("uninstall", cmd_uninstall),
+                     ("status", cmd_status)):
+        s = sub.add_parser(name)
+        s.add_argument("--dry-run", action="store_true")
+        s.add_argument("--yes", action="store_true")
+        s.add_argument("--force", action="store_true")
+        s.set_defaults(fn=fn)
+    a = p.parse_args()
+    return a.fn(a) or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

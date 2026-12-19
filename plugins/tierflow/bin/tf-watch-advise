@@ -1,0 +1,998 @@
+#!/usr/bin/env python3
+"""tf-watch-advise: log reader and pattern engine of tf-watch. Reads what background work really does (task logs, the
+real log behind a redirect, session inbox records, registry heartbeats) and returns short findings with advice. Stdlib only.
+
+It is a module for the tf-watch daemon (scan, ACTIONS, real_log) and a small CLI.
+
+Usage:
+  tf-watch-advise advise [--sid S] [--json]
+                                    scan now, without touching offsets or dedupe state; one line per finding, then the
+                                    evidence; with --json a list of findings. (Also reachable as `tf-watch advise`.)
+Env: TF_STATE (default ~/.claude/tierflow). State files under $TF_STATE/watch: offsets.json (byte offset per log),
+  advise-state.json (dedupe, streaks, hourly cap), pattern-stats.json, inbox/ (hook records), patterns/*.json (learned
+  patterns: advice only, never an action). Test-only (need TF_TEST=1): TF_WATCH_MONO (fake monotonic clock),
+  TF_WATCH_SESSIONS_DIR, TF_WATCH_PROJECTS_DIR, TF_WATCH_OPENFILES (JSON list of paths some process holds open),
+  TF_WATCH_PGROUPS (JSON {pgid: [pids]}), TF_WATCH_PROC (fake process table as in tf-watch), TF_WATCH_HOST.
+Exit: 0 findings shown, 3 nothing to report, 6 usage.
+"""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shlex
+import socket
+import stat as _stat
+import sys
+import time
+import zlib
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CHUNK = 65536            # at most this many bytes of one file per scan
+BACKLOG = 1 << 20        # more unread bytes than this: skip to the last CHUNK
+LINE_MAX = 2000          # longer lines are cut before any regex sees them
+MIN_GAP = 10.0           # two scans count as consecutive only when this far apart in monotonic time
+HOUR_CAP = 6             # findings per session per hour
+INBOX_WINDOW = 7200      # inbox records older than this are ignored
+STUCK = ("lost-supervisor", "dead-session", "exit-marker-missing", "stillborn-agent", "silent-output",
+         "leader-only-stop")
+# Safe actions come from this fixed table only. Learned patterns never get one.
+ACTIONS = {"rc-mask": None, "test-fail": None, "lost-supervisor": None, "dead-session": "handoff",
+           "wrong-file": None, "sleep-poll": None, "monitor-churn": "stop_tail", "escaped-fixture": "reap",
+           "leader-only-stop": None, "silent-output": "follow", "stillborn-agent": None,
+           "exit-marker-missing": None}
+
+
+def _test():
+    return os.environ.get("TF_TEST") == "1"
+
+
+def _state():
+    return os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+
+
+def _watch():
+    return os.path.join(_state(), "watch")
+
+
+def _mono():
+    if _test() and os.environ.get("TF_WATCH_MONO"):  # test-only seam
+        try:
+            return float(os.environ["TF_WATCH_MONO"])
+        except ValueError:
+            pass
+    return time.monotonic()
+
+
+def _now():
+    if _test() and os.environ.get("TF_WATCH_NOW"):  # test-only seam
+        try:
+            return float(os.environ["TF_WATCH_NOW"])
+        except ValueError:
+            pass
+    return time.time()
+
+
+# ---- small helpers ----
+
+_SECRET_RES = [
+    (re.compile(r"(?i)\b(authorization)\s*[:=]\s*(bearer\s+)?\S+"), r"\1=***"),
+    (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{6,}"), "Bearer ***"),
+    (re.compile(r"(?i)\b([A-Za-z0-9_.-]*(?:api[_-]?key|token|secret|passw(?:or)?d|pwd|credential)[A-Za-z0-9_.-]*)"
+                r"\s*[:=]\s*\S+"), r"\1=***"),
+    (re.compile(r"://[^/\s:@]+:[^/\s@]+@"), "://***@"),
+    (re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}"), "***"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{10,}"), "***"),
+    (re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{8,}"), "***"),
+    (re.compile(r"\bAKIA[0-9A-Z]{12,}\b"), "***"),
+    (re.compile(r"\b[0-9a-fA-F]{32,}\b"), "***"),
+    (re.compile(r"\b[A-Za-z0-9+/]{40,}={0,2}"), "***"),
+]
+_CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def mask(s):
+    s = _CTRL.sub("", str(s))
+    for rx, rep in _SECRET_RES:
+        s = rx.sub(rep, s)
+    return s
+
+
+def _short(s, n):
+    s = " ".join(str(s).split())
+    return s if len(s) <= n else s[:n - 3] + "..."
+
+
+def _write_json(path, obj):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def _read_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            v = json.load(f)
+        return v if isinstance(v, type(default)) else default
+    except (OSError, ValueError):
+        return default
+
+
+@contextlib.contextmanager
+def _locked(timeout=5.0):
+    """flock on advise.lock with retry; yields True when held, False on timeout (caller then does not persist)."""
+    os.makedirs(_watch(), mode=0o700, exist_ok=True)
+    fd = os.open(os.path.join(_watch(), "advise.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    got = False
+    try:
+        end = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                got = True
+                break
+            except OSError:
+                if time.monotonic() >= end:
+                    break
+                time.sleep(0.05)
+        yield got
+    finally:
+        if got:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+# ---- patterns ----
+
+class _D(dict):
+    def __missing__(self, k):
+        return "?"
+
+
+def load_patterns():
+    """{id: pattern}. Shipped file first; STATE/watch/patterns/*.json may change mode/weight of a shipped id or add
+    a learned log pattern (advice only)."""
+    pats = {}
+    for p in _read_json(os.path.join(HERE, "..", "watch", "patterns.json"), []):
+        if isinstance(p, dict) and p.get("id"):
+            pats[p["id"]] = dict(p, _shipped=True)
+    d = os.path.join(_watch(), "patterns")
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        names = []
+    for nm in names:
+        if not nm.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(d, nm), encoding="utf-8") as f:
+                v = json.load(f)
+        except (OSError, ValueError):
+            continue
+        v = [v] if isinstance(v, dict) else v if isinstance(v, list) else []
+        for p in v:
+            if not isinstance(p, dict) or not isinstance(p.get("id"), str):
+                continue
+            if p["id"] in pats:
+                for k in ("mode", "weight"):
+                    if k in p:
+                        pats[p["id"]][k] = p[k]
+            elif p.get("kind") == "log" and isinstance(p.get("match"), str) and len(p["match"]) <= 300:
+                pats[p["id"]] = dict(p, _shipped=False)
+    return pats
+
+
+def _compile(p):
+    m = p.get("match")
+    try:
+        if isinstance(m, str):
+            return re.compile(m)
+        if isinstance(m, list):
+            return [(e.get("runner", "?"), re.compile(e["re"])) for e in m if isinstance(e, dict)]
+    except (re.error, KeyError, TypeError):
+        pass
+    return None
+
+
+# ---- real log of a command ----
+
+_REDIR = re.compile(r"(?:^|[^0-9>&])&?>>?[ \t]*(?!&)([^\s;&|<>()]+)")
+_TEE = re.compile(r"\btee[ \t]+(?:-[A-Za-z]+[ \t]+)*([^\s;&|<>()-][^\s;&|<>()]*)")
+
+
+def real_log(cmd, cwd=None):
+    """The file a command's stdout goes to: last of `> f`, `>> f`, `&> f`, `2>&1 > f`, `| tee [-a] f`. None when
+    there is none, when it is /dev/*, or when the path holds an unresolved variable."""
+    if isinstance(cmd, (list, tuple)):
+        cmd = " ".join(str(c) for c in cmd)
+    if not isinstance(cmd, str) or not cmd:
+        return None
+    best, pos = None, -1
+    for rx in (_REDIR, _TEE):
+        for m in rx.finditer(cmd):
+            if m.start(1) > pos:
+                best, pos = m.group(1), m.start(1)
+    if best is None:
+        return None
+    best = best.strip("\"'")
+    if not best or best.startswith("/dev/") or "$" in best or "`" in best:
+        return None
+    best = os.path.expanduser(best)
+    if cwd and not os.path.isabs(best):
+        best = os.path.join(cwd, best)
+    return best
+
+
+# ---- incremental reader ----
+
+def _read_new(path, ent):
+    """(lines, new_entry) from the bytes after the saved offset. Restarts at 0 when the file was rotated or
+    truncated. Reads at most CHUNK bytes; consumes whole lines (CR or LF ends a line). (None entry, [] lines when
+    the file cannot be read.)"""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return [], None
+    if not _stat.S_ISREG(st.st_mode):
+        return [], None
+    size, ino = st.st_size, st.st_ino
+    try:
+        f = open(path, "rb")
+    except OSError:
+        return [], None
+    with f:
+        hl = ent.get("l", 0) if isinstance(ent, dict) and isinstance(ent.get("l"), int) else 0
+        head = zlib.crc32(f.read(hl)) & 0xffffffff if hl else 0
+        if ent is None:
+            off = max(0, size - CHUNK)
+        else:
+            off = ent.get("o", 0) if isinstance(ent.get("o"), int) else 0
+            if ent.get("i") != ino or off > size or (off > 0 and ent.get("h") != head):
+                off = 0
+        if size - off > BACKLOG:
+            off = size - CHUNK
+        f.seek(0)
+        nl = min(32, size)
+        base = {"i": ino, "h": zlib.crc32(f.read(nl)) & 0xffffffff, "l": nl}
+        if off >= size:
+            return [], dict(base, o=off)
+        f.seek(off)
+        data = f.read(min(CHUNK, size - off))
+    cut = max(data.rfind(b"\n"), data.rfind(b"\r"))
+    if cut < 0:
+        if len(data) < CHUNK and off + len(data) >= size:
+            return [], dict(base, o=off)  # unfinished line: wait for its end
+        cut = len(data) - 1                # a giant line: take the chunk, it is cut below
+    text = data[:cut + 1].decode("utf-8", "replace")
+    lines = [ln[:LINE_MAX] for ln in re.split(r"\r\n|\n|\r", text) if ln.strip()]
+    return lines, dict(base, o=off + cut + 1)
+
+
+# ---- test failure extraction ----
+
+_LOC = re.compile(r"(?P<f>[\w./\\@-]+\.(?:py|[cm]?[jt]sx?|go|rs)):(?P<l>\d+)(?::\d+)?")
+_DUR = re.compile(r"duration_ms:?\s+(\d+(?:\.\d+)?)")
+
+
+def _locate(lines, i, file_):
+    for ln in lines[i + 1:i + 31]:
+        for m in _LOC.finditer(ln):
+            if "node_modules" not in m.group("f") and not m.group("f").startswith("node:"):
+                return "%s:%s" % (m.group("f"), m.group("l"))
+    if file_:
+        rx = re.compile(r"^%s:(\d+):" % re.escape(file_))
+        for ln in lines:
+            m = rx.match(ln)
+            if m:
+                return "%s:%s" % (file_, m.group(1))
+        return file_
+    return "?"
+
+
+def find_test_failure(lines, runners):
+    """First failing test in a block of lines: {runner, name, loc, why, dur, evidence[]} or None."""
+    for i, ln in enumerate(lines):
+        for runner, rx in runners:
+            m = rx.match(ln)
+            if not m:
+                continue
+            gd = m.groupdict()
+            name = gd.get("name") or "?"
+            if runner == "node" and re.search(r"#\s*(SKIP|TODO)", ln, re.I):
+                continue
+            if runner == "jest" and name.startswith(("Console", "console")):
+                continue
+            dur = ""
+            if runner == "node":
+                dm = _DUR.search("\n".join(lines[i + 1:i + 31]))
+                if dm:
+                    dur = ", %.1fs" % (float(dm.group(1)) / 1000.0)
+            return {"runner": runner, "name": _short(name, 80), "loc": _locate(lines, i, gd.get("file")),
+                    "why": _short(gd.get("why") or "", 80), "dur": dur, "evidence": lines[i:i + 4]}
+    return None
+
+
+# ---- sources: inbox, registry, sessions, processes ----
+
+def _inbox(now_):
+    d = os.path.join(_watch(), "inbox")
+    try:
+        names = sorted(os.listdir(d))[-500:]
+    except OSError:
+        return []
+    out = []
+    for nm in names:
+        if not nm.endswith(".json"):
+            continue
+        stem = nm[:-5]
+        sid, _, tss = stem.rpartition("-")
+        try:
+            rec = json.load(open(os.path.join(d, nm), encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(rec, dict):
+            continue
+        try:
+            ts = float(rec.get("ts") if rec.get("ts") is not None else tss)
+        except (TypeError, ValueError):
+            continue
+        if ts > 1e11:
+            ts /= 1000.0
+        if now_ - ts > INBOX_WINDOW:
+            continue
+        cmd = rec.get("cmd")
+        out.append({"sid": rec.get("sid") or sid or None, "ts": ts, "tool": str(rec.get("tool") or ""),
+                    "cmd": cmd if isinstance(cmd, str) else "", "bg": bool(rec.get("run_in_background")),
+                    "btid": rec.get("backgroundTaskId") if isinstance(rec.get("backgroundTaskId"), str) else None})
+    out.sort(key=lambda r: r["ts"])
+    return out
+
+
+def _ts(v):
+    f = float(v)
+    return f / 1000.0 if f > 1e11 else f
+
+
+def _same_host(h):
+    if not h:
+        return True
+    mine = (os.environ.get("TF_WATCH_HOST") if _test() else None) or socket.gethostname()
+    return h == mine or h.split(".")[0] == mine.split(".")[0]
+
+
+def _registry():
+    reg = _read_json(os.path.join(_watch(), "registry.json"), {})
+    tasks = reg.get("tasks", reg)
+    return tasks if isinstance(tasks, dict) else {}
+
+
+def _sessions():
+    """(live session ids, readable)."""
+    d = os.environ.get("TF_WATCH_SESSIONS_DIR") if _test() else os.path.expanduser("~/.claude/sessions")
+    if not d or not os.path.isdir(d):
+        return set(), False
+    live = set()
+    for nm in os.listdir(d):
+        if not nm.endswith(".json"):
+            continue
+        rec = _read_json(os.path.join(d, nm), {})
+        pid = rec.get("pid")
+        if not isinstance(pid, int) and nm[:-5].isdigit():
+            pid = int(nm[:-5])
+        if rec.get("sessionId") and isinstance(pid, int) and _pid_alive(pid):
+            live.add(rec["sessionId"])
+    return live, True
+
+
+def _transcript_mtime(sid):
+    root = os.environ.get("TF_WATCH_PROJECTS_DIR") if _test() else os.path.expanduser("~/.claude/projects")
+    if not root or not isinstance(sid, str) or not re.match(r"^[A-Za-z0-9._-]+$", sid):
+        return None
+    try:
+        for slug in os.listdir(root):
+            p = os.path.join(root, slug, sid + ".jsonl")
+            if os.path.isfile(p):
+                return os.stat(p).st_mtime
+    except OSError:
+        pass
+    return None
+
+
+def _pid_alive(pid):
+    if _test() and os.environ.get("TF_WATCH_PROC"):  # test-only seam
+        row = _read_json(os.environ["TF_WATCH_PROC"], {}).get(str(pid))
+        return bool(row and row.get("alive") and not row.get("zombie"))
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    if os.path.isdir("/proc/self"):
+        try:
+            with open("/proc/%d/stat" % pid) as f:
+                return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+        except (OSError, IndexError):
+            return False
+    return True
+
+
+def _group_members(pgid):
+    if _test() and os.environ.get("TF_WATCH_PGROUPS"):  # test-only seam
+        return [p for p in _read_json(os.environ["TF_WATCH_PGROUPS"], {}).get(str(pgid), []) if _pid_alive(p)]
+    out = []
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit()][:5000]
+    except OSError:
+        return out
+    for p in pids:
+        try:
+            with open("/proc/%s/stat" % p) as f:
+                rest = f.read().rsplit(")", 1)[1].split()
+            if int(rest[2]) == pgid and rest[0] != "Z":
+                out.append(int(p))
+        except (OSError, IndexError, ValueError):
+            continue
+    return out
+
+
+def _held_open(paths):
+    """Subset of paths that some process holds open. None when this host cannot tell (no /proc)."""
+    if _test() and os.environ.get("TF_WATCH_OPENFILES"):  # test-only seam
+        return set(paths) & set(_read_json(os.environ["TF_WATCH_OPENFILES"], []))
+    if not os.path.isdir("/proc/self"):
+        return None
+    want = {os.path.realpath(p): p for p in paths}
+    held = set()
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit()][:5000]
+    except OSError:
+        return None
+    for p in pids:
+        d = "/proc/%s/fd" % p
+        try:
+            fds = os.listdir(d)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                t = os.readlink(os.path.join(d, fd))
+            except OSError:
+                continue
+            if t in want:
+                held.add(want[t])
+    return held
+
+
+# ---- the engine ----
+
+def _exit_code(t):
+    ex = t.get("exit")
+    return ex.get("code") if isinstance(ex, dict) else None
+
+
+def _task_cmd(t, by_btid):
+    c = t.get("cmd")
+    if isinstance(c, str) and c:
+        return c
+    a = t.get("argv")
+    if isinstance(a, list) and a:
+        return " ".join(str(x) for x in a)
+    return by_btid.get(t.get("id"), "")
+
+
+def _age(sec):
+    sec = int(max(0, sec))
+    return "%dh%02dm" % (sec // 3600, sec % 3600 // 60) if sec >= 3600 else "%dm%02ds" % (sec // 60, sec % 60)
+
+
+class _Run:
+    """One scan: collects findings, tracks which dedupe keys are active."""
+
+    def __init__(self, now_, tasks, persist, pats):
+        self.now, self.tasks, self.persist, self.pats = now_, tasks, persist, pats
+        self.strict = persist
+        self.mono = _mono()
+        self.cand = []      # (key, sig, finding)
+        self.active = set()
+        self.state = _read_json(os.path.join(_watch(), "advise-state.json"), {}) if persist else {}
+        for k in ("seen", "streak", "emitted"):
+            if not isinstance(self.state.get(k), dict):
+                self.state[k] = {}
+        self.offs = _read_json(os.path.join(_watch(), "offsets.json"), {}) if persist else {}
+        self.new_offs = {}
+
+    # -- helpers
+    def mode(self, pid):
+        p = self.pats.get(pid)
+        return p.get("mode", "active") if p else "off"
+
+    def add(self, pid, tid, sid, vars_, evidence, sig, severity=None, **extra):
+        p = self.pats[pid]
+        text = str(p.get("advice", "")).format_map(_D({k: mask(v) for k, v in vars_.items()}))
+        if self.mode(pid) == "trial":
+            text = "(trial) " + text
+        f = {"id": tid, "sid": sid, "pattern": pid, "severity": int(severity or p.get("severity", 1)),
+             "line": _short(text, 220), "evidence": mask("\n".join(evidence) if isinstance(evidence, list)
+                                                         else evidence)[:600],
+             "action": ACTIONS.get(pid) if p.get("_shipped") else None}
+        f.update(extra)
+        self.cand.append(("%s|%s" % (tid, pid), str(sig), f))
+        self.active.add("%s|%s" % (tid, pid))
+
+    def stuck(self, pid, key, cond):
+        k = "%s|%s" % (key, pid)
+        st = self.state["streak"]
+        if not cond:
+            st.pop(k, None)
+            return False
+        self.active.add(k)  # same key shape as add(): the condition holds, so a reported fact stays "seen"
+        if not self.strict:
+            return True
+        e = st.get(k)
+        if not isinstance(e, dict) or self.mono < e.get("m", 0):
+            st[k] = {"n": 1, "m": self.mono}
+            return False
+        if self.mono - e["m"] >= MIN_GAP:
+            e["n"] += 1
+            e["m"] = self.mono
+        return e["n"] >= 2
+
+    def read(self, path):
+        lines, ent = _read_new(path, self.offs.get(path))
+        if ent is not None:
+            self.new_offs[path] = ent
+        return lines
+
+    # -- log patterns
+    def logs(self, t, cmd):
+        out = []
+        if t.get("kind") != "agent" and t.get("log"):
+            out.append(t["log"])
+        rl = real_log(cmd, t.get("cwd"))
+        if rl and rl not in out and os.path.isfile(rl):
+            out.append(rl)
+        return out
+
+    def log_patterns(self, t, cmd):
+        tid, sid = t["id"], t.get("sid")
+        code = _exit_code(t)
+        for lg in self.logs(t, cmd):
+            lines = self.read(lg)
+            if not lines:
+                continue
+            base = os.path.basename(lg)
+            rcm = self.pats.get("rc-mask")
+            fail = None
+            tf = self.pats.get("test-fail")
+            if tf and self.mode("test-fail") != "off":
+                rx = _compile(tf)
+                if rx:
+                    fail = find_test_failure(lines, rx)
+            done = False
+            if rcm and self.mode("rc-mask") != "off":
+                rx = _compile(rcm)
+                note = "exited 0" if code == 0 else "is still running"
+                if rx and code in (0, None):
+                    for i, ln in enumerate(lines):
+                        m = rx.search(ln)
+                        if m:
+                            self.add("rc-mask", tid, sid, {"task": tid, "exitnote": note, "step": m.group("step"),
+                                                           "rc": m.group("rc"), "log": base},
+                                     lines[max(0, i - 2):i + 1], "%s:%s" % (m.group("step"), m.group("rc")),
+                                     log=lg)
+                            done = True
+                            break
+                    if not done and code == 0 and fail:
+                        t_ = dict(rcm, advice=rcm.get("advice_alt", rcm.get("advice")))
+                        saved = self.pats["rc-mask"]
+                        self.pats["rc-mask"] = t_
+                        try:
+                            self.add("rc-mask", tid, sid, {"task": tid, "exitnote": note, "step": fail["name"],
+                                                           "rc": "log", "log": base}, fail["evidence"],
+                                     "fail:" + fail["name"], log=lg)
+                        finally:
+                            self.pats["rc-mask"] = saved
+                        done = True
+            if fail and not done:
+                self.add("test-fail", tid, sid, {"task": tid, "runner": fail["runner"], "name": fail["name"],
+                                                 "loc": fail["loc"], "dur": fail["dur"], "log": base},
+                         fail["evidence"], fail["name"], log=lg)
+            for pid, p in self.pats.items():
+                if p.get("_shipped") or p.get("kind") != "log" or self.mode(pid) == "off":
+                    continue
+                rx = _compile(p)
+                if not isinstance(rx, re.Pattern):
+                    continue
+                for i, ln in enumerate(lines):
+                    m = rx.search(ln)
+                    if m:
+                        gd = _D({k: v or "" for k, v in m.groupdict().items()})
+                        gd.update(task=tid, log=base)
+                        self.add(pid, tid, sid, gd, lines[max(0, i - 1):i + 2], ln[:80], log=lg)
+                        break
+
+    # -- state patterns, per task
+    def state_patterns(self, t, cmd, live, sess_ok):
+        tid, sid, now_ = t["id"], t.get("sid"), self.now
+        lg = t.get("log")
+        code = _exit_code(t)
+        # escaped-fixture: the daemon (or tf-watch run) lists processes that outlived the job in t["leaked"]
+        lk = t.get("leaked")
+        if isinstance(lk, list) and lk and self.mode("escaped-fixture") != "off":
+            first = lk[0]
+            c = first.get("cmd") if isinstance(first, dict) else str(first)
+            self.add("escaped-fixture", tid, sid, {"task": tid, "n": len(lk), "cmd": _short(c or "?", 40)},
+                     [str(x)[:120] for x in lk[:3]], len(lk), pids=[x.get("pid") if isinstance(x, dict) else x
+                                                                     for x in lk][:20])
+        # leader-only-stop
+        pg, pid = t.get("pgid"), t.get("pid")
+        if isinstance(pg, int) and isinstance(pid, int) and self.mode("leader-only-stop") != "off" \
+                and t.get("state") not in ("done",):
+            dead = not _pid_alive(pid)
+            mem = _group_members(pg) if dead else []
+            mem = [p for p in mem if p != pid]
+            if self.stuck("leader-only-stop", tid, dead and bool(mem)):
+                self.add("leader-only-stop", tid, sid, {"task": tid, "n": len(mem)},
+                         "leader %s dead; group %s members: %s" % (pid, pg, mem[:5]), "%s:%d" % (pg, len(mem)))
+        # silent-output
+        rl = real_log(cmd, t.get("cwd"))
+        if lg and rl and rl != lg and code is None and self.mode("silent-output") != "off":
+            try:
+                empty = os.stat(lg).st_size == 0
+            except OSError:
+                empty = True
+            started = t.get("startedAt") or now_
+            real_ok = os.path.isfile(rl)
+            if self.stuck("silent-output", tid, empty and real_ok and now_ - started > 60):
+                self.add("silent-output", tid, sid, {"task": tid, "real": rl, "polled": lg},
+                         "%s is empty; %s grows" % (lg, rl), rl, target=rl)
+        # exit-marker-missing (harness bash tasks)
+        if t.get("source") == "harness" and t.get("kind") != "agent" and code is None and lg \
+                and self.mode("exit-marker-missing") != "off":
+            cond = False
+            last = ""
+            lo = t.get("lastOutput") or 0
+            if os.path.isfile(lg) and now_ - lo > 180:
+                held = _held_open([lg])
+                cond = held is not None and lg not in held
+                if cond:
+                    lines = [x for x in _tail_lines(lg) if x.strip()]
+                    last = lines[-1] if lines else "(empty)"
+            if self.stuck("exit-marker-missing", tid, cond):
+                self.add("exit-marker-missing", tid, sid, {"task": tid, "last": _short(last, 80)}, last, lo)
+        # stillborn-agent
+        if t.get("kind") == "agent" and code is None and lg and self.mode("stillborn-agent") != "off":
+            lo = t.get("lastOutput") or 0
+            started = t.get("startedAt") or lo
+            n = None
+            try:
+                tgt = os.path.realpath(lg)
+                n = sum(1 for ln in _tail_lines(tgt) if '"type":"assistant"' in ln.replace(" ", "")
+                        or "'type': 'assistant'" in ln)
+                if not _agent_unfinished(tgt):
+                    n = None
+            except OSError:
+                n = None
+            cond = n is not None and n <= 1 and now_ - started > 120 and now_ - lo > 120
+            if self.stuck("stillborn-agent", tid, cond):
+                self.add("stillborn-agent", tid, sid, {"task": tid, "n": n, "age": _age(now_ - started)},
+                         "no further record for %s" % _age(now_ - lo), lo)
+        # dead-session
+        if sid and sess_ok and sid not in live and self.mode("dead-session") != "off":
+            fin = (t.get("exit") or {}).get("at") if isinstance(t.get("exit"), dict) else None
+            running = code is None and t.get("state") in (None, "running", "stuck", "silent")
+            recent = fin is not None and now_ - fin < 7200
+            tm = _transcript_mtime(sid)
+            silent = tm is None or now_ - tm > 600
+            what = "still runs" if running else "finished unread"
+            if self.stuck("dead-session", tid, (running or recent) and silent):
+                self.add("dead-session", tid, sid, {"task": tid, "sid": sid[:8], "what": what},
+                         "session %s not alive; transcript %s" % (sid[:8], "missing" if tm is None else
+                                                                  "silent %s" % _age(now_ - tm)), what)
+
+    # -- registry
+    def registry(self):
+        if self.mode("lost-supervisor") == "off":
+            return
+        for name, e in _registry().items():
+            if not isinstance(e, dict) or e.get("exit") or not e.get("heartbeat") or not _same_host(e.get("host")):
+                continue
+            try:
+                hb = _ts(e["heartbeat"])
+                iv = float(e.get("interval") or 2.0)
+            except (TypeError, ValueError):
+                continue
+            tid = re.sub(r"[^A-Za-z0-9._-]", "_", str(name))[:64]
+            stale = self.now - hb > 3 * iv
+            if self.stuck("lost-supervisor", tid, stale):
+                self.add("lost-supervisor", tid, e.get("sid"), {"task": tid, "age": _age(self.now - hb)},
+                         "heartbeat %s old (limit %gs); supervisor %s" % (_age(self.now - hb), 3 * iv,
+                                                                          e.get("supervisor") or "?"), hb)
+
+    # -- session behaviour from inbox
+    def session(self, inbox, task_by_sid):
+        by_sid = {}
+        for r in inbox:
+            by_sid.setdefault(r["sid"], []).append(r)
+        wf_cmds = set()
+        for sid, recs in by_sid.items():
+            tl = [t for t in task_by_sid.get(sid, []) if t.get("log")]
+            logs = {t["log"] for t in tl}
+            # wrong-file
+            if self.mode("wrong-file") != "off":
+                for r in recs:
+                    if r["bg"] or not _SLEEP.search(r["cmd"]):
+                        continue
+                    for tok in _paths(r["cmd"]):
+                        if tok in logs:
+                            continue
+                        try:
+                            if os.stat(tok).st_size != 0:
+                                continue
+                        except OSError:
+                            continue
+                        live = []
+                        for t in tl:
+                            try:
+                                if self.now - os.stat(t["log"]).st_mtime < 600 and os.stat(t["log"]).st_size > 0:
+                                    live.append(t)
+                            except OSError:
+                                pass
+                        if live:
+                            t = live[-1]
+                            self.add("wrong-file", t["id"], sid, {"task": t["id"], "polled": tok, "real": t["log"]},
+                                     "%s is empty; %s grows" % (tok, t["log"]), tok, target=t["log"])
+                            wf_cmds.add(r["cmd"])
+            # sleep-poll
+            if self.mode("sleep-poll") != "off":
+                counts = {}
+                for r in recs:
+                    if r["tool"] in ("Bash", "") and not r["bg"] and r["cmd"]:
+                        counts[r["cmd"]] = counts.get(r["cmd"], 0) + 1
+                seen = set()
+                for r in recs:
+                    c = r["cmd"]
+                    if r["bg"] or c in seen or c in wf_cmds:
+                        continue
+                    m = _SLEEP.search(c)
+                    why = None
+                    if m and int(m.group(1)) >= 150:
+                        why = "sleep %s in the foreground" % m.group(1)
+                    elif counts.get(c, 0) >= 3:
+                        why = "same command %d times" % counts[c]
+                    if why:
+                        seen.add(c)
+                        self.add("sleep-poll", "s-" + hashlib.sha1(c.encode()).hexdigest()[:6], sid, {"why": why},
+                                 _short(c, 160), counts.get(c, 1))
+            # monitor-churn
+            if self.mode("monitor-churn") != "off":
+                n = {}
+                for r in recs:
+                    if r["tool"] == "Monitor" or r["bg"]:
+                        f = tail_target(r["cmd"])
+                        if f:
+                            n[f] = n.get(f, 0) + 1
+                for f, c in n.items():
+                    if c > 2:
+                        self.add("monitor-churn", "m-" + hashlib.sha1(f.encode()).hexdigest()[:6], sid,
+                                 {"file": f, "n": c}, "%d Monitor/tail arms on %s" % (c, f), c, target=f)
+
+
+_SLEEP = re.compile(r"\bsleep\s+(\d+)")
+def _paths(cmd):
+    try:
+        toks = shlex.split(cmd, posix=True)
+    except ValueError:
+        toks = cmd.split()
+    out = []
+    for tk in toks:
+        for p in re.split(r"[;&|]", tk):
+            if p.startswith(("/", "./", "~/")) and len(p) > 1:
+                out.append(os.path.expanduser(p))
+    return out
+
+
+def _tail_lines(path):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            n = f.tell()
+            f.seek(max(0, n - CHUNK))
+            return f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return []
+
+
+def _agent_unfinished(jsonl):
+    base = jsonl[:-len(".jsonl")] if jsonl.endswith(".jsonl") else jsonl
+    m = _read_json(base + ".meta.json", {})
+    return m.get("finished") is not True
+
+
+def tail_target(cmd):
+    """File a `tail -f/-F` command follows, else None."""
+    m = re.search(r"\btail\b([^|;&]*)", cmd or "")
+    if not m:
+        return None
+    toks = m.group(1).split()
+    follow, files, skip = False, [], False
+    for tk in toks:
+        if skip:
+            skip = False
+        elif tk in ("-n", "-c", "-s", "--lines", "--bytes", "--pid", "--max-unchanged-stats"):
+            skip = True
+        elif tk.startswith("--"):
+            follow = follow or tk in ("--follow", "--follow=name", "--follow=descriptor")
+        elif tk.startswith("-") and len(tk) > 1:
+            follow = follow or bool(re.match(r"^-[A-Za-z]*[fF]", tk))
+        else:
+            files.append(tk.strip("\"'"))
+    return files[0] if follow and files else None
+
+
+def scan(now_, tasks, persist=True):
+    """Findings for the given tasks (dicts as tf-watch lists them) plus registry and inbox sources.
+    Returns [{id, sid, pattern, severity, line, evidence, action, ...}] newest-severity first.
+    persist=True (daemon): uses and saves offsets, dedupe by (task, pattern) until the state changes, 2-scan streak
+    for time-based patterns (scans >= 10 s apart in monotonic time), at most 6 findings per session per hour.
+    persist=False (CLI): stateless, full view of the last 64 KB of each log."""
+    pats = load_patterns()
+    run = _Run(now_, [t for t in tasks if isinstance(t, dict) and t.get("id")], persist, pats)
+    lock = _locked() if persist else contextlib.nullcontext(False)
+    with lock as got:
+        if persist and not got:
+            return []  # could not get the lock: another scan runs; report nothing rather than race on state
+        inbox = _inbox(now_)
+        by_btid = {r["btid"]: r["cmd"] for r in inbox if r["btid"]}
+        live, sess_ok = _sessions()
+        by_sid = {}
+        for t in run.tasks:
+            cmd = _task_cmd(t, by_btid)
+            try:
+                run.log_patterns(t, cmd)
+                run.state_patterns(t, cmd, live, sess_ok)
+            except Exception as e:  # one bad task must not hide the others
+                print("tf-watch-advise: task %s skipped: %s" % (t.get("id"), e), file=sys.stderr)
+            by_sid.setdefault(t.get("sid"), []).append(t)
+        run.registry()
+        run.session(inbox, by_sid)
+        out = _select(run)
+        if persist:
+            _save(run, out)
+    return out
+
+
+def _select(run):
+    """Dedupe, cap per session per hour, sort."""
+    seen = run.state["seen"]
+    emitted = run.state["emitted"]
+    out = []
+    cands = sorted(run.cand, key=lambda c: -c[2]["severity"])
+    for key, sig, f in cands:
+        if run.persist and seen.get(key) == sig:
+            continue
+        if any(o["id"] == f["id"] and o["pattern"] == f["pattern"] for o in out):
+            continue
+        if run.persist:
+            sid = f.get("sid") or "-"
+            recent = [x for x in emitted.get(sid, []) if run.now - x < 3600 and x <= run.now + 60]
+            emitted[sid] = recent
+            if len(recent) >= HOUR_CAP:
+                continue
+            recent.append(run.now)
+            seen[key] = sig
+        out.append(f)
+    return out
+
+
+def _save(run, out):
+    st = run.state
+    # state-type keys that are no longer active are forgotten so a recurrence is reported again
+    for k in list(st["seen"]):
+        pid = k.rsplit("|", 1)[-1]
+        if pid in STUCK + ("wrong-file", "monitor-churn", "escaped-fixture", "silent-output") and k not in run.active:
+            del st["seen"][k]
+    if len(st["seen"]) > 2000:
+        for k in list(st["seen"])[:len(st["seen"]) - 2000]:
+            del st["seen"][k]
+    st["emitted"] = {k: v for k, v in st["emitted"].items() if v}
+    offs = dict(run.offs)
+    offs.update(run.new_offs)
+    if len(offs) > 500:
+        offs = dict(list(offs.items())[-500:])
+    _write_json(os.path.join(_watch(), "offsets.json"), offs)
+    _write_json(os.path.join(_watch(), "advise-state.json"), st)
+    if out:
+        sp = os.path.join(_watch(), "pattern-stats.json")
+        stats = _read_json(sp, {})
+        for f in out:
+            s = stats.setdefault(f["pattern"], {})
+            for k in ("hits", "confirmed", "false", "acted"):
+                s.setdefault(k, 0)
+            s["hits"] += 1
+        _write_json(sp, stats)
+
+
+# ---- CLI ----
+
+def _load_core():
+    try:
+        loader = importlib.machinery.SourceFileLoader("tf_watch_core", os.path.join(HERE, "tf-watch"))
+        spec = importlib.util.spec_from_loader("tf_watch_core", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
+
+
+def _tasks_for_cli(now_):
+    core = _load_core()
+    if core is not None and hasattr(core, "all_tasks"):
+        try:
+            return core.all_tasks(now_)
+        except Exception:
+            pass
+    out = []
+    d = os.path.join(_watch(), "tasks")
+    try:
+        names = os.listdir(d)
+    except OSError:
+        names = []
+    for nm in names:
+        if nm.endswith(".json"):
+            t = _read_json(os.path.join(d, nm), {})
+            if t.get("id"):
+                out.append(t)
+    return out
+
+
+def cmd_advise(a):
+    now_ = _now()
+    fs = scan(now_, _tasks_for_cli(now_), persist=False)
+    if a.sid:
+        fs = [f for f in fs if f.get("sid") in (a.sid, None)]
+    if a.json:
+        print(json.dumps(fs))
+    else:
+        for f in fs:
+            print("[%d] %s %s: %s" % (f["severity"], f["id"], f["pattern"], f["line"]))
+            for ln in f["evidence"].splitlines():
+                print("      " + ln)
+        if not fs:
+            print("tf-watch-advise: nothing to report")
+    return 0 if fs else 3
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="tf-watch-advise")
+    sub = ap.add_subparsers(dest="cmd")
+    p = sub.add_parser("advise")
+    p.add_argument("--sid")
+    p.add_argument("--json", action="store_true")
+    try:
+        a = ap.parse_args(argv)
+    except SystemExit as e:
+        return 6 if e.code else 0
+    if a.cmd != "advise":
+        print("usage: tf-watch-advise advise [--sid S] [--json]", file=sys.stderr)
+        return 6
+    return cmd_advise(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

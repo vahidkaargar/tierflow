@@ -1,0 +1,16 @@
+============================= test session starts ==============================
+collected 12 items
+
+tests/x.py .F
+
+=================================== FAILURES ===================================
+__________________________________ test_y ______________________________________
+
+    def test_y():
+>       assert compute() == 2
+E       AssertionError: assert 1 == 2
+
+tests/x.py:42: AssertionError
+=========================== short test summary info ============================
+FAILED tests/x.py::test_y - AssertionError
+========================= 1 failed, 11 passed in 4.20s =========================

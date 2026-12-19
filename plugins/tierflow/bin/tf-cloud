@@ -522,6 +522,42 @@ def worktree(m, sid):
     return os.path.join(STATE, "worktrees", re.sub(r"[^A-Za-z0-9._-]", "_", f"{m['id']}-{sid}"))
 
 
+def link_plan(wt):
+    """Give a worktree read access to the main checkout's untracked _plan/ (specs live there).
+
+    A symlink to the absolute path, never a copy. Skipped when _plan is tracked (the checkout has it), absent,
+    or already present in the worktree. The worktree's git ignores it (info/exclude line `/_plan`: with a trailing slash git would not match a symlink). Nothing is written inside _plan.
+    """
+    rc, top = git("rev-parse", "--show-toplevel")
+    plan_dir = os.path.join(top.strip(), "_plan") if not rc else ""
+    link = os.path.join(wt, "_plan")
+    if not plan_dir or not os.path.isdir(plan_dir) or os.path.lexists(link):
+        return False
+    rc, tracked = git("ls-files", "--", "_plan", cwd=top.strip())
+    if rc or tracked.strip():
+        return False
+    try:
+        os.symlink(os.path.realpath(plan_dir), link)
+    except OSError:
+        return False
+    rc, ex = git("rev-parse", "--git-path", "info/exclude", cwd=wt)
+    if not rc and ex.strip():
+        path = ex.strip() if os.path.isabs(ex.strip()) else os.path.join(wt, ex.strip())
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            try:
+                with open(path, encoding="utf-8") as f:
+                    have = f.read().split("\n")
+            except OSError:
+                have = []
+            if "/_plan" not in have and "_plan" not in have:
+                with open(path, "a", encoding="utf-8") as f:
+                    f.write(("" if not have or have[-1] == "" else "\n") + "/_plan\n")
+        except OSError:
+            pass
+    return True
+
+
 def pr_number(s):
     g = re.search(r"/pull/(\d+)", s.get("pr", ""))
     return g.group(1) if g else ""
@@ -737,6 +773,7 @@ def train(m, base, apply, half, clean):
     if rc:
         print(f"tf-cloud: worktree failed: {o[-300:]}", file=sys.stderr)
         return 4
+    link_plan(wt)
     merged, dropped = [], []
     for sid, br in zip(cands, branches):
         rc, _ = git("-c", "user.name=tierflow", "-c", "user.email=tierflow@localhost", "merge", "-q", "--no-ff", "--no-edit",
@@ -905,6 +942,7 @@ def main(argv):
         if rc:
             print(f"tf-cloud: {o[-300:]}", file=sys.stderr)
             return 4
+        link_plan(wt)
         rc, o = git("-c", "user.name=tierflow", "-c", "user.email=tierflow@localhost", "merge", "--no-ff", "--no-commit",
                     f"origin/{s['branch']}", cwd=wt)
         if rc:

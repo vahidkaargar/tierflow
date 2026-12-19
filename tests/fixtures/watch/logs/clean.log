@@ -1,0 +1,9 @@
+> app@1.0.0 test
+TAP version 13
+ok 1 - parse config
+ok 2 - handles retry on 503
+1..2
+# pass 2
+# fail 0
+STEP=npm-test RC=0
+Mutation testing 100% (elapsed: 2m)

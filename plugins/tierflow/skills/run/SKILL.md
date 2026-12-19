@@ -78,3 +78,6 @@ A new session or subagent loads a big fixed context before it works. So:
 - Subagent only for big read-heavy work with a short result: `tf-budget check subagent --read-heavy --result-lines N`. `ALLOW model=haiku`: narrow brief, ask for 30 lines or fewer. `INLINE`: do it here. Never one per small step.
 - Batch: `tf-budget batch` groups related items; one session takes a chain in a row.
 - Keep the brief and any CLAUDE.md short. `tf-budget off` turns the policy off.
+- Long work (tests, builds): start with `tf-watch run --safe-kill -- <cmd>`; wait with a foreground `tf-watch wait <id> --max 300` (Bash timeout 360000).
+- Never Monitor+tail chains or sleep-poll loops to wait for a job.
+- When a hook line says "tf-watch advise", run it.

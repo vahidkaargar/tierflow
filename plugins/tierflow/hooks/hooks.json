@@ -10,6 +10,12 @@
     ],
     "SubagentStop": [
       { "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-hook.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" subagent-stop", "timeout": 5 }] }
+    ],
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-hook.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" user-prompt", "timeout": 5 }] }
+    ],
+    "PostToolUse": [
+      { "matcher": "Bash|Monitor|Edit|Write|Agent|Task", "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-hook.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" post-tool", "timeout": 5 }] }
     ]
   }
 }
