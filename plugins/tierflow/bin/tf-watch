@@ -119,7 +119,7 @@ def make_task(**kw):
     t = {"id": None, "source": "run", "sid": None, "cmd0": "", "pid": None, "pgid": None, "pidStart": None,
          "safeKill": False, "deadline": None, "expectSilence": None, "startedAt": None, "lastOutput": None,
          "log": None, "state": "running", "stateAt": None, "exit": None, "killed": None, "cpuT": None,
-         "note": "", "cwd": None, "cpuFlat": 0, "deadSince": None, "deadScans": 0, "zombieSince": None}
+         "note": "", "cwd": None, "head": None, "cpuFlat": 0, "deadSince": None, "deadScans": 0, "zombieSince": None}
     t.update(kw)
     return t
 
@@ -1248,6 +1248,17 @@ def _cwd():
         return None
 
 
+def _head():
+    """git HEAD of the current folder (2 s cap), or None. The flake re-runner checks out this commit."""
+    try:
+        r = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, timeout=2,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    h = r.stdout.strip() if r.returncode == 0 else ""
+    return h if re.match(r"^[0-9a-f]{7,64}$", h) else None
+
+
 def cmd_run(a, cmd):
     if not cmd:
         die("run: no command (use: tf-watch run [opts] -- cmd...)")
@@ -1275,7 +1286,7 @@ def cmd_run(a, cmd):
         pidStart=read_start(proc.pid), safeKill=bool(a.safe_kill),
         deadline=(t0 + _pos_float(a.deadline, "--deadline")) if a.deadline is not None else None,
         expectSilence=_pos_float(a.silence, "--silence") if a.silence is not None else None,
-        startedAt=t0, lastOutput=t0, log=log, stateAt=t0, cwd=_cwd())
+        startedAt=t0, lastOutput=t0, log=log, stateAt=t0, cwd=_cwd(), head=_head())
     fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     save_task(task)
 
@@ -1369,7 +1380,7 @@ def cmd_register(a):
         safeKill=safe,
         deadline=(t0 + _pos_float(a.deadline, "--deadline")) if a.deadline is not None else None,
         expectSilence=_pos_float(a.silence, "--silence") if a.silence is not None else None,
-        startedAt=t0, lastOutput=t0, log=a.log, stateAt=t0, cwd=_cwd())
+        startedAt=t0, lastOutput=t0, log=a.log, stateAt=t0, cwd=_cwd(), head=_head())
     _lbl = _ps(["-o", "comm=", "-p", str(pid)]).strip() if not _LINUX else ""
     if _LINUX:
         try:
@@ -1448,10 +1459,39 @@ def _mod(name, fname):
 
 
 def module_states():
-    """{advise, triage: ok|failed} for the heartbeat; a module that is missing or cannot be imported is failed."""
-    return {k: "ok" if _mod(n, f) is not None else "failed"
-            for k, n, f in (("advise", "tf_watch_advise", "tf-watch-advise"),
-                            ("triage", "tf_watch_triage", "tf-watch-triage"))}
+    """{advise, triage, guard, flake: ok|failed} for the heartbeat; a module that is missing or cannot be imported is
+    failed. guard and flake are 1.10 additions: absent from a bin folder that never had them, they are left out
+    (a kit with only advise and triage reports exactly those two); present but broken is failed."""
+    out = {}
+    for k, n, f, opt in (("advise", "tf_watch_advise", "tf-watch-advise", False),
+                         ("triage", "tf_watch_triage", "tf-watch-triage", False),
+                         ("guard", "tf_watch_guard", "tf-watch-guard", True),
+                         ("flake", "tf_watch_flake", "tf-watch-flake", True)):
+        if opt and not os.path.isfile(os.path.join(bin_dir(), f)):
+            continue
+        out[k] = "ok" if _mod(n, f) is not None else "failed"
+    return out
+
+
+def _core():
+    """This module as the object the sibling modules call back into (also when it was loaded without a registered name)."""
+    m = sys.modules.get(__name__)
+    if m is None or not hasattr(m, "append_finding"):
+        import types
+        m = types.SimpleNamespace(**globals())
+    return m
+
+
+def guard_step(now_):
+    """Daemon pass: stall, hang, loop and drift rules (tf-watch-guard)."""
+    g = _mod("tf_watch_guard", "tf-watch-guard")
+    return g.step(_core(), now_) if g is not None else None
+
+
+def flake_tick(now_):
+    """Daemon pass: queue test-fail findings and start one flake re-run when the machine is idle (tf-watch-flake)."""
+    f = _mod("tf_watch_flake", "tf-watch-flake")
+    return f.tick(_core(), now_) if f is not None else None
 
 
 _CMD_WRAPPERS = {"env": ("-u", "-C", "-S"), "sudo": ("-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T"),
@@ -2425,7 +2465,9 @@ class Daemon:
         self.section(self.kill_due, now_)
         self.section(kill_step, now_)
         self.section(killed_notices, now_)
+        self.section(guard_step, now_)
         self.section(self.findings, now_)
+        self.section(flake_tick, now_)
         self.section(self.inbox, now_)
         self.section(self.stops, now_, m)
         self.section(self.maintenance, now_, m)
@@ -2437,7 +2479,7 @@ class Daemon:
             self.interval = None
         if self.interval is None:
             self.interval = (15.0 if tasks else 60.0) * (2 if self.budget_wait(m) else 1)
-        mods = self.section(module_states) or {"advise": "failed", "triage": "failed"}
+        mods = self.section(module_states) or {"advise": "failed", "triage": "failed", "guard": "failed", "flake": "failed"}
         self.fail_streak = self.fail_streak + 1 if self.fails else 0
         hb = {"ts": now_, "pid": os.getpid(), "ver": self.ver, "interval": self.interval, "tasks": len(tasks),
               "loopMs": int((time.monotonic() - t_start) * 1000), "fails": self.fails, "failStreak": self.fail_streak,

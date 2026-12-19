@@ -1,0 +1,408 @@
+#!/usr/bin/env python3
+"""tf (also installed as tierflow): one front door for TierFlow. Python 3.9+, stdlib only. No server, no network.
+
+  tf status [--line|--json]    the status line, then Needs you / Running / Done today
+  tf now [--json]              the same lists without the line
+  tf open [--print-path]       write $TF_STATE/now.html (static, no scripts) and open it
+  tf init [done|back|reset|preset <careful|normal|autopilot>|goal "<text>"]
+                               first-run walkthrough, one step per call; state in $TF_STATE/init.json
+  tf stop ...                  the kill switch (see tf-stop)
+  tf switch | tf undo          come later (1.11, 1.12): print a notice, change nothing
+
+The status line command to install in Claude Code is: tierflow status --line
+Exit: 0 ok, 3 not available yet or waiting, 6 bad input or refused.
+Test seams (only when TF_TEST=1): TF_INIT_DOCTOR (script run instead of tf-doctor init), TF_INIT_TAILSCALE_JSON (file).
+"""
+import html
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))  # works when started through the tierflow symlink
+PRESETS = ("careful", "normal", "autopilot")
+EVENT_NAMES = ("SessionStart", "PreToolUse", "PostToolUse", "Stop", "SubagentStop")
+USAGE = ("TierFlow commands: tierflow status | now | open | init | stop. "
+         "Start with: tierflow status")
+
+
+def load(name, fname):
+    try:
+        ld = importlib.machinery.SourceFileLoader(name, os.path.join(HERE, fname))
+        spec = importlib.util.spec_from_loader(name, ld)
+        mod = importlib.util.module_from_spec(spec)
+        ld.exec_module(mod)
+        return mod
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def say(msg, rc=0, err=False):
+    print(msg, file=sys.stderr if err else sys.stdout)
+    return rc
+
+
+def test_mode():
+    return os.environ.get("TF_TEST") == "1"
+
+
+def atomic_write(path, text):
+    d = os.path.dirname(path)
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def need_events():
+    ev = load("tf_events_ro", "tf-events")
+    if ev is None:
+        print("TierFlow cannot read its event log. Reinstall TierFlow, then run this again.", file=sys.stderr)
+    return ev
+
+
+# ---- status / now / open ------------------------------------------------------------------------------------
+
+def render(s):
+    out = []
+    needs = s.get("needs") or []
+    out.append("Needs you (%d)" % len(needs) if needs else "Needs you: nothing.")
+    for i, it in enumerate(needs, 1):
+        out.append("%d. %s" % (i, it.get("text", "")))
+        out.append("   Recommended: %s" % it.get("recommend", ""))
+        for ans, what in (it.get("next_if") or {}).items():
+            out.append("   If you answer \"%s\": %s" % (ans, what))
+    run = s.get("running") or []
+    out.append("Running (%d)" % len(run) if run else "Running: nothing.")
+    for r in run:
+        out.append("- %s (try %d of %d)" % (r.get("label", ""), r.get("try", 1), r.get("of", 1)))
+    done = s.get("done_today") or []
+    out.append("Done today (%d)" % len(done) if done else "Done today: nothing yet.")
+    for d in done:
+        out.append("- %s%s" % (d.get("label", ""), (" (" + d["pr"] + ")") if d.get("pr") else ""))
+    for p in s.get("problems") or []:
+        out.append("Problem: %s" % p)
+    return "\n".join(out)
+
+
+def cmd_status(args, with_line):
+    flags = [a for a in args if a.startswith("-")]
+    if any(a not in ("--line", "--json") for a in flags) or len(args) != len(flags):
+        return say("Use: tierflow status [--line | --json]", 6, True)
+    ev = need_events()
+    if ev is None:
+        return 1
+    s = ev.summary()
+    if "--json" in flags:
+        print(json.dumps(s, indent=1))
+    elif "--line" in flags:
+        print(ev.status_line(s))
+    else:
+        print(ev.status_line(s))
+        print()
+        print(render(s))
+    return 0
+
+
+def cmd_now(args):
+    if args not in ([], ["--json"]):
+        return say("Use: tierflow now [--json]", 6, True)
+    ev = need_events()
+    if ev is None:
+        return 1
+    s = ev.summary()
+    print(json.dumps(s, indent=1) if args else render(s))
+    return 0
+
+
+def page(ev, s):
+    e = lambda v: html.escape(str(v), quote=True)  # noqa: E731
+    parts = ["<!doctype html><html><head><meta charset=\"utf-8\">",
+             "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\">",
+             "<title>TierFlow now</title>",
+             "<style>body{font:16px/1.5 system-ui,sans-serif;max-width:46rem;margin:2rem auto;padding:0 1rem}"
+             "h2{margin-top:1.6rem}li{margin:.4rem 0}.rec{color:#245}</style></head><body>",
+             "<h1>%s</h1>" % e(ev.status_line(s)), "<h2>Needs you</h2>"]
+    needs = s.get("needs") or []
+    parts.append("<ol>" if needs else "<p>Nothing needs you.</p>")
+    for it in needs:
+        parts.append("<li>%s<br><span class=\"rec\">Recommended: %s</span><ul>" % (e(it.get("text", "")), e(it.get("recommend", ""))))
+        for ans, what in (it.get("next_if") or {}).items():
+            parts.append("<li>If you answer \"%s\": %s</li>" % (e(ans), e(what)))
+        parts.append("</ul></li>")
+    if needs:
+        parts.append("</ol>")
+    parts.append("<h2>Running</h2>")
+    run = s.get("running") or []
+    parts.append("<ul>" if run else "<p>Nothing is running.</p>")
+    for r in run:
+        parts.append("<li>%s (try %s of %s)</li>" % (e(r.get("label", "")), e(r.get("try", 1)), e(r.get("of", 1))))
+    if run:
+        parts.append("</ul>")
+    parts.append("<h2>Done today</h2>")
+    done = s.get("done_today") or []
+    parts.append("<ul>" if done else "<p>Nothing yet.</p>")
+    for d in done:
+        parts.append("<li>%s%s</li>" % (e(d.get("label", "")), (" " + e(d["pr"])) if d.get("pr") else ""))
+    if done:
+        parts.append("</ul>")
+    for p in s.get("problems") or []:
+        parts.append("<p>Problem: %s</p>" % e(p))
+    parts.append("</body></html>\n")
+    return "".join(parts)
+
+
+def cmd_open(args):
+    if args not in ([], ["--print-path"]):
+        return say("Use: tierflow open [--print-path]", 6, True)
+    ev = need_events()
+    if ev is None:
+        return 1
+    path = os.path.join(ev.state_dir(), "now.html")
+    try:
+        atomic_write(path, page(ev, ev.summary()))
+    except OSError:
+        return say("TierFlow could not write the page. Nothing changed.", 1, True)
+    if args:
+        print(path)
+        return 0
+    opener = None if test_mode() else shutil.which("open" if sys.platform == "darwin" else "xdg-open")
+    if opener:
+        try:
+            subprocess.run([opener, path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return say("Page opened: %s" % path)
+    return say("Page ready. Open this file in a browser: %s" % path)
+
+
+# ---- init ---------------------------------------------------------------------------------------------------
+
+def init_path(ev):
+    return os.path.join(ev.state_dir(), "init.json")
+
+
+def init_load(ev):
+    try:
+        with open(init_path(ev), encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def project_root():
+    try:
+        r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=10)
+        if r.returncode == 0 and r.stdout.strip():
+            return os.path.realpath(r.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return os.path.realpath(os.getcwd())
+
+
+def run_doctor(root):
+    seam = os.environ.get("TF_INIT_DOCTOR") if test_mode() else None
+    cmd = [seam] if seam else [sys.executable, os.path.join(HERE, "tf-doctor"), "init"]
+    try:
+        return subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=60).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def tailscale_peers():
+    """Number of other machines on the Tailscale network, or 0 (none, not installed, or unreadable)."""
+    data = None
+    seam = os.environ.get("TF_INIT_TAILSCALE_JSON") if test_mode() else None
+    try:
+        if seam:
+            with open(seam, encoding="utf-8") as f:
+                data = json.load(f)
+        else:
+            exe = shutil.which("tailscale")
+            if exe:
+                r = subprocess.run([exe, "status", "--json"], capture_output=True, text=True, timeout=8)
+                if r.returncode == 0:
+                    data = json.loads(r.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        data = None
+    peers = data.get("Peer") if isinstance(data, dict) else None
+    return len(peers) if isinstance(peers, dict) else 0
+
+
+def step_text(n, title, action, check, reply):
+    return "[Step %d/5] %s\nAction: %s\nCheck: %s\nReply: %s" % (n, title, action, check, reply)
+
+
+def show_step(ev, root, entry):
+    n, name = entry["step"], entry.get("name") or os.path.basename(root)
+    if n == 1:
+        if "found" not in entry:
+            entry["found"] = bool(run_doctor(root))
+        note = "" if entry["found"] else " The setup files could not be written."
+        return step_text(1, "Find your project", "TierFlow found: %s.%s" % (name, note),
+                         "This is the project you want.", "tierflow init done. Wrong project? Go to its folder and run tierflow init reset.")
+    if n == 2:
+        peers = tailscale_peers()
+        found = "this machine only." if peers == 0 else "it found %d other machine%s." % (peers, "" if peers == 1 else "s")
+        return step_text(2, "Look for other machines", "TierFlow looked on your Tailscale network: %s" % found,
+                         "That is what you expect.", "tierflow init done")
+    if n == 3:
+        have = entry_preset(ev)
+        if have:
+            return step_text(3, "Pick how careful TierFlow is", "Your choice is saved: %s." % have, "That is the one you want.", "tierflow init done")
+        return step_text(3, "Pick how careful TierFlow is", "Run this yourself in a terminal (an agent cannot): tierflow init preset careful. Other choices: normal, autopilot.",
+                         "Careful is the safe start.", "Then say: tierflow init done")
+    if n == 4:
+        if entry.get("goal"):
+            return step_text(4, "Name the first goal", "Your goal is saved: %s" % entry["goal"][:120], "A first mission now exists.", "tierflow init done")
+        return step_text(4, "Name the first goal", "Run: tierflow init goal \"what you want done\"", "TierFlow makes a first mission for it.", "Then say: tierflow init done")
+    return step_text(5, "See the first work", "Start work on that goal in Claude Code.", "TierFlow waits for the first event of your mission.", "tierflow init done")
+
+
+def entry_preset(ev):
+    try:
+        with open(os.path.join(ev.state_dir(), "preset.json"), encoding="utf-8") as f:
+            v = json.load(f).get("preset")
+        return v if v in PRESETS else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def init_event(ev, entry, step, status="ok"):
+    ev.append({"event": "tf.init", "project": entry.get("name"), "workflow_id": entry.get("workflow_id"),
+               "task_id": "step%d" % step, "status": status})
+
+
+def saw_work(ev, wf):
+    if not wf:
+        return False
+    for r in ev.read():
+        if r.get("workflow_id") == wf and r.get("event") in EVENT_NAMES:
+            return True
+    return False
+
+
+def cmd_init(args):
+    ev = need_events()
+    if ev is None:
+        return 1
+    root = project_root()
+    state = init_load(ev)
+    entry = state.get(root)
+    if not isinstance(entry, dict) or not isinstance(entry.get("step"), int) or not 1 <= entry["step"] <= 5:
+        entry = {"step": 1, "done": False, "name": os.path.basename(root) or "project"}
+    word = args[0] if args else ""
+
+    def save():
+        state[root] = entry
+        atomic_write(init_path(ev), json.dumps(state, indent=1))
+
+    if word == "reset" and len(args) == 1:
+        state.pop(root, None)
+        atomic_write(init_path(ev), json.dumps(state, indent=1))
+        return say("Setup for this project is cleared. Run tierflow init to start again.")
+    if word == "preset" and len(args) == 2:
+        name = args[1]
+        if name not in PRESETS:
+            return say("Pick one of: careful, normal, autopilot. Nothing changed.", 6, True)
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            return say("You pick the preset, not an agent. Nothing changed. Run this in a terminal: tierflow init preset %s" % name, 6, True)
+        sys.stdout.write("To set the preset to %s, type %s: " % (name, name))
+        sys.stdout.flush()
+        if sys.stdin.readline().strip() != name:
+            return say("Nothing changed.", 6, True)
+        atomic_write(os.path.join(ev.state_dir(), "preset.json"), json.dumps({"preset": name, "ts": round(time.time(), 3)}))
+        return say("Preset saved: %s. Next: tierflow init done" % name)
+    if word == "goal" and len(args) == 2:
+        text = " ".join(args[1].split())
+        if entry["step"] != 4:
+            return say("Not yet. You are on step %d of 5. Run tierflow init to see it. Nothing changed." % entry["step"], 6, True)
+        if not text or len(text) > 300:
+            return say("Give a goal of 1 to 300 characters. Nothing changed.", 6, True)
+        r = subprocess.run([sys.executable, os.path.join(HERE, "tf-mission"), "new", text, "--project", entry["name"]],
+                           cwd=root, capture_output=True, text=True, timeout=30)
+        path = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ""
+        if r.returncode != 0 or not path.endswith(".json"):
+            return say("TierFlow could not make the mission. Nothing changed.", 1, True)
+        entry["goal"], entry["workflow_id"] = text, os.path.basename(path)[:-5]
+        save()
+        init_event(ev, entry, 4)
+        return say("First mission created. Next: tierflow init done")
+    if word == "back" and len(args) == 1:
+        entry["step"], entry["done"] = max(1, entry["step"] - 1), False
+        save()
+        print(show_step(ev, root, entry))
+        save()
+        return 0
+    if word == "done" and len(args) == 1:
+        n = entry["step"]
+        if entry.get("done"):
+            return say("TierFlow is ready for this project. Nothing more to do.")
+        if n == 3 and not entry_preset(ev):
+            print(show_step(ev, root, entry))
+            return say("Pick a preset first. Nothing changed.", 3, True)
+        if n == 4 and not entry.get("workflow_id"):
+            print(show_step(ev, root, entry))
+            return say("Name a goal first. Nothing changed.", 3, True)
+        if n == 5:
+            if not saw_work(ev, entry.get("workflow_id")):
+                print(show_step(ev, root, entry))
+                return say("TierFlow has not seen work on that goal yet. Start it in Claude Code, then try again.", 3, True)
+            entry["done"] = True
+            save()
+            init_event(ev, entry, 5)
+            return say("TierFlow is ready for %s. Check progress any time: tierflow status" % entry["name"])
+        init_event(ev, entry, n)
+        entry["step"] = n + 1
+        save()
+        print(show_step(ev, root, entry))
+        save()
+        return 0
+    if args:
+        return say("Use: tierflow init [done | back | reset | preset <name> | goal \"<text>\"]", 6, True)
+    print(show_step(ev, root, entry))
+    save()
+    return 0
+
+
+# ---- dispatcher ---------------------------------------------------------------------------------------------
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        return say(USAGE, 0 if argv else 6, not argv)
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "status":
+        return cmd_status(rest, True)
+    if cmd == "now":
+        return cmd_now(rest)
+    if cmd == "open":
+        return cmd_open(rest)
+    if cmd == "init":
+        return cmd_init(rest)
+    if cmd in ("switch", "undo"):
+        return say("Switches come in 1.11, undo in 1.12. Nothing changed.", 3)
+    if cmd == "stop":
+        sys.stdout.flush()
+        os.execv(sys.executable, [sys.executable, os.path.join(HERE, "tf-stop")] + rest)
+    return say("tierflow: I do not know \"%s\". %s" % (cmd[:40], USAGE), 6, True)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except BrokenPipeError:
+        sys.exit(0)

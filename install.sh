@@ -1,30 +1,33 @@
 #!/usr/bin/env bash
 # tierflow installer (Linux/macOS). Needs bash + python3>=3.9. The claude CLI is optional.
 #
-#   ./install.sh [--yes] [--dry-run] [--scope user|project] [--no-hooks] [--migrate-vk]
+#   ./install.sh [--yes] [--dry-run] [--scope user|project] [--no-hooks] [--migrate-vk] [--services|--no-services]
 #   ./install.sh --check | --doctor | --uninstall
 #   curl -fsSL https://raw.githubusercontent.com/vahidkaargar/tierflow/main/install.sh | bash -s -- --yes
 #
 # Env: TF_HOME (kit copy, default ~/.local/share/tierflow)  TF_BIN (command links, default ~/.local/bin)
 #      TF_STATE (profile/missions/logs, default ~/.claude/tierflow)  TF_SRC_URL (other tarball for curl|bash)
-# Never edits Claude settings files and never handles API keys.
+# Never edits Claude settings files and never handles API keys. --dry-run changes nothing and never calls claude or the network.
+# The background service is on by default, but off on a laptop (battery found): --services forces it, --no-services skips it.
 set -euo pipefail
 
 TF_HOME="${TF_HOME:-$HOME/.local/share/tierflow}"
 TF_BIN="${TF_BIN:-$HOME/.local/bin}"
 TF_STATE="${TF_STATE:-$HOME/.claude/tierflow}"
 MKT="tierflow-kit"; PLUGIN="tierflow@$MKT"
-CMDS=(tf-route tf-setup tf-mission tf-launch tf-cloud tf-bridge tf-coord tf-budget tf-metrics tf-tune tf-doctor tf-jade tf-watch tf-watch-svc tf-watch-triage tf-watch-advise)
-SCOPE=user; YES=0; DRY=0; HOOKS=1; MIGRATE=0; ACTION=install
+CMDS=(tf-route tf-setup tf-mission tf-launch tf-cloud tf-bridge tf-coord tf-budget tf-metrics tf-tune tf-doctor tf-jade tf-watch tf-watch-svc tf-watch-triage tf-watch-advise tf tierflow tf-stop tf-events tf-watch-guard tf-watch-flake tf-supervisor)
+SCOPE=user; YES=0; DRY=0; HOOKS=1; MIGRATE=0; ACTION=install; SERVICES=auto
 
 say(){ printf '[tierflow] %s\n' "$*"; }
 warn(){ printf '[tierflow] WARN: %s\n' "$*" >&2; }
 die(){ printf '[tierflow] ERROR: %s\n' "$*" >&2; exit 1; }
 run(){ if [ "$DRY" = 1 ]; then say "dry-run: $*"; else "$@"; fi; }
+runq(){ if [ "$DRY" = 1 ]; then say "dry-run: $*"; else "$@" >/dev/null 2>&1; fi; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --yes|-y) YES=1;; --dry-run) DRY=1;; --no-hooks) HOOKS=0;; --migrate-vk) MIGRATE=1;;
+    --services) SERVICES=on;; --no-services) SERVICES=off;;
     --scope) SCOPE="${2:?}"; shift;;
     --check|--doctor|--uninstall) ACTION="${1#--}";;
     -h|--help) sed -n 2,10p "$0"; exit 0;;
@@ -34,7 +37,9 @@ done
 case "$SCOPE" in user|project) ;; *) die "--scope must be user or project";; esac
 
 CLAUDE="$(command -v claude 2>/dev/null || true)"
-have_plugin(){ [ -n "$CLAUDE" ] && "$CLAUDE" plugin list 2>/dev/null | grep -q "tierflow@"; }
+# Read-only claude calls are skipped in --dry-run too: a dry run never starts claude.
+claude_out(){ if [ "$DRY" = 0 ] && [ -n "$CLAUDE" ]; then "$CLAUDE" "$@" 2>/dev/null || true; fi; }
+have_plugin(){ local o; o="$(claude_out plugin list)"; case "$o" in *"tierflow@"*) return 0;; *) return 1;; esac; }
 
 # Locate the kit source: this script's folder, else download (curl | bash).
 SRC=""
@@ -42,8 +47,11 @@ if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "$(dirname "${BASH_SOURCE[0]}")/plugins/
   SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 elif [ "$ACTION" = install ]; then
   TF_SRC_URL="${TF_SRC_URL:-https://github.com/vahidkaargar/tierflow/archive/refs/heads/main.tar.gz}"
-  command -v curl >/dev/null && command -v tar >/dev/null || die "curl and tar are needed to fetch TF_SRC_URL."
-  TMP="$(mktemp -d)"; curl -fsSL "$TF_SRC_URL" | tar -xz -C "$TMP" --strip-components=1; SRC="$TMP"
+  if [ "$DRY" = 1 ]; then say "dry-run: fetch $TF_SRC_URL and unpack it (not downloaded)"
+  else
+    command -v curl >/dev/null && command -v tar >/dev/null || die "curl and tar are needed to fetch TF_SRC_URL."
+    TMP="$(mktemp -d)"; curl -fsSL "$TF_SRC_URL" | tar -xz -C "$TMP" --strip-components=1; SRC="$TMP"
+  fi
 fi
 
 preflight(){
@@ -51,6 +59,57 @@ preflight(){
   python3 -c 'import sys; sys.exit(0 if sys.version_info>=(3,9) else 1)' || die "python3 >= 3.9 needed."
   [ -n "$CLAUDE" ] || warn "claude CLI not found: plugin step will print manual commands instead."
 }
+
+# --no-hooks drops only the tf-hook.py entries (guard hooks). The tf-pulse.py entries (kill switch, event log) stay.
+strip_legacy_hooks(){
+  [ -f "$1" ] || return 0
+  python3 -I - "$1" <<'PY' || { warn "hooks.json not readable: removed it"; rm -f "$1"; }
+import json, os, sys
+p = sys.argv[1]
+d = json.load(open(p))
+hooks = d.get("hooks", {})
+for ev in list(hooks):
+    groups = []
+    for g in hooks[ev]:
+        g["hooks"] = [h for h in g.get("hooks", []) if "tf-hook.py" not in str(h.get("command", ""))]
+        if g["hooks"]:
+            groups.append(g)
+    if groups:
+        hooks[ev] = groups
+    else:
+        del hooks[ev]
+if hooks:
+    tmp = p + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(d, f, indent=2)
+    os.replace(tmp, p)
+else:
+    os.remove(p)
+PY
+}
+
+on_battery(){
+  if [ "${TF_TEST:-}" = 1 ] && [ -n "${TF_BATTERY:-}" ]; then [ "$TF_BATTERY" = yes ]; return; fi
+  if command -v pmset >/dev/null 2>&1; then case "$(pmset -g batt 2>/dev/null || true)" in *InternalBattery*) return 0;; esac; fi
+  local b; for b in /sys/class/power_supply/BAT*; do [ -e "$b" ] && return 0; done
+  return 1
+}
+
+# Is the "tf" name taken by something that is not ours? Sets FOREIGN.
+foreign_tf(){
+  FOREIGN=""
+  local cur="$TF_BIN/tf" t p
+  if [ -e "$cur" ] || [ -L "$cur" ]; then
+    t=""; [ -L "$cur" ] && t="$(readlink "$cur" 2>/dev/null || true)"
+    case "$t" in "$TF_HOME"/*) return 1;; esac
+    FOREIGN="$cur"; return 0
+  fi
+  p="$(command -v tf 2>/dev/null || true)"
+  if [ -n "$p" ]; then FOREIGN="$p"; return 0; fi
+  return 1
+}
+
+ours(){ local t; [ -L "$1" ] || return 1; t="$(readlink "$1" 2>/dev/null || true)"; case "$t" in "$TF_HOME"/*) return 0;; *) return 1;; esac; }
 
 do_doctor(){
   say "python3: $(python3 --version 2>&1)"
@@ -81,7 +140,7 @@ do_install(){
       NEW="$TF_HOME.new.$$"; rm -rf "$NEW"; mkdir -p "$NEW"
       for d in plugins .claude-plugin tests; do [ -d "$SRC/$d" ] && cp -R "$SRC/$d" "$NEW/$d"; done
       cp "$SRC/install.sh" "$SRC/README.md" "$SRC/LICENSE" "$NEW/" 2>/dev/null || true
-      [ "$HOOKS" = 1 ] || rm -f "$NEW/plugins/tierflow/hooks/hooks.json"
+      [ "$HOOKS" = 1 ] || strip_legacy_hooks "$NEW/plugins/tierflow/hooks/hooks.json"
       chmod +x "$NEW"/plugins/tierflow/bin/* "$NEW/install.sh"
       rm -rf "$TF_HOME.old"; [ -d "$TF_HOME" ] && mv "$TF_HOME" "$TF_HOME.old"
       mv "$NEW" "$TF_HOME" && rm -rf "$TF_HOME.old" || { [ -d "$TF_HOME.old" ] && mv "$TF_HOME.old" "$TF_HOME"; die "swap failed, rolled back"; }
@@ -89,38 +148,65 @@ do_install(){
   fi
   # 2. command links
   run mkdir -p "$TF_BIN" "$TF_STATE"
-  for c in "${CMDS[@]}"; do run ln -sfn "$TF_HOME/plugins/tierflow/bin/$c" "$TF_BIN/$c"; done
+  for c in "${CMDS[@]}"; do
+    tgt="$c"; [ "$c" = tierflow ] && tgt=tf   # tierflow is a second name for tf, always linked
+    if [ "$c" = tf ] && foreign_tf; then
+      say "tf is already used by $FOREIGN, so it was not linked. Use \`tierflow\` instead."
+      continue
+    fi
+    run ln -sfn "$TF_HOME/plugins/tierflow/bin/$tgt" "$TF_BIN/$c"
+  done
+  # ~/.tierflow -> state folder, only when nothing is there yet
+  if [ ! -e "$HOME/.tierflow" ] && [ ! -L "$HOME/.tierflow" ] && [ "$HOME/.tierflow" != "$TF_STATE" ]; then run ln -s "$TF_STATE" "$HOME/.tierflow"; fi
   [ -s "$TF_STATE/hooks-mode" ] || { [ "$DRY" = 1 ] || printf 'warn' > "$TF_STATE/hooks-mode"; }
   # 3. plugin registration (CLI optional)
   if [ -n "$CLAUDE" ]; then
     if [ "$MIGRATE" = 1 ]; then
-      "$CLAUDE" plugin uninstall vk@vk-kit >/dev/null 2>&1 && say "removed old vk@vk-kit" || true
-      "$CLAUDE" plugin uninstall ctx-card@vk-kit >/dev/null 2>&1 || true
-      "$CLAUDE" plugin marketplace remove vk-kit >/dev/null 2>&1 || true
-      [ -d "$HOME/.claude/vk/missions" ] && run cp -Rn "$HOME/.claude/vk/missions" "$TF_STATE/" && say "copied old missions"
+      if runq "$CLAUDE" plugin uninstall vk@vk-kit; then [ "$DRY" = 1 ] || say "removed old vk@vk-kit"; fi
+      runq "$CLAUDE" plugin uninstall ctx-card@vk-kit || true
+      runq "$CLAUDE" plugin marketplace remove vk-kit || true
+      if [ -d "$HOME/.claude/vk/missions" ]; then run cp -Rn "$HOME/.claude/vk/missions" "$TF_STATE/"; [ "$DRY" = 1 ] || say "copied old missions"; fi
     fi
-    if "$CLAUDE" plugin marketplace list 2>/dev/null | grep -q "$MKT"; then run "$CLAUDE" plugin marketplace update "$MKT" >/dev/null
-    else run "$CLAUDE" plugin marketplace add "$TF_HOME" >/dev/null; fi
-    if have_plugin; then run "$CLAUDE" plugin update "$PLUGIN" >/dev/null || warn "plugin update non-zero"
-    else run "$CLAUDE" plugin install "$PLUGIN" --scope "$SCOPE" >/dev/null; fi
-    say "plugin $PLUGIN ready (scope $SCOPE)"
+    case "$(claude_out plugin marketplace list)" in
+      *"$MKT"*) runq "$CLAUDE" plugin marketplace update "$MKT";;
+      *) runq "$CLAUDE" plugin marketplace add "$TF_HOME";;
+    esac
+    if have_plugin; then runq "$CLAUDE" plugin update "$PLUGIN" || warn "plugin update non-zero"
+    else runq "$CLAUDE" plugin install "$PLUGIN" --scope "$SCOPE"; fi
+    [ "$DRY" = 1 ] || say "plugin $PLUGIN ready (scope $SCOPE)"
   else
     say "manual: in Claude Code run: /plugin marketplace add $TF_HOME   then   /plugin install $PLUGIN"
   fi
   # 4. smoke test, no network
-  [ "$DRY" = 1 ] || { "$TF_BIN/tf-route" --help >/dev/null && "$TF_BIN/tf-mission" --help >/dev/null && "$TF_BIN/tf-setup" --help >/dev/null && "$TF_BIN/tf-launch" --help >/dev/null && "$TF_BIN/tf-cloud" --help >/dev/null && "$TF_BIN/tf-bridge" --help >/dev/null && "$TF_BIN/tf-budget" --help >/dev/null && "$TF_BIN/tf-metrics" --help >/dev/null && "$TF_BIN/tf-tune" --help >/dev/null && "$TF_BIN/tf-doctor" --help >/dev/null || warn "smoke test failed"; }
+  [ "$DRY" = 1 ] || { "$TF_BIN/tf-route" --help >/dev/null && "$TF_BIN/tf-mission" --help >/dev/null && "$TF_BIN/tf-setup" --help >/dev/null && "$TF_BIN/tf-launch" --help >/dev/null && "$TF_BIN/tf-cloud" --help >/dev/null && "$TF_BIN/tf-bridge" --help >/dev/null && "$TF_BIN/tf-budget" --help >/dev/null && "$TF_BIN/tf-metrics" --help >/dev/null && "$TF_BIN/tf-tune" --help >/dev/null && "$TF_BIN/tf-doctor" --help >/dev/null && "$TF_BIN/tf-events" --help >/dev/null && "$TF_BIN/tf-stop" --help >/dev/null && "$TF_BIN/tf-watch-guard" --help >/dev/null && "$TF_BIN/tf-supervisor" --help >/dev/null || warn "smoke test failed"; }
   case ":$PATH:" in *":$TF_BIN:"*) ;; *) warn "$TF_BIN not on PATH. Add: export PATH=\"$TF_BIN:\$PATH\"";; esac
+  # 5. background service: on by default, off on a laptop unless --services
+  local want=0
+  case "$SERVICES" in
+    on) want=1;;
+    off) say "background service skipped (--no-services). Add it later: tf-watch-svc install --yes";;
+    *) if on_battery; then say "laptop found (battery): no background service. Opt in with: ./install.sh --services"; else want=1; fi;;
+  esac
+  if [ "$want" = 1 ]; then run env TF_STATE="$TF_STATE" "$TF_HOME/plugins/tierflow/bin/tf-watch-svc" install --yes || warn "watch service did not install: run tf-watch-svc install --yes"; fi
+  # 6. narrow allow-list file for the owner (never edits Claude settings)
+  if [ "$DRY" = 1 ]; then say "dry-run: tf-setup perms"
+  else env TF_HOME="$TF_HOME" TF_STATE="$TF_STATE" python3 -I "$TF_HOME/plugins/tierflow/bin/tf-setup" perms >/dev/null 2>&1 || warn "tf-setup perms failed"; fi
   say "done. Default profile = Claude models (no setup). Restart Claude Code, then /tierflow:run <goal>."
-  say "To enable the watch service run: tf-watch-svc install --yes"
   say "Optional: /tierflow:setup to add an external API (e.g. openrouter.ai) or free 9router."
+  # the last line is the one command for the owner to run
+  local ap="$TF_STATE/apply-perms.sh"
+  case "$ap" in "$HOME"/*) ap="~${ap#"$HOME"}";; esac
+  case "$ap" in *[!A-Za-z0-9_./~-]*) ap="'$ap'";; esac
+  say "To allow the safe tf commands and add the status line, run this yourself (it backs up your settings first):"
+  printf 'bash %s\n' "$ap"
 }
 
 do_uninstall(){
   if [ -n "$CLAUDE" ]; then
-    "$CLAUDE" plugin uninstall "$PLUGIN" >/dev/null 2>&1 && say "plugin removed" || say "plugin was not installed"
-    "$CLAUDE" plugin marketplace remove "$MKT" >/dev/null 2>&1 || true
+    if runq "$CLAUDE" plugin uninstall "$PLUGIN"; then [ "$DRY" = 1 ] || say "plugin removed"; else say "plugin was not installed"; fi
+    runq "$CLAUDE" plugin marketplace remove "$MKT" || true
   fi
-  for c in "${CMDS[@]}"; do [ -L "$TF_BIN/$c" ] && run rm -f "$TF_BIN/$c"; done
+  for c in "${CMDS[@]}"; do if ours "$TF_BIN/$c"; then run rm -f "$TF_BIN/$c"; fi; done
   [ -d "$TF_HOME" ] && [ "$SRC" != "$TF_HOME" ] && run rm -rf "${TF_HOME:?}"
   say "kept $TF_STATE (profile, missions, logs)"
 }

@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""tf-stop: the kill switch. Python 3.9+, stdlib only.
+
+  tf-stop --all [--reason TEXT]      stop everything: write stop/ALL, tell every tracked tf-watch job to stop
+  tf-stop <session id> [--reason T]  stop one session: write stop/<id>
+  tf-stop --status                   say what is stopped (rc 0)
+  tf-stop --resume [<session id>]    clear a stop. Needs a person at a terminal who types the word "resume" (rc 6 else)
+
+While a stop file exists, the pulse hook denies every tool call (see hooks/tf-pulse.py) and
+`tf-mission step <id> doing` is refused. An agent may stop, never resume: this stops accidents, not a determined bypass.
+Exit: 0 ok, 6 bad input or refused.
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+TERMINAL = ("done", "failed", "killed", "lost", "gone", "kill_pending")
+
+
+def load(name, fname):
+    """Load a sibling tool read-only. None when it cannot be loaded."""
+    try:
+        ld = importlib.machinery.SourceFileLoader(name, os.path.join(HERE, fname))
+        spec = importlib.util.spec_from_loader(name, ld)
+        mod = importlib.util.module_from_spec(spec)
+        ld.exec_module(mod)
+        return mod
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def say(msg, rc=0, err=False):
+    print(msg, file=sys.stderr if err else sys.stdout)
+    return rc
+
+
+def stop_dir(ev):
+    return os.path.join(ev.state_dir(), "stop")
+
+
+def write_stop(ev, name, reason, by):
+    d = stop_dir(ev)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".stop-", dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"ts": round(time.time(), 3), "reason": ev.mask_secrets(reason)[:200], "by": by}, f)
+        os.replace(tmp, os.path.join(d, name))
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def stop_jobs():
+    """Tell every tracked tf-watch job to stop (SIGTERM, then tf-watch's own safe-kill steps). Returns the count."""
+    w = load("tf_watch_ro", "tf-watch")
+    if w is None:
+        return 0
+    n = 0
+    try:
+        for t in w.list_tasks():
+            if t.get("state") in TERMINAL or not t.get("state"):
+                continue
+            try:
+                if w.do_stop(t, "STOP", manual=True):
+                    n += 1
+            except Exception:  # noqa: BLE001  one bad task must not hide the others
+                continue
+    except Exception:  # noqa: BLE001
+        pass
+    return n
+
+
+def cmd_status(ev):
+    d = stop_dir(ev)
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        names = []
+    names = [x for x in names if not x.startswith(".")]
+    if not names:
+        return say("TierFlow is running normally. Nothing is stopped.")
+    lines = ["TierFlow is stopped."]
+    for nm in names:
+        why = ev._stop_reason(os.path.join(d, nm))
+        lines.append("- %s: %s" % ("everything" if nm == "ALL" else "one session", why or "stopped"))
+    lines.append("To start again, run tf-stop --resume in a terminal and type resume.")
+    return say("\n".join(lines))
+
+
+def cmd_resume(ev, target):
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return say("Resume needs a person at a terminal. Nothing changed. Open a terminal and run: tf-stop --resume", 6, True)
+    d = stop_dir(ev)
+    try:
+        names = [x for x in sorted(os.listdir(d)) if not x.startswith(".")]
+    except OSError:
+        names = []
+    if target:
+        names = [x for x in names if x == ev.safe_id(target)]
+    if not names:
+        return say("Nothing is stopped.")
+    sys.stdout.write("This starts TierFlow again. Type resume to confirm: ")
+    sys.stdout.flush()
+    try:
+        word = sys.stdin.readline().strip()
+    except (OSError, KeyboardInterrupt):
+        word = ""
+    if word != "resume":
+        return say("Nothing changed. TierFlow is still stopped.", 6, True)
+    for nm in names:
+        try:
+            os.unlink(os.path.join(d, nm))
+        except OSError:
+            pass
+    ev.append({"event": "tf.stop", "session_id": None if not target else target, "status": "ok", "verdict": "resume"})
+    return say("TierFlow runs again.")
+
+
+def main(argv):
+    ev = load("tf_events_ro", "tf-events")
+    if ev is None:
+        return say("tf-stop: cannot load tf-events. Nothing changed.", 6, True)
+    args = list(argv)
+    reason, target, resume, status, all_ = "stopped by request", None, False, False, False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--reason" and i + 1 < len(args):
+            reason = args[i + 1]
+            i += 1
+        elif a == "--all":
+            all_ = True
+        elif a == "--status":
+            status = True
+        elif a == "--resume":
+            resume = True
+        elif a in ("-h", "--help"):
+            print(__doc__)
+            return 0
+        elif a.startswith("-") or target is not None:
+            return say("tf-stop: unknown option. Try: tf-stop --all | <session> | --status | --resume", 6, True)
+        else:
+            target = a
+        i += 1
+    if status:
+        return cmd_status(ev)
+    if resume:
+        return cmd_resume(ev, None if all_ else target)
+    if not all_ and not target:
+        return say("tf-stop: say what to stop. Use tf-stop --all, or tf-stop <session>.", 6, True)
+    by = "owner" if sys.stdin.isatty() else "agent"
+    try:
+        write_stop(ev, "ALL" if all_ else ev.safe_id(target), reason, by)
+    except OSError:
+        return say("tf-stop: could not write the stop file. Nothing changed.", 6, True)
+    jobs = stop_jobs() if all_ else 0
+    ev.append({"event": "tf.stop", "session_id": None if all_ else target, "status": "ok", "verdict": "all" if all_ else "session"})
+    msg = "TierFlow is stopped%s." % ("" if all_ else " for that session")
+    if all_:
+        msg += " Told %d running job%s to stop." % (jobs, "" if jobs == 1 else "s")
+    return say(msg + " To start again, run this in a terminal and type resume: tf-stop --resume")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except BrokenPipeError:
+        sys.exit(0)

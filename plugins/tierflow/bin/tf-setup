@@ -288,6 +288,9 @@ def cmd_perms(_):
         "Bash(tf-metrics:*)",  # tf-metrics writes only the ledger under the tierflow state folder
         "Bash(tf-tune:*)",  # tf-tune writes only under the tierflow state folder (tuning/); never hooks or settings
         "Bash(tf-doctor:*)",  # tf-doctor init writes .tierflow/ contract files once; probe and parity only read
+        # 1.10 read-only views. Never tf-stop --resume, tf-stop --all or tf-watch-guard scan --apply: those stay with the owner.
+        "Bash(tf status:*)", "Bash(tf now:*)", "Bash(tierflow status:*)", "Bash(tierflow now:*)",
+        "Bash(tf-events:*)", "Bash(tf-watch-guard scan)", "Bash(tf-watch-guard scan --json)", "Bash(tf-stop --status)",
         f"Read(/{home}/**)",  # two slashes: Claude Code reads "/x" as relative to the settings file
         "Agent(tierflow:scout)", "Agent(tierflow:sprinter)", "Agent(tierflow:builder)",
         "Agent(tierflow:verifier)", "Agent(tierflow:leader)"]}}

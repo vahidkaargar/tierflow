@@ -1,0 +1,462 @@
+#!/usr/bin/env python3
+"""tf-events: the TierFlow event log (library + CLI). Python 3.9+, stdlib only.
+
+One JSON line per event in $TF_STATE/events/YYYY-MM-DD.jsonl (local date), append-only, one O_APPEND write per
+line (< 4 KB). Written by hooks/tf-pulse.py and by the guard, flake, supervisor, stop and init tools.
+Never logs tool input text. Every string is passed through the shared secret mask before it is written.
+
+CLI:
+  tf-events tail [--n N]                 last N events as JSON lines (default 20)
+  tf-events replay <workflow_id> [--json]
+  tf-events summary [--json]             the status line plus Needs you / Running / Done today
+  tf-events line                         the one status line
+
+Library (load with importlib SourceFileLoader):
+  append(rec) -> None                    adds ts and v; masks strings; never raises
+  read(day=None, since=None)             iterator of events (day "YYYY-MM-DD" or all days; since = epoch seconds)
+  stopped(sid=None) -> str | None        reason when stop/ALL or stop/<sid> exists
+  safe_id(sid) -> str                    the file name a session id maps to (stop/<id>, heartbeats/<id>.json)
+  summary(now=None) -> dict              jobs_running, waiting, budget_pct, healthy, problems, running, needs, done_today
+  status_line(s) -> str
+  replay(workflow_id) -> list[dict]
+
+Event fields (v 1, flat; the OTel GenAI names they map to are listed in the docs, unverified):
+  ts v event session_id trace_id span_id parent_span_id project workflow_id task_id agent model model_version
+  tokens_in tokens_out tool latency_ms retry_count loop_count repeat_hash eval_score verdict status failed
+Event names: SessionStart PreToolUse PostToolUse Stop SubagentStop tf.stop tf.guard tf.flake tf.supervisor tf.init.
+
+Env: TF_STATE (default ~/.claude/tierflow).
+"""
+import glob
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+
+FIELDS = ("ts", "v", "event", "session_id", "trace_id", "span_id", "parent_span_id", "project", "workflow_id",
+          "task_id", "agent", "model", "model_version", "tokens_in", "tokens_out", "tool", "latency_ms",
+          "retry_count", "loop_count", "repeat_hash", "eval_score", "verdict", "status", "failed")
+LINE_MAX = 3900          # one O_APPEND write stays atomic below the pipe/page size
+DAILY_TOKENS = 2000000   # default daily budget (a guess): $TF_STATE/budget.json daily_tokens overrides
+RETRY_MAX = 4            # default "of" in "try 2 of 4"
+RUNNING_AGE = 600        # a session whose last event is newer than this and is not Stop counts as running
+SAFE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+TERMINAL = ("done", "failed", "killed", "lost", "gone")  # tf-watch task states that are over
+
+
+# tf-mask:begin  one masking rule; this block is the same text in tf-hook.py, tf-watch-advise and tf-watch-triage
+_MASK_NAME = r"[A-Za-z0-9_.-]*(?:pass(?!ed|ing)|token|secret|key|auth|credential)[A-Za-z0-9_.-]*"
+_MASK_RES = [
+    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@:]+:[^\s/@]*@"), r"\1***@"),
+    (re.compile(r'(?i)("' + _MASK_NAME + r'"\s*:\s*)("(?:[^"\\]|\\.)*"|[^\s,}\]]+)'), r'\1"***"'),
+    (re.compile(r"(?i)(--" + _MASK_NAME + r")(\s+)(\"[^\"]*\"|'[^']*'|[^\s-]\S*)"), r"\1\2***"),
+    (re.compile(r"(?i)(?<![A-Za-z0-9_.-])(" + _MASK_NAME + r")(\s*[=:]\s*)"
+                r"((?:(?:bearer|basic)\s+)?(?:\"[^\"]*\"|'[^']*'|[^\s,;&\"']+))"), r"\1\2***"),
+    (re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]{6,}"), r"\1 ***"),
+    (re.compile(r"(?i)\b(basic)\s+[A-Za-z0-9+/]{8,}={0,2}"), r"\1 ***"),
+    (re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{6,}"), "***"),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{6,}"), "***"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{6,}"), "***"),
+    (re.compile(r"\bxox[abprso]-[A-Za-z0-9-]{4,}"), "***"),
+    (re.compile(r"\bAKIA[0-9A-Z]{8,}"), "***"),
+    (re.compile(r"\b[0-9a-fA-F]{32,}\b"), "***"),
+    (re.compile(r"[A-Za-z0-9+/_-]{40,}={0,2}"), "***"),
+]
+
+
+def mask_secrets(s):
+    s = str(s)
+    for rx, rep in _MASK_RES:
+        s = rx.sub(rep, s)
+    return s
+# tf-mask:end
+
+
+def state_dir():
+    return os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+
+
+def events_dir():
+    return os.path.join(state_dir(), "events")
+
+
+def safe_id(sid):
+    """File-name form of a session id: itself when plain, else a short hash. Never a path."""
+    s = str(sid) if sid is not None else ""
+    if SAFE_RE.match(s):
+        return s
+    return "h" + hashlib.sha256(s.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def day_of(ts):
+    return time.strftime("%Y-%m-%d", time.localtime(ts))
+
+
+def _clean(v, n=300):
+    if isinstance(v, str):
+        v = mask_secrets(v)
+        return v if len(v) <= n else v[:n]
+    if isinstance(v, (list, tuple)):
+        return [_clean(x, n) for x in v][:20]
+    if isinstance(v, dict):
+        return {str(k)[:60]: _clean(x, n) for k, x in list(v.items())[:30]}
+    return v
+
+
+def append(rec):
+    """Add one event. ts and v are filled in. Masks every string. Never raises, never blocks."""
+    try:
+        r = dict(rec)
+        r.setdefault("ts", round(time.time(), 3))
+        r.setdefault("v", 1)
+        r = _clean(r)
+        data = json.dumps(r, separators=(",", ":"), ensure_ascii=False, default=str)
+        if len(data.encode("utf-8")) > LINE_MAX:
+            r = _clean(r, 80)
+            data = json.dumps(r, separators=(",", ":"), ensure_ascii=False, default=str)
+            while len(data.encode("utf-8")) > LINE_MAX and len(r) > 6:
+                r.pop(sorted(r, key=lambda k: -len(json.dumps(r[k], default=str)))[0])
+                data = json.dumps(r, separators=(",", ":"), ensure_ascii=False, default=str)
+        d = events_dir()
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        fd = os.open(os.path.join(d, day_of(r["ts"] if isinstance(r.get("ts"), (int, float)) else time.time()) + ".jsonl"),
+                     os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, (data + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+    except Exception:  # noqa: BLE001  logging must never break the caller
+        pass
+
+
+def _day_files(day=None):
+    d = events_dir()
+    if day:
+        return [os.path.join(d, day + ".jsonl")]
+    return sorted(glob.glob(os.path.join(glob.escape(d), "????-??-??.jsonl")))
+
+
+def read(day=None, since=None):
+    """Yield events oldest first. day = "YYYY-MM-DD" or None for every day. since = epoch seconds."""
+    for path in _day_files(day):
+        try:
+            f = open(path, encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        with f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(r, dict):
+                    continue
+                if since is not None and not (isinstance(r.get("ts"), (int, float)) and r["ts"] >= since):
+                    continue
+                yield r
+
+
+def replay(workflow_id):
+    rows = [r for r in read() if r.get("workflow_id") == workflow_id]
+    rows.sort(key=lambda r: r.get("ts") or 0)
+    return rows
+
+
+def _stop_reason(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            d = json.load(f)
+        if isinstance(d, dict) and d.get("reason"):
+            return mask_secrets(str(d["reason"]))[:200]
+    except (OSError, ValueError):
+        pass
+    return "stopped"
+
+
+def stopped(sid=None):
+    """Reason string when stop/ALL, or stop/<sid>, exists. None when running is allowed."""
+    base = os.path.join(state_dir(), "stop")
+    p = os.path.join(base, "ALL")
+    if os.path.lexists(p):
+        return _stop_reason(p)
+    if sid:
+        p = os.path.join(base, safe_id(sid))
+        if os.path.lexists(p):
+            return _stop_reason(p)
+    return None
+
+
+# ---- summary -------------------------------------------------------------------------------------------------
+
+def _load_json(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def _num(v, default):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 else default
+
+
+def _scan_events(now):
+    """({sid: [last_event, last_ts, project, workflow_id, task_id]}, tokens_today), incremental per day file."""
+    st = state_dir()
+    cache_path = os.path.join(st, "events", ".cache", "summary.json")
+    cache = _load_json(cache_path, {})
+    if not isinstance(cache, dict) or cache.get("v") != 1:
+        cache = {"v": 1, "files": {}}
+    files = cache.setdefault("files", {})
+    today = day_of(now)
+    days = [day_of(now - 86400), today]
+    changed = False
+    for key in list(files):
+        if key not in days:
+            del files[key]
+            changed = True
+    for day in days:
+        path = os.path.join(st, "events", day + ".jsonl")
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            if day in files:
+                del files[day]
+                changed = True
+            continue
+        ent = files.get(day)
+        if not isinstance(ent, dict) or ent.get("off", 0) > size:
+            ent = {"off": 0, "sessions": {}, "tokens": 0}
+        if ent["off"] == size and day in files:
+            continue
+        try:
+            with open(path, "rb") as f:
+                f.seek(ent["off"])
+                chunk = f.read()
+        except OSError:
+            continue
+        cut = chunk.rfind(b"\n") + 1  # only whole lines; a partial last line is read next time
+        for raw in chunk[:cut].split(b"\n"):
+            try:
+                r = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(r, dict) or r.get("event") not in ("SessionStart", "PreToolUse", "PostToolUse", "Stop", "SubagentStop"):
+                continue
+            sid = r.get("session_id")
+            if not sid or not isinstance(r.get("ts"), (int, float)):
+                continue
+            old = ent["sessions"].get(sid)
+            if old is None or r["ts"] >= old[1]:
+                ent["sessions"][sid] = [r["event"], r["ts"], r.get("project") or "", r.get("workflow_id") or "", r.get("task_id") or ""]
+            if r["event"] in ("Stop", "SubagentStop"):
+                for k in ("tokens_in", "tokens_out"):
+                    if isinstance(r.get(k), (int, float)):
+                        ent["tokens"] += int(r[k])
+        ent["off"] += cut
+        files[day] = ent
+        changed = True
+    if changed:
+        try:
+            os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+            tmp = cache_path + ".%d.tmp" % os.getpid()
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cache, f)
+            os.replace(tmp, cache_path)
+        except OSError:
+            pass
+    sessions = {}
+    for day in days:
+        for sid, v in (files.get(day) or {}).get("sessions", {}).items():
+            if sid not in sessions or v[1] >= sessions[sid][1]:
+                sessions[sid] = v
+    return sessions, int((files.get(today) or {}).get("tokens", 0))
+
+
+def _missions():
+    """[(project, mission dict, mtime)] for every mission file."""
+    out = []
+    root = os.path.join(state_dir(), "missions")
+    for path in glob.glob(os.path.join(glob.escape(root), "*", "*.json")):
+        m = _load_json(path)
+        if isinstance(m, dict):
+            try:
+                mt = os.path.getmtime(path)
+            except OSError:
+                mt = 0
+            out.append((os.path.basename(os.path.dirname(path)), m, mt))
+    return out
+
+
+def _retry_max():
+    for p in (os.path.join(state_dir(), "coord-rules.json"), os.path.join(state_dir(), "coord", "coord-rules.json")):
+        d = _load_json(p)
+        if isinstance(d, dict) and isinstance(d.get("retry_max"), int) and not isinstance(d["retry_max"], bool) and d["retry_max"] > 0:
+            return d["retry_max"]
+    return RETRY_MAX
+
+
+def _short(s, n=80):
+    s = " ".join(str(s or "").split())
+    return s if len(s) <= n else s[:n - 1] + "…"
+
+
+def summary(now=None):
+    now = time.time() if now is None else float(now)
+    st = state_dir()
+    sessions, tokens = _scan_events(now)
+    missions = _missions()
+    retry_max = _retry_max()
+    by_id = {}
+    for proj, m, _mt in missions:
+        by_id[(str(m.get("id", "")))] = (proj, m)
+    running, needs, done_today = [], [], []
+    for sid, (ev, ts, proj, wf, task) in sorted(sessions.items(), key=lambda kv: -kv[1][1]):
+        if ev == "Stop" or now - ts >= RUNNING_AGE:
+            continue
+        label, tr = "Working in %s" % (proj or "a project"), 1
+        pm = by_id.get(wf)
+        if pm:
+            label = _short(pm[1].get("goal") or label)
+            stp = (pm[1].get("steps") or {}).get(task)
+            if isinstance(stp, dict):
+                try:
+                    tr = max(1, int(stp.get("attempt") or 1))
+                except (TypeError, ValueError):
+                    tr = 1
+        running.append({"label": label, "try": tr, "of": max(retry_max, tr), "project": proj})
+    tdir = os.path.join(st, "watch", "tasks")
+    try:
+        names = sorted(os.listdir(tdir))
+    except OSError:
+        names = []
+    for nm in names:
+        if not nm.endswith(".json"):
+            continue
+        t = _load_json(os.path.join(tdir, nm))
+        if not isinstance(t, dict) or t.get("state") in TERMINAL or not t.get("state"):
+            continue
+        running.append({"label": _short(t.get("note") or ("Running " + str(t.get("cmd0") or "a command"))), "try": 1, "of": 1,
+                        "project": os.path.basename(str(t.get("cwd") or "")) or ""})
+    today = day_of(now)
+    for proj, m, mt in missions:
+        status, goal = m.get("status"), _short(m.get("goal") or m.get("id") or "a mission")
+        if status == "BLOCKED":
+            needs.append({"text": "Mission \"%s\" in %s is blocked." % (goal, proj),
+                          "recommend": "Read why it is blocked, then tell the leader how to go on.",
+                          "next_if": {"unblock": "The mission goes on from where it stopped.", "leave": "The mission stays paused."}})
+        elif status == "IN_PROGRESS":
+            for sid_, stp in sorted((m.get("steps") or {}).items()):
+                if isinstance(stp, dict) and stp.get("state") == "blocked":
+                    needs.append({"text": "Step %s of \"%s\" is blocked%s." % (sid_, goal, (": " + _short(stp.get("note"), 60)) if stp.get("note") else ""),
+                                  "recommend": "Answer what it needs so the job can go on.",
+                                  "next_if": {"answer": "The step restarts.", "no answer": "The job waits."}})
+        elif status == "DONE" and day_of(mt) == today:
+            pr = ""
+            for stp in (m.get("steps") or {}).values():
+                if isinstance(stp, dict) and stp.get("pr"):
+                    pr = str(stp["pr"])
+                    break
+            done_today.append({"label": goal, "pr": pr})
+    try:
+        stops = sorted(os.listdir(os.path.join(st, "stop")))
+    except OSError:
+        stops = []
+    for nm in stops:
+        why = _stop_reason(os.path.join(st, "stop", nm))
+        needs.append({"text": "TierFlow is stopped%s: %s." % (" for one session" if nm != "ALL" else "", why),
+                      "recommend": "Fix the cause, then resume with tf-stop --resume.",
+                      "next_if": {"resume": "Workers start again.", "keep stopped": "Nothing runs."}})
+    init = _load_json(os.path.join(st, "init.json"), {})
+    if isinstance(init, dict):
+        for root, v in sorted(init.items()):
+            if isinstance(v, dict) and not v.get("done") and isinstance(v.get("step"), int) and 1 <= v["step"] <= 5:
+                needs.append({"text": "First-run setup for %s waits at step %d of 5." % (os.path.basename(str(root)) or "a project", v["step"]),
+                              "recommend": "Run tf init and do the next step.",
+                              "next_if": {"done": "Setup moves to the next step.", "later": "Setup waits."}})
+    problems = []
+    if os.path.exists(os.path.join(st, "watch", "installed")):
+        hb = _load_json(os.path.join(st, "watch", "heartbeat"), None)
+        if not isinstance(hb, dict):
+            problems.append("The background watcher has no heartbeat.")
+        else:
+            iv = _num(hb.get("interval"), 60)
+            if now - (hb.get("ts") or 0) > 3 * iv:
+                problems.append("The background watcher stopped answering.")
+    budget = _load_json(os.path.join(st, "budget.json"), {})
+    daily = _num(budget.get("daily_tokens") if isinstance(budget, dict) else None, DAILY_TOKENS)
+    return {"jobs_running": len(running), "waiting": len(needs), "budget_pct": int(tokens * 100 / daily),
+            "healthy": not problems, "problems": problems, "running": running, "needs": needs, "done_today": done_today}
+
+
+def status_line(s):
+    tail = "all healthy" if s.get("healthy") else "%d problems" % len(s.get("problems") or [1])
+    return "TierFlow · %d jobs running · %d waiting on you · today %d%% of budget · %s" % (
+        s.get("jobs_running", 0), s.get("waiting", 0), s.get("budget_pct", 0), tail)
+
+
+# ---- CLI -----------------------------------------------------------------------------------------------------
+
+def _fmt(r):
+    t = time.strftime("%H:%M:%S", time.localtime(r["ts"])) if isinstance(r.get("ts"), (int, float)) else "--:--:--"
+    bits = [t, str(r.get("event", "?")), str(r.get("agent") or ""), str(r.get("tool") or ""), str(r.get("status") or "")]
+    return " ".join(b for b in bits if b)
+
+
+def main(argv):
+    import argparse
+    ap = argparse.ArgumentParser(prog="tf-events", add_help=True)
+    sub = ap.add_subparsers(dest="cmd")
+    s = sub.add_parser("tail")
+    s.add_argument("--n", type=int, default=20)
+    s = sub.add_parser("replay")
+    s.add_argument("workflow_id")
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("summary")
+    s.add_argument("--json", action="store_true")
+    sub.add_parser("line")
+    try:
+        a = ap.parse_args(argv)
+    except SystemExit as e:
+        return 0 if e.code in (0, None) else 6
+    if a.cmd == "tail":
+        rows = list(read(day_of(time.time())))
+        if len(rows) < a.n:
+            rows = list(read())
+        for r in rows[-max(a.n, 0):]:
+            print(json.dumps(r, separators=(",", ":")))
+    elif a.cmd == "replay":
+        for r in replay(a.workflow_id):
+            print(json.dumps(r, separators=(",", ":")) if a.json else _fmt(r))
+    elif a.cmd == "summary":
+        s_ = summary()
+        if a.json:
+            print(json.dumps(s_, indent=1))
+        else:
+            print(status_line(s_))
+            for title, key in (("Needs you", "needs"), ("Running", "running"), ("Done today", "done_today")):
+                if s_[key]:
+                    print(title + ":")
+                    for it in s_[key]:
+                        if key == "needs":
+                            print("  - %s Recommended: %s" % (it["text"], it["recommend"]))
+                        elif key == "running":
+                            print("  - %s, try %d of %d" % (it["label"], it["try"], it["of"]))
+                        else:
+                            print("  - %s%s" % (it["label"], (" " + it["pr"]) if it["pr"] else ""))
+    elif a.cmd == "line":
+        print(status_line(summary()))
+    else:
+        ap.print_usage(sys.stderr)
+        return 6
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        rc = main(sys.argv[1:])
+    except BrokenPipeError:
+        rc = 0
+    sys.exit(rc)

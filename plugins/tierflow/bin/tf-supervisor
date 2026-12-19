@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""tf-supervisor: restarts the tf-watch daemon when it stops beating. Stdlib only. Oneshot (a timer runs it every 5 min).
+
+Usage:
+  tf-supervisor check [--json]   read $TF_STATE/watch/heartbeat; if it is older than 3 x its interval, restart the service
+Restart: Linux `systemctl --user restart tf-watchd`; macOS `launchctl kickstart -k gui/<uid>/com.tierflow.watchd`.
+Every restart adds a row to $TF_STATE/watch/incidents.jsonl and a tf.supervisor event (when tf-events is present).
+After 3 restarts in 1 hour it stops trying: one sev 3 finding, one line for the leader, rc 4.
+Env (test seams, only with TF_TEST=1): TF_WATCH_NOW (clock), TF_WATCH_SVC_OS (linux|darwin), TF_WATCH_SVC_RUN (file:
+the restart command is appended there, nothing is run).
+Exit: 0 ok or restarted, 3 watch not installed, 4 gave up (or the restart command failed), 6 usage.
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import time
+
+LABEL = "com.tierflow.watchd"
+UNIT = "tf-watchd"
+MAX_RESTARTS = 3
+WINDOW = 3600
+
+
+def _test():
+    return os.environ.get("TF_TEST") == "1"
+
+
+def state():
+    return os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+
+
+def watch(*p):
+    return os.path.join(state(), "watch", *p)
+
+
+def now():
+    if _test() and os.environ.get("TF_WATCH_NOW"):
+        try:
+            return float(os.environ["TF_WATCH_NOW"])
+        except ValueError:
+            pass
+    return time.time()
+
+
+def platform():
+    if _test() and os.environ.get("TF_WATCH_SVC_OS"):
+        return os.environ["TF_WATCH_SVC_OS"]
+    return "darwin" if sys.platform == "darwin" else "linux"
+
+
+def load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, type(default)) else default
+    except (OSError, ValueError):
+        return default
+
+
+def rows(path):
+    out = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for ln in f:
+                try:
+                    r = json.loads(ln)
+                except ValueError:
+                    continue
+                if isinstance(r, dict):
+                    out.append(r)
+    except OSError:
+        pass
+    return out
+
+
+def append_row(path, row):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.write(fd, (json.dumps(row, separators=(",", ":")) + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+def sibling(name, fname):
+    p = os.path.join(os.path.dirname(os.path.realpath(__file__)), fname)
+    if not os.path.isfile(p):
+        return None
+    try:
+        loader = importlib.machinery.SourceFileLoader(name, p)
+        spec = importlib.util.spec_from_loader(name, loader)
+        m = importlib.util.module_from_spec(spec)
+        loader.exec_module(m)
+        return m
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def emit(ts, verdict, status):
+    ev = sibling("tf_events_sup", "tf-events")
+    if ev is None:
+        return
+    try:
+        ev.append({"ts": ts, "v": 1, "event": "tf.supervisor", "verdict": verdict, "status": status})
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def restart_cmd():
+    if platform() == "darwin":
+        return ["launchctl", "kickstart", "-k", "gui/%d/%s" % (os.getuid(), LABEL)]
+    return ["systemctl", "--user", "restart", UNIT]
+
+
+def run(cmd):
+    rec = os.environ.get("TF_WATCH_SVC_RUN") if _test() else None
+    if rec:
+        with open(rec, "a", encoding="utf-8") as f:
+            f.write(" ".join(cmd) + "\n")
+        return 0
+    env = dict(os.environ)
+    if platform() != "darwin" and not env.get("XDG_RUNTIME_DIR"):
+        env["XDG_RUNTIME_DIR"] = "/run/user/%d" % os.getuid()
+    try:
+        return subprocess.run(cmd, env=env, timeout=30).returncode
+    except (OSError, subprocess.SubprocessError):
+        return 127
+
+
+def finding(ts, line):
+    core = sibling("tf_watch_core_sup", "tf-watch")
+    if core is not None:
+        try:
+            core.append_finding("supervisor", "", "supervisor-gave-up", 3, line, ts)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def check():
+    """-> (rc, result dict)."""
+    t = now()
+    if not os.path.isfile(watch("installed")):
+        return 3, {"result": "not-installed"}
+    hb = load_json(watch("heartbeat"), {})
+    iv = hb.get("interval")
+    iv = float(iv) if isinstance(iv, (int, float)) and iv > 0 else 60.0
+    ts = hb.get("ts")
+    age = (t - float(ts)) if isinstance(ts, (int, float)) else None
+    limit = 3 * iv
+    if age is not None and age <= limit:
+        return 0, {"result": "ok", "age": int(age), "limit": int(limit)}
+    inc = watch("incidents.jsonl")
+    recent = [r for r in rows(inc) if r.get("kind") == "supervisor-restart" and t - float(r.get("ts") or 0) < WINDOW]
+    if len(recent) >= MAX_RESTARTS:
+        said = [r for r in rows(inc) if r.get("kind") == "supervisor-gave-up" and t - float(r.get("ts") or 0) < WINDOW]
+        line = "The background watcher keeps stopping: %d restarts in the last hour did not help. Check it with tf-watch check." % len(recent)
+        if not said:
+            append_row(inc, {"ts": t, "kind": "supervisor-gave-up", "restarts": len(recent)})
+            finding(t, line)
+            emit(t, "gave-up", "error")
+        return 4, {"result": "gave-up", "restarts": len(recent), "line": line}
+    cmd = restart_cmd()
+    rc = run(cmd)
+    append_row(inc, {"ts": t, "kind": "supervisor-restart", "age": None if age is None else int(age), "cmd": " ".join(cmd),
+                     "rc": rc})
+    emit(t, "restart", "ok" if rc == 0 else "error")
+    if rc != 0:
+        return 4, {"result": "restart-failed", "rc": rc}
+    return 0, {"result": "restarted", "age": None if age is None else int(age), "restarts_last_hour": len(recent) + 1}
+
+
+def main():
+    p = argparse.ArgumentParser(prog="tf-supervisor")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("check")
+    c.add_argument("--json", action="store_true")
+    try:
+        a = p.parse_args()
+    except SystemExit as e:
+        return 6 if e.code else 0
+    rc, res = check()
+    if a.json:
+        print(json.dumps(res))
+    else:
+        msg = {"not-installed": "tf-watch service is not installed", "ok": "watch is beating",
+               "restarted": "watch had stopped: restarted it", "restart-failed": "watch had stopped: restart failed",
+               "gave-up": res.get("line", "gave up")}[res["result"]]
+        print(msg)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

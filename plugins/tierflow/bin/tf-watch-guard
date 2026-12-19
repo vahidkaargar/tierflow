@@ -1,0 +1,565 @@
+#!/usr/bin/env python3
+"""tf-watch-guard: stall, hang, loop and goal-drift rules over session heartbeats. Stdlib only.
+
+Library (the tf-watch daemon calls it): step(core, now_) -> list of finding dicts. core is the loaded tf-watch module;
+findings go out through core.append_finding(tid, sid, pattern, sev, line, ts) and, when tf-events is present, as
+tf.guard events. A loop guard also writes $TF_STATE/stop/<sid> (the stop file every hook checks).
+
+Usage:
+  tf-watch-guard scan [--json] [--apply]     check every heartbeat; without --apply nothing is written
+  tf-watch-guard drift [--project P] [--json]  goal-drift score for each IN_PROGRESS mission (read-only)
+
+Rules (defaults in $TF_STATE/guard.json, same keys):
+  worker-stall  state busy, no beat for 180 s, no transcript growth and no new commit since the last beat (sev 3)
+  worker-hang   in a tool call for 600 s with no output growth; a watched run with its own deadline gets deadline x 1.1 (sev 3)
+  loop-guard    loop_count >= 3, or the mission step failed on attempt >= 3, or tokens >= 80% of the tier budget
+                with no commit since the session began: writes the stop file (sev 3)
+  goal-drift    every 30 min per mission: > 50% of changed files outside the steps' files and commit words share
+                < 10% with the goal. Advice only (sev 1).
+At most one finding per session per state change (the beat or tool start that began the episode is remembered).
+Env (test seams, only with TF_TEST=1): TF_WATCH_NOW (clock), TF_WATCH_PROC (fake process table), TF_DRIFT_CMD (model
+check command, prints "drift" or "ok"), TF_GUARD_TRANSCRIPTS (folder that holds <sid>.jsonl).
+Exit: 0 ok (findings are printed, not an error), 6 usage.
+"""
+import argparse
+import glob
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+DEFAULTS = {"stall_s": 180, "hang_s": 600, "deadline_factor": 1.1, "loop_count": 3, "attempts": 3,
+            "token_frac": 0.8, "budgets": {"sonnet": 200000, "haiku": 50000, "opus": 150000},
+            "drift_every_s": 1800, "drift_outside": 0.5, "drift_overlap": 0.1, "drift_model": False}
+WORD = re.compile(r"[a-z0-9]{4,}")
+
+
+def _test():
+    return os.environ.get("TF_TEST") == "1"
+
+
+def state():
+    return os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+
+
+def now():
+    if _test() and os.environ.get("TF_WATCH_NOW"):
+        try:
+            return float(os.environ["TF_WATCH_NOW"])
+        except ValueError:
+            pass
+    return time.time()
+
+
+def load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, type(default)) else default
+    except (OSError, ValueError):
+        return default
+
+
+def write_json_atomic(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, separators=(",", ":"))
+    os.replace(tmp, path)
+
+
+def conf():
+    c = json.loads(json.dumps(DEFAULTS))
+    user = load_json(os.path.join(state(), "guard.json"), {})
+    for k, v in user.items():
+        if k == "budgets" and isinstance(v, dict):
+            c["budgets"].update(v)
+        elif k in c:
+            c[k] = v
+    return c
+
+
+def num(v, default=0.0):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+# ---- events (optional) ----
+
+def _events():
+    p = os.path.join(os.path.dirname(os.path.realpath(__file__)), "tf-events")
+    if not os.path.isfile(p):
+        return None
+    try:
+        loader = importlib.machinery.SourceFileLoader("tf_events_guard", p)
+        spec = importlib.util.spec_from_loader("tf_events_guard", loader)
+        m = importlib.util.module_from_spec(spec)
+        loader.exec_module(m)
+        return m
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def emit(ts, sid, project, pattern, sev, status="error"):
+    ev = _events()
+    if ev is None:
+        return
+    try:
+        ev.append({"ts": ts, "v": 1, "event": "tf.guard", "session_id": sid, "project": project,
+                   "verdict": pattern, "status": status, "retry_count": sev})
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# ---- process and file evidence ----
+
+def proc_entry(pid):
+    p = os.environ.get("TF_WATCH_PROC") if _test() else None
+    if p:
+        tbl = load_json(p, {})
+        e = tbl.get(str(pid))
+        return e if isinstance(e, dict) else None
+    return None
+
+
+def proc_alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return True  # unknown: do not hide a stall
+    e = proc_entry(pid) if (_test() and os.environ.get("TF_WATCH_PROC")) else None
+    if _test() and os.environ.get("TF_WATCH_PROC"):
+        return bool(e) and bool(e.get("alive", True)) and not e.get("zombie")
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def proc_state(pid):
+    """One letter (R, S, T, Z ...) or None."""
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    if _test() and os.environ.get("TF_WATCH_PROC"):
+        e = proc_entry(pid) or {}
+        s = e.get("state")
+        return str(s)[:1] if s else None
+    try:
+        with open("/proc/%d/stat" % pid, encoding="utf-8", errors="replace") as f:
+            s = f.read()
+        return s[s.rindex(")") + 2:].split()[0]
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        r = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
+        return r.stdout.strip()[:1] or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def mtime(path):
+    try:
+        return os.stat(path).st_mtime
+    except OSError:
+        return 0.0
+
+
+def transcript(sid, hb):
+    p = hb.get("transcript")
+    if isinstance(p, str) and os.path.isfile(p):
+        return p
+    root = os.environ.get("TF_GUARD_TRANSCRIPTS") if _test() else None
+    if root:
+        c = os.path.join(root, sid + ".jsonl")
+        return c if os.path.isfile(c) else None
+    base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    hit = glob.glob(os.path.join(glob.escape(base), "projects", "*", glob.escape(sid) + ".jsonl"))
+    return hit[0] if hit else None
+
+
+def session_tasks(sid):
+    d = os.path.join(state(), "watch", "tasks")
+    out = []
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return out
+    for nm in names:
+        if nm.endswith(".json"):
+            t = load_json(os.path.join(d, nm), {})
+            if t.get("id") and t.get("sid") == sid and (t.get("state") or "running") == "running":
+                out.append(t)
+    return out
+
+
+def last_commit(cwd):
+    if not cwd or not os.path.isdir(cwd):
+        return 0.0
+    try:
+        r = subprocess.run(["git", "-C", cwd, "log", "-1", "--format=%ct"], capture_output=True, text=True, timeout=5)
+        return num(r.stdout.strip()) if r.returncode == 0 else 0.0
+    except (OSError, subprocess.SubprocessError):
+        return 0.0
+
+
+def activity(sid, hb, tasks):
+    """Latest sign of output: transcript or a watched task log."""
+    best = 0.0
+    tr = transcript(sid, hb)
+    if tr:
+        best = mtime(tr)
+    for t in tasks:
+        if t.get("log"):
+            best = max(best, mtime(t["log"]))
+        best = max(best, num(t.get("lastOutput")))
+    return best
+
+
+# ---- rules ----
+
+def tier_of(hb):
+    s = ("%s %s %s" % (hb.get("model") or "", hb.get("tier") or "", hb.get("agent") or "")).lower()
+    for k in ("haiku", "opus", "sonnet"):
+        if k in s:
+            return k
+    return "sonnet"
+
+
+def find_mission(mid):
+    if not mid:
+        return None
+    for p in glob.glob(os.path.join(glob.escape(state()), "missions", "*", glob.escape(str(mid)) + ".json")):
+        m = load_json(p, {})
+        if m:
+            return m
+    return None
+
+
+def check_session(sid, hb, now_, c):
+    """List of (rule, pattern, key, line) for one heartbeat."""
+    out = []
+    st = hb.get("state")
+    pid = hb.get("pid")
+    if st not in ("busy", "in_tool"):
+        return out
+    if not proc_alive(pid):
+        return out
+    cwd = hb.get("cwd")
+    last_beat = num(hb.get("last_beat"))
+    tasks = session_tasks(sid)
+    proj = hb.get("project") or os.path.basename(cwd or "") or "a project"
+    who = "A session in %s" % proj
+    act = activity(sid, hb, tasks)
+    if st == "busy" and now_ - last_beat > c["stall_s"]:
+        if act <= last_beat and last_commit(cwd) <= last_beat:
+            ps = proc_state(pid)
+            extra = " Its process is stopped." if ps == "T" else ""
+            out.append(("stall", "worker-stall", last_beat,
+                        "%s has been silent for %d min with no new output or commit.%s Check or restart it."
+                        % (who, (now_ - last_beat) // 60, extra)))
+    if st == "in_tool":
+        since = num(hb.get("tool_since"), last_beat)
+        limit, hard = c["hang_s"], False
+        for t in tasks:
+            if t.get("deadline") and t.get("startedAt"):
+                span = num(t["deadline"]) - num(t["startedAt"])
+                if span > 0:
+                    limit, hard = span * c["deadline_factor"], True
+        quiet_since = since if hard else max(since, act)
+        if now_ - quiet_since > limit:
+            out.append(("hang", "worker-hang", since,
+                        "%s has been inside one tool call for %d min with no output. Check or restart it."
+                        % (who, (now_ - since) // 60)))
+    # loop guard
+    lc = load_json(os.path.join(state(), "events", ".loop", file_id(sid) + ".json"), {})
+    loops = int(num(lc.get("loop_count", lc.get("count"))))
+    key, line = None, None
+    if loops >= c["loop_count"]:
+        key, line = "loops:%d" % (loops // c["loop_count"]), "%s repeated the same failing step %d times." % (who, loops)
+    else:
+        m = find_mission(hb.get("mission"))
+        stp = ((m or {}).get("steps") or {}).get(hb.get("step") or "", {}) if m else {}
+        if isinstance(stp, dict) and stp.get("state") == "fail" and int(num(stp.get("attempt"), 1)) >= c["attempts"]:
+            key = "attempt:%s:%s" % (hb.get("step"), stp.get("attempt"))
+            line = "%s failed the same step %s times in a row." % (who, stp.get("attempt"))
+    if key is None:
+        budget = c["budgets"].get(tier_of(hb), 200000)
+        tok = num(hb.get("tokens_total"))
+        if tok >= c["token_frac"] * budget and last_commit(cwd) <= num(hb.get("first_ts")):
+            key = "tokens"
+            line = "%s used %d%% of its token budget with no new commit." % (who, int(tok * 100 / budget))
+    if key:
+        out.append(("loop", "loop-guard", key, line + " It was stopped. Look at it before it continues."))
+    return out
+
+
+def file_id(sid):
+    """Same file-name form tf-events uses for stop and loop files (tf-pulse and stopped() read it)."""
+    ev = _events()
+    try:
+        return ev.safe_id(sid)
+    except Exception:  # noqa: BLE001
+        return re.sub(r"[^A-Za-z0-9._-]", "_", str(sid))[:80] or "_"
+
+
+def stop_file(sid):
+    return os.path.join(state(), "stop", file_id(sid))
+
+
+def write_stop(sid, reason, ts):
+    p = stop_file(sid)
+    if os.path.exists(p):
+        return False
+    write_json_atomic(p, {"ts": ts, "reason": reason, "by": "guard"})
+    return True
+
+
+def heartbeats():
+    d = os.path.join(state(), "heartbeats")
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return
+    for nm in names:
+        if nm.endswith(".json"):
+            hb = load_json(os.path.join(d, nm), {})
+            sid = str(hb.get("sid") or nm[:-5])
+            if hb:
+                yield sid, hb
+
+
+def scan(now_, c=None):
+    """All current episodes: [{sid, project, rule, pattern, key, line, sev}]. No writes."""
+    c = c or conf()
+    res = []
+    for sid, hb in heartbeats():
+        try:
+            for rule, pat, key, line in check_session(sid, hb, now_, c):
+                res.append({"sid": sid, "project": hb.get("project"), "rule": rule, "pattern": pat, "key": key,
+                            "line": line, "sev": 3})
+        except Exception:  # noqa: BLE001  one bad heartbeat must not hide the others
+            continue
+    return res
+
+
+def step(core, now_):
+    """Daemon seam: apply the rules once. Returns the new findings."""
+    c = conf()
+    seen_p = os.path.join(state(), "guard", "state.json")
+    seen = load_json(seen_p, {})
+    new = []
+    for f in scan(now_, c):
+        mark = seen.setdefault(f["sid"], {})
+        if mark.get(f["rule"]) == f["key"]:
+            continue
+        mark[f["rule"]] = f["key"]
+        if f["rule"] == "loop":
+            write_stop(f["sid"], f["line"], now_)
+        core.append_finding("guard", f["sid"], f["pattern"], f["sev"], f["line"], now_)
+        emit(now_, f["sid"], f["project"], f["pattern"], f["sev"])
+        new.append(f)
+    for f in drift_step(core, now_, c):
+        new.append(f)
+    # forget sessions whose heartbeat is gone
+    live = {sid for sid, _ in heartbeats()}
+    for sid in list(seen):
+        if sid not in live:
+            del seen[sid]
+    write_json_atomic(seen_p, seen)
+    return new
+
+
+# ---- goal drift ----
+
+def words(text):
+    return set(WORD.findall((text or "").lower()))
+
+
+def in_scope(path, patterns):
+    for p in patterns:
+        p = p.strip().lstrip("./")
+        if p and (path == p or path.startswith(p.rstrip("/") + "/")):
+            return True
+    return False
+
+
+def drift_score(m, root, since="30 minutes ago"):
+    """{outside, overlap, files, drift, unsure} or None when there is nothing to judge."""
+    pats = []
+    for stp in (m.get("steps") or {}).values():
+        if isinstance(stp, dict) and stp.get("files"):
+            pats += str(stp["files"]).split(",")
+    if not pats or not root or not os.path.isdir(root):
+        return None
+    try:
+        r = subprocess.run(["git", "-C", root, "log", "--since=" + since, "--name-only", "--format=%x01%s"],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    files, subjects = set(), []
+    for chunk in r.stdout.split("\x01")[1:]:
+        lines = chunk.strip("\n").split("\n")
+        subjects.append(lines[0])
+        files.update(x for x in lines[1:] if x.strip())
+    if not files:
+        return None
+    outside = sum(1 for f in files if not in_scope(f, pats)) / float(len(files))
+    gw = words(m.get("goal"))
+    overlap = len(gw & words(" ".join(subjects))) / float(len(gw)) if gw else 1.0
+    c = conf()
+    drift = outside > c["drift_outside"] and overlap < c["drift_overlap"]
+    unsure = (not drift) and ((0.3 < outside <= c["drift_outside"]) or
+                              (outside > c["drift_outside"] and overlap < 0.2))
+    return {"outside": round(outside, 2), "overlap": round(overlap, 2), "files": len(files), "drift": drift,
+            "unsure": unsure, "subjects": subjects}
+
+
+def model_says_drift(m, score):
+    """Optional model check. Any failure returns None (keep the plain result)."""
+    cmd = os.environ.get("TF_DRIFT_CMD") if _test() else None
+    prompt = ("Goal: %s\nRecent commit subjects: %s\nAnswer with one word: drift or ok."
+              % ((m.get("goal") or "")[:300], "; ".join(score.get("subjects", []))[:600]))
+    try:
+        if cmd:
+            argv = shlex.split(cmd)
+        else:
+            here = os.path.dirname(os.path.realpath(__file__))
+            lean = subprocess.run([sys.executable, "-I", os.path.join(here, "tf-budget"), "lean", "--args"],
+                                  capture_output=True, text=True, timeout=10).stdout
+            # print mode; --tools "" disables every built-in tool. The prompt goes before the variadic
+            # --tools flag so it is not read as a tool name.
+            argv = ["claude", "-p", prompt] + shlex.split(lean) + ["--tools", ""]
+        if cmd:
+            argv = argv + [prompt]
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        if r.returncode != 0:
+            return None
+        word = r.stdout.strip().lower()
+        return True if word.startswith("drift") else (False if word.startswith("ok") else None)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def active_missions(project=None):
+    base = os.path.join(state(), "missions")
+    out = []
+    for p in sorted(glob.glob(os.path.join(glob.escape(base), "*", "*.json"))):
+        if project and os.path.basename(os.path.dirname(p)) != project:
+            continue
+        m = load_json(p, {})
+        if m.get("status") == "IN_PROGRESS":
+            out.append((os.path.basename(os.path.dirname(p)), m))
+    return out
+
+
+def evaluate_mission(m, c):
+    sc = drift_score(m, m.get("root"))
+    if sc is None:
+        return None
+    drift = sc["drift"]
+    if c["drift_model"] and sc["unsure"]:
+        v = model_says_drift(m, sc)
+        if v is not None:
+            drift = v
+    sc["drift"] = drift
+    return sc
+
+
+def drift_step(core, now_, c):
+    p = os.path.join(state(), "guard", "drift.json")
+    seen = load_json(p, {})
+    new = []
+    for proj, m in active_missions():
+        mid = str(m.get("id"))
+        if now_ - num(seen.get(mid)) < c["drift_every_s"]:
+            continue
+        seen[mid] = now_
+        sc = evaluate_mission(m, c)
+        if sc and sc["drift"]:
+            line = ("Recent work in %s looks off the goal: %d%% of changed files are outside the plan. Check the plan."
+                    % (proj, int(sc["outside"] * 100)))
+            sid = str(m.get("session") or "")
+            core.append_finding("guard", sid, "goal-drift", 1, line, now_)
+            emit(now_, sid, proj, "goal-drift", 1)
+            new.append({"sid": sid, "project": proj, "rule": "drift", "pattern": "goal-drift", "line": line, "sev": 1})
+    write_json_atomic(p, seen)
+    return new
+
+
+# ---- CLI ----
+
+def load_core():
+    p = os.path.join(os.path.dirname(os.path.realpath(__file__)), "tf-watch")
+    loader = importlib.machinery.SourceFileLoader("tf_watch_core_guard", p)
+    spec = importlib.util.spec_from_loader("tf_watch_core_guard", loader)
+    m = importlib.util.module_from_spec(spec)
+    loader.exec_module(m)
+    return m
+
+
+def cmd_scan(a):
+    now_ = now()
+    if a.apply:
+        found = step(load_core(), now_)
+    else:
+        found = scan(now_)
+    if a.json:
+        print(json.dumps([{k: v for k, v in f.items() if k != "key"} for f in found]))
+    elif found:
+        for f in found:
+            print("%s: %s" % (f["pattern"], f["line"]))
+    else:
+        print("guard: nothing to report")
+    return 0
+
+
+def cmd_drift(a):
+    c = conf()
+    rows = []
+    for proj, m in active_missions(a.project):
+        sc = evaluate_mission(m, c)
+        rows.append({"project": proj, "mission": m.get("id"), "score": None if sc is None else
+                     {k: sc[k] for k in ("outside", "overlap", "files", "drift")}})
+    if a.json:
+        print(json.dumps(rows))
+    elif not rows:
+        print("no mission in progress")
+    else:
+        for r in rows:
+            s = r["score"]
+            print("%s/%s: %s" % (r["project"], r["mission"], "nothing to judge" if s is None else
+                  "%s (outside %d%%, goal words %d%%)" % ("drifting" if s["drift"] else "on track",
+                                                          int(s["outside"] * 100), int(s["overlap"] * 100))))
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(prog="tf-watch-guard")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("scan")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--apply", action="store_true")
+    s.set_defaults(fn=cmd_scan)
+    d = sub.add_parser("drift")
+    d.add_argument("--project")
+    d.add_argument("--json", action="store_true")
+    d.set_defaults(fn=cmd_drift)
+    try:
+        a = p.parse_args()
+    except SystemExit as e:
+        return 6 if e.code else 0
+    return a.fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

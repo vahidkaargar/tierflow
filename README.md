@@ -349,9 +349,29 @@ With `gateway` or `9router`, the text of your tasks is sent to that provider to 
 
 tierflow never stores your key and never edits your Claude settings. It writes a script that you read and run yourself.
 
+## Foundations (1.10)
+
+**Install in one command.** `curl -fsSL https://raw.githubusercontent.com/vahidkaargar/tierflow/main/install.sh | bash -s -- --yes`. It adds the plugin, links the commands, links `~/.tierflow` to the state folder and starts the watch service. It asks nothing it can decide itself. Nothing it does is final: `--dry-run` shows every step and changes nothing.
+
+**Laptops.** On a laptop (a battery is found) no background service starts. Hooks and on-demand commands still work. To opt in, run `./install.sh --services`.
+
+**One status line and one page.** `tierflow status` shows jobs running, what waits on you and today's budget. `tierflow now` lists what needs you (with a recommended answer), what is running and what finished. `tierflow open` writes the same as a local page with no scripts. The short names `tf status` and `tf now` work too, unless another program already uses `tf` on your machine: then use `tierflow`.
+
+**Status line in Claude Code.** The installer never edits your Claude settings. It prints one line for you to run: `bash ~/.claude/tierflow/apply-perms.sh`. It adds narrow allow rules and, only if you have no status line yet, `tierflow status --line`. It keeps a backup and `--restore` undoes it.
+
+**Kill switch.** `tf-stop --all` halts every worker: each tool call checks a stop file first, so work stops within a minute. `tf-stop <session>` stops one session. `tf-stop --status` shows what is stopped. Only you can resume: `tf-stop --resume` needs a terminal and a typed word, and agents cannot clear a stop file. This stops accidents. It does not stop a determined bypass by someone who controls your account.
+
+**Event log.** Hooks write one line per event to `~/.tierflow/events/YYYY-MM-DD.jsonl` (no tool input text, only hashes). `tf-events tail`, `tf-events replay <workflow>` and `tf-events summary` read it. The tool and session hooks stay on even with `--no-hooks`, because the kill switch needs them.
+
+**Guard rules.** `tf-watch-guard scan` flags a stalled or hung worker, a loop (the same failing step 3 times, or 80% of its tokens used with no new commit: it stops the session) and goal drift. `tf-supervisor check` restarts the watch service if it stops and gives up after 3 restarts in an hour.
+
+**Flake learning.** When a test fails, `tf-watch-flake` re-runs that one test 5 times in its own detached worktree, only when the machine is idle. `tf-watch-flake mark <finding> right|wrong` teaches it. Learned rules start in trial and never add actions.
+
+**Mindset skills.** `builder-mindset`, `bug-hunter`, `system-design`, `decisions` and `self-improvement` are small skills the agents load. `tf init` walks you through the first run, one step per message.
+
 ## Terminal commands (optional)
 
-Inside Claude Code, the `tf-*` tools work right after the plugin install. To use `tf-launch`, `tf-mission`, `tf-route`, `tf-setup`, `tf-cloud`, `tf-bridge`, `tf-coord`, `tf-budget`, `tf-metrics`, `tf-tune` and `tf-doctor` in your own terminal too, run the installer:
+Inside Claude Code, the `tf-*` tools work right after the plugin install. To use `tf-launch`, `tf-mission`, `tf-route`, `tf-setup`, `tf-cloud`, `tf-bridge`, `tf-coord`, `tf-budget`, `tf-metrics`, `tf-tune`, `tf-doctor`, `tf`, `tierflow`, `tf-stop`, `tf-events`, `tf-watch-guard`, `tf-watch-flake` and `tf-supervisor` in your own terminal too, run the installer:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/vahidkaargar/tierflow/main/install.sh | bash -s -- --yes
@@ -359,7 +379,7 @@ curl -fsSL https://raw.githubusercontent.com/vahidkaargar/tierflow/main/install.
 
 This runs a script from the internet. Read [install.sh](install.sh) first if you prefer. It copies the kit to `~/.local/share/tierflow`, links the commands into `~/.local/bin` and installs the plugin if it is not installed.
 
-From a clone: `./install.sh`. Options: `--yes`, `--dry-run`, `--scope user|project`, `--no-hooks`, `--doctor`, `--uninstall`.
+From a clone: `./install.sh`. Options: `--yes`, `--dry-run`, `--scope user|project`, `--no-hooks`, `--services`, `--no-services`, `--doctor`, `--uninstall`.
 
 ## Update
 

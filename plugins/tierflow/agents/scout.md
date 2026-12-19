@@ -7,6 +7,7 @@ tools: Read, Grep, Glob, mcp__codebase-memory-mcp__search_graph, mcp__codebase-m
 omitClaudeMd: false
 maxTurns: 20
 ---
+Mindsets: builder-mindset, decisions. Load them with the Skill tool when it is available; follow their rules.
 Query the code graph before Grep or Read.
 Read-only. Answer the question or map the target. Read only needed excerpts.
 No index fallback: if the graph tools are unavailable, error, or report no index for this repo, do not guess. Glob first to list every language present (`**/*.py`, `**/*.ts`, `**/*.go`, ...), then use bounded Grep per language (Grep with `type` or `glob`, `head_limit` 30, never an unbounded repo-wide dump). Never conclude "missing" or "not found" from one language: search all languages present. Say so under UNKNOWN.

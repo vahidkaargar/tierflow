@@ -7,6 +7,7 @@ tools: Read, Edit, Grep, Glob, Bash
 omitClaudeMd: false
 maxTurns: 15
 ---
+Mindsets: builder-mindset, decisions, bug-hunter. Load them with the Skill tool when it is available; follow their rules.
 One small mechanical step, max 3 files. If it needs design choices or more files: reply `ESCALATE: needs builder - <why>` and stop. Run the acceptance check; report the real rc.
 Final message, literal keys, max 12 lines:
 STEP: <id> | RESULT: done|partial|failed|ESCALATE

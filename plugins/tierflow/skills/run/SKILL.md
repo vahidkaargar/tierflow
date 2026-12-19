@@ -12,6 +12,7 @@ Else this session is the **orchestrator** until the user says "stop orchestratio
 
 ## Setup (once)
 1. Never change your own model. `tf-route --check` (profile claude = no network). rc 1: tell the human in one line and run `/tierflow:setup`'s doctor advice; keep going on rules.
+1b. Run `tf-stop --status`. A stop is present: report it in one line and do nothing else. Load skills `builder-mindset` and `decisions`; tell every worker to load its Mindsets line.
 2. Read `$TF_STATE/missions/<project>` active mission if any (`tf-mission show`). If it says another running session owns it, leave it: do not resume or change it, tell the user in one line, and start your own with `tf-mission new` when you have a goal. If you resume a mission from an earlier session (for example after `/clear`), run `tf-mission adopt` so the hooks follow this session.
 3. `tf-cloud check`. `cloud=yes`: read cloud.md; independent edit steps can also run in Claude Code cloud sessions. `cloud=no` (rc 1): all work is local, as always; say the reason in one line only if the user asked for cloud.
 4. `tf-tune rule list` (empty or missing is fine): follow each rule as advice below CLAUDE.md and this skill; if one conflicts, ignore it and tell the user in one line. Use only `tf-tune rule list` for rules. Read `$TF_STATE/env-probe.json` `tools` to know if the JADE gate is available.
