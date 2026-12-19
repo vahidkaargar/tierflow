@@ -203,6 +203,101 @@ rc=0; AL --event stuck --id u1 --reason x 2>/dev/null || rc=$?
 chmod 700 "$TF_STATE"; eq "$rc" "0" "alert with unwritable state: rc 0"
 unset TF_WATCH_ALERT_RUN TF_WATCH_ALERT_OS XDG_RUNTIME_DIR TF_WATCH_NOW
 
+# ---- review fixes: F4 one shared mask, F5 alert masks cmd0 and reason, F12 alert never blocks the loop
+HK="$D/plugins/tierflow/hooks/tf-hook.py"; TA="$D/plugins/tierflow/bin/tf-watch-advise"
+cat > "$WT/mask.py" <<'PYEOF'
+import importlib.machinery, importlib.util, re, sys
+paths = sys.argv[1:4]
+bad = []
+def chk(name, ok):
+    if not ok:
+        bad.append(name)
+blocks = []
+for p in paths:
+    t = open(p, encoding="utf-8").read()
+    a, b = t.find("# tf-mask:begin"), t.find("# tf-mask:end")
+    blocks.append(t[a:b] if a >= 0 and b > a else "")
+chk("mask block present in all three", all(blocks))
+chk("mask block identical in all three", len(set(blocks)) == 1)
+ns = {"re": re}
+try:
+    exec(blocks[0], ns)
+    shared = ns["mask_secrets"]
+except Exception as e:  # noqa: BLE001
+    shared = None
+    chk("mask block runs: %s" % e, False)
+def load(name, p):
+    l = importlib.machinery.SourceFileLoader(name, p); s = importlib.util.spec_from_loader(name, l)
+    m = importlib.util.module_from_spec(s); l.exec_module(m); return m
+mods = [load("m%d" % i, p).mask for i, p in enumerate(paths)]
+B64 = "Zm9vYmFyYmF6cXV4" * 3
+HEX = "0123456789abcdef" * 2
+SECRET = [
+    ("DB_PASSWORD=hunter2xyz run", "hunter2xyz"), ("PGPASSWORD=abc12345 psql", "abc12345"),
+    ("MY_API_KEY: kkk999vvv", "kkk999vvv"), ("AUTH_TOKEN='s3cr3t val'", "s3cr3t"),
+    ("SECRET_X=abc;y", "abc"), ("pass=hunter2xy", "hunter2xy"), ("passwd=hunter2xy", "hunter2xy"),
+    ("credential=hunter2xy", "hunter2xy"), ("Key=hunter2xy", "hunter2xy"),
+    ('{"password": "p4ss w0rd!"}', "p4ss"), ('{"api_key":"abcdefgh"}', "abcdefgh"), ('{"db_pass": 12345678}', "12345678"),
+    ("--password hunter2zz go", "hunter2zz"), ("--token tok123abc", "tok123abc"), ("--api-key=tok123abc", "tok123abc"),
+    ("Authorization: Bearer abcdef123456", "abcdef123456"), ("Bearer abcdef123456", "abcdef123456"),
+    ("Basic dXNlcjpwYXNzd29yZA==", "dXNlcjpwYXNzd29yZA"), ("https://bob:pw123abc@host/x", "pw123abc"),
+    ("sk-abcdefghij1234", "abcdefghij"), ("ghp_abcdefghijkl123", "abcdefghijkl"), ("gho_abcdefghijkl123", "abcdefghijkl"),
+    ("xoxb-1234-abcdef", "abcdef"), ("AKIAABCDEFGHIJKLMNOP", "ABCDEFGHIJKLMNOP"), ("x " + HEX + " y", HEX), ("x " + B64 + " y", B64),
+]
+KEEP = ["building project 12 of 40", "state=running", "3 passed, 1 failed", "tests passed: 12",
+        "src/app/components/Button.tsx:12:5 error", "basic usage of the tool", "duration=12s retries=3"]
+for fn, name in [(shared, "shared")] + list(zip(mods, ("triage-mod", "advise-mod", "hook-mod"))):
+    if fn is None:
+        continue
+    for text, secret in SECRET:
+        out = fn(text)
+        chk("%s masks %r -> %r" % (name, text, out), secret not in out)
+    for text in KEEP:
+        chk("%s keeps %r -> %r" % (name, text, fn(text)), fn(text) == text)
+for text, _ in SECRET + [(k, 0) for k in KEEP]:
+    outs = {f(text) for f in mods}
+    chk("three masks agree on %r: %r" % (text, outs), len(outs) == 1)
+print("PASS" if not bad else "FAIL: " + "; ".join(bad[:6]))
+PYEOF
+out="$(python3 -I "$WT/mask.py" "$TT" "$TA" "$HK" 2>&1 | tail -3)"
+eq "$out" "PASS" "F4 one shared mask in triage, advise and hook"
+
+# F5: the alert masks cmd0 and reason before journal and desktop
+reset_state
+REC5="$WT/rec5"; rm -f "$REC5"; export TF_WATCH_ALERT_RUN="$REC5" TF_WATCH_ALERT_OS=macos
+python3 -I "$TT" alert --event stuck --id m1 --cmd0 'DB_PASSWORD=hunter2secret' --reason 'failed: token=abcd1234efgh now' >/dev/null 2>&1 || true
+case "$(cat "$REC5" 2>/dev/null)" in *hunter2secret*|*abcd1234efgh*) echo "FAIL: F5 alert leaked a secret: $(cat "$REC5")"; exit 1;; *) ok;; esac
+eq "$(wc -l < "$REC5" | tr -d ' ')" "2" "F5 alert still journals and notifies"
+unset TF_WATCH_ALERT_RUN TF_WATCH_ALERT_OS
+
+# F12: desktop notifiers are detached; the journal call has a 2 s timeout; the rate lock waits 0.5 s
+mkdir -p "$WT/fakebin"
+for f in notify-send osascript logger; do printf '#!/bin/sh\nsleep 5\n' > "$WT/fakebin/$f"; chmod +x "$WT/fakebin/$f"; done
+cat > "$WT/slow.py" <<'PYEOF'
+import fcntl, importlib.machinery, importlib.util, os, sys, time
+bad = []
+def chk(name, ok):
+    if not ok:
+        bad.append(name)
+l = importlib.machinery.SourceFileLoader("tri", sys.argv[1]); s = importlib.util.spec_from_loader("tri", l)
+t = importlib.util.module_from_spec(s); l.exec_module(t)
+os.environ["PATH"] = sys.argv[2] + ":" + os.environ["PATH"]
+os.environ["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/x"
+os.environ["TF_WATCH_ALERT_OS"] = "linux"
+t0 = time.time(); t.alert({"event": "stuck", "id": "s1", "cmd0": "make", "reason": "x"}); d1 = time.time() - t0
+chk("linux alert returns at once (%.1fs)" % d1, d1 < 1.5)
+os.environ["TF_WATCH_ALERT_OS"] = "macos"
+t0 = time.time(); t.alert({"event": "stuck", "id": "s2", "cmd0": "make", "reason": "x"}); d2 = time.time() - t0
+chk("macos alert bounded by the 2 s logger timeout (%.1fs)" % d2, d2 < 3.5)
+fd = open(os.path.join(t.watch_dir(), "alert-rate.lock"), "a"); fcntl.flock(fd, fcntl.LOCK_EX)
+t0 = time.time(); r = t.rate_ok("s3", time.time()); d3 = time.time() - t0
+chk("busy rate lock: skip after 0.5 s (%.1fs, %r)" % (d3, r), d3 < 1.5 and r is False)
+print("PASS" if not bad else "FAIL: " + "; ".join(bad))
+PYEOF
+reset_state
+out="$(python3 -I "$WT/slow.py" "$TT" "$WT/fakebin" 2>/dev/null | tail -3)"
+eq "$out" "PASS" "F12 alert never blocks"
+
 kill "$WT_SRV" 2>/dev/null; wait "$WT_SRV" 2>/dev/null || true
 export TF_STATE="$WT_OLD_STATE"; if [ -n "$WT_OLD_TEST" ]; then export TF_TEST="$WT_OLD_TEST"; else unset TF_TEST; fi
 rm -rf "$WT"

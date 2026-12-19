@@ -192,6 +192,71 @@ echo "v19-watch-hook timing: first $(python3 -I -c "print(int(($t1-$t0)*1000))")
 eq "$(python3 -I -c "print(1 if $t2-$t1 < 0.15 else 0)")" "1" "unchanged call under 150 ms"
 eq "$(python3 -I -c "print(1 if $t1-$t0 < 0.5 else 0)")" "1" "first call on 10k lines under 500 ms"
 
+# 16. review fixes: F10 cursor moves only after the line was composed and printed; rotation by inode or first line
+cat > "$W3/f10.py" <<'PYEOF'
+import importlib.machinery, importlib.util, json, os, sys, time
+bad = []
+def chk(name, got, want):
+    if got != want:
+        bad.append("%s: got %r want %r" % (name, got, want))
+l = importlib.machinery.SourceFileLoader("tfhook", sys.argv[1]); s = importlib.util.spec_from_loader("tfhook", l)
+m = importlib.util.module_from_spec(s); l.exec_module(m)
+WK = os.path.join(os.environ["TF_STATE"], "watch")
+os.makedirs(WK, exist_ok=True)
+T = int(time.time())
+def line(seq, i):
+    return json.dumps({"seq": seq, "ts": T, "id": i, "sid": "sF", "state": "stuck", "rc": None, "reason": "x"}) + "\n"
+open(os.path.join(WK, "notices.jsonl"), "w").write(line(1, "idA"))
+inp = {"session_id": "sF", "cwd": "/x", "hook_event_name": "UserPromptSubmit", "prompt": "hi"}
+# a compose failure must not eat the news
+real = m._compose
+def boom(items): raise RuntimeError("compose boom")
+m._compose = boom
+try:
+    m.watch_hook(inp, "UserPromptSubmit")
+except RuntimeError:
+    pass
+m._compose = real
+cur = os.path.join(WK, "cursors", "sF")
+chk("cursor not written by a failed compose", os.path.exists(cur), False)
+# a failed print must not eat the news either
+def bad_emit(o): raise OSError("stdout closed")
+try:
+    m.watch_hook(inp, "UserPromptSubmit", emit=bad_emit)
+except OSError:
+    pass
+except TypeError as e:
+    chk("watch_hook takes an emit callback (%s)" % e, True, False)
+chk("cursor not written by a failed print", os.path.exists(cur), False)
+got = []
+m.watch_hook(inp, "UserPromptSubmit", emit=got.append) if "emit" in m.watch_hook.__code__.co_varnames else None
+chk("news delivered through emit after the failed attempts", [("idA" in g["hookSpecificOutput"]["additionalContext"]) for g in got], [True])
+chk("cursor written after the print", os.path.exists(cur), True)
+chk("nothing twice", m.watch_hook(inp, "UserPromptSubmit"), None)
+# rotation: the file is replaced by another of the SAME size (same line lengths); old cursor sits at its end
+p = os.path.join(WK, "notices.jsonl")
+open(p, "w").write(line(1, "idA") + line(2, "idB") + line(3, "idC"))
+m.watch_hook(inp, "UserPromptSubmit")  # consume idB and idC: cursor is now at the end of the file
+os.rename(p, p + ".old")
+open(p, "w").write(line(4, "idD") + line(5, "idE") + line(6, "idF"))  # same size, new inode
+out = m.watch_hook(inp, "UserPromptSubmit")
+txt = out["hookSpecificOutput"]["additionalContext"] if out else ""
+chk("rotated file (same size, new inode) is read from the start", all(x in txt for x in ("idD", "idE", "idF")), True)
+print("PASS" if not bad else "FAIL: " + "; ".join(bad))
+PYEOF
+rm -rf "$WK/cursors" "$WK/notices.jsonl" "$WK/findings.jsonl"
+out="$(python3 -I "$W3/f10.py" "$HK" 2>&1 | tail -3)"
+eq "$out" "PASS" "F10 cursor after delivery, rotation by identity"
+# 17. F6: a daemon that reports failStreak >= 3 counts as down for the hook
+rm -f "$WK/notices.jsonl" "$WK/findings.jsonl"; rm -rf "$WK/cursors"
+: > "$WK/installed"
+printf '{"ts":1,"pid":1,"interval":60,"fails":1,"failStreak":3}' > "$WK/heartbeat"
+D6='{"session_id":"sG","cwd":"/x","hook_event_name":"UserPromptSubmit","prompt":"hi"}'
+has "$(jf "$(W3H user-prompt "$D6")" 'm["hookSpecificOutput"]["additionalContext"]')" "tf-watchd is down" "F6 failStreak 3 is down"
+printf '{"ts":1,"pid":1,"interval":60,"fails":1,"failStreak":2}' > "$WK/heartbeat"; rm -rf "$WK/cursors"
+eq "$(W3H user-prompt "$D6")" "" "F6 failStreak 2 is still up"
+rm -f "$WK/installed" "$WK/heartbeat"
+
 # 15. existing events unchanged: pre-tool still denies settings edits
 eq "$(jf "$(W3H pre-tool '{"session_id":"sA","tool_name":"Edit","tool_input":{"file_path":"/h/.claude/settings.json"}}')" 'm["hookSpecificOutput"]["permissionDecision"]')" "deny" "H4 unchanged"
 

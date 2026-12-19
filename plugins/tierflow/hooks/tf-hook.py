@@ -28,6 +28,7 @@ import os
 import re
 import sys
 import time
+import zlib
 from datetime import datetime
 
 STATE = os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
@@ -499,16 +500,38 @@ SID_OK = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 LINE_MAX = 240
 DOWN_EVERY = 3600
 READ_MAX = 65536  # bytes read per file per call: a huge notices file never stalls a prompt
-MASK_RES = [re.compile(r"(?i)\b(bearer|basic|token|secret|passw(?:or)?d|api[_-]?key|authorization)([=:\s]+)\S+"),
-            re.compile(r"\b(?:sk|ghp|gho|xox[bap]|AKIA)[-_A-Za-z0-9]{12,}"),
-            re.compile(r"\b[A-Za-z0-9+/_=-]{32,}\b")]
+# tf-mask:begin  one masking rule; this block is the same text in tf-hook.py, tf-watch-advise and tf-watch-triage
+_MASK_NAME = r"[A-Za-z0-9_.-]*(?:pass(?!ed|ing)|token|secret|key|auth|credential)[A-Za-z0-9_.-]*"
+_MASK_RES = [
+    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@:]+:[^\s/@]*@"), r"\1***@"),
+    (re.compile(r'(?i)("' + _MASK_NAME + r'"\s*:\s*)("(?:[^"\\]|\\.)*"|[^\s,}\]]+)'), r'\1"***"'),
+    (re.compile(r"(?i)(--" + _MASK_NAME + r")(\s+)(\"[^\"]*\"|'[^']*'|[^\s-]\S*)"), r"\1\2***"),
+    (re.compile(r"(?i)(?<![A-Za-z0-9_.-])(" + _MASK_NAME + r")(\s*[=:]\s*)"
+                r"((?:(?:bearer|basic)\s+)?(?:\"[^\"]*\"|'[^']*'|[^\s,;&\"']+))"), r"\1\2***"),
+    (re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]{6,}"), r"\1 ***"),
+    (re.compile(r"(?i)\b(basic)\s+[A-Za-z0-9+/]{8,}={0,2}"), r"\1 ***"),
+    (re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{6,}"), "***"),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{6,}"), "***"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{6,}"), "***"),
+    (re.compile(r"\bxox[abprso]-[A-Za-z0-9-]{4,}"), "***"),
+    (re.compile(r"\bAKIA[0-9A-Z]{8,}"), "***"),
+    (re.compile(r"\b[0-9a-fA-F]{32,}\b"), "***"),
+    (re.compile(r"[A-Za-z0-9+/_-]{40,}={0,2}"), "***"),
+]
+
+
+def mask_secrets(s):
+    s = str(s)
+    for rx, rep in _MASK_RES:
+        s = rx.sub(rep, s)
+    return s
+# tf-mask:end
+
 BAD_STATES = ("failed", "stuck", "lost", "killed", "orphan", "gone", "timeout")
 
 
 def mask(text):
-    for r in MASK_RES:
-        text = r.sub(lambda mo: (mo.group(1) + mo.group(2) if mo.lastindex == 2 else "") + "***", text)
-    return text
+    return mask_secrets(text)
 
 
 def hb_state():
@@ -521,7 +544,10 @@ def hb_state():
     iv = 60
     try:
         with open(hb, encoding="utf-8") as f:
-            iv = int(float(json.loads(f.read(4096)).get("interval", 60)))
+            d = json.loads(f.read(4096))
+        iv = int(float(d.get("interval", 60)))
+        if isinstance(d.get("failStreak"), int) and d["failStreak"] >= 3:
+            return "stale"  # the daemon runs but its sections keep failing: as good as down
     except (OSError, ValueError, TypeError, AttributeError):
         pass
     return "fresh" if time.time() - st.st_mtime <= 3 * min(max(iv, 5), 3600) else "stale"
@@ -553,13 +579,17 @@ def _put(path, text):
     os.replace(tmp, path)
 
 
-def _chunk(path, off):
-    """Complete lines of path from byte off (a line start) on, at most READ_MAX bytes. -> (records, new_off).
-    off past the end (truncated or rotated) or not at a line start: read from 0. A fresh reader (off None) starts at
-    the last READ_MAX bytes. The last partial line is left for the next call."""
+def _chunk(path, off, ident=None):
+    """Complete lines of path from byte off (a line start) on, at most READ_MAX bytes. -> (records, new_off, ident).
+    off past the end (truncated or rotated), not at a line start, or a different file than the cursor saw (inode or
+    first bytes changed; ident = {"i": inode, "h": crc of the first l bytes, "l": l}): read from 0. A fresh reader
+    (off None) starts at the last READ_MAX bytes. The last partial line is left for the next call."""
     try:
         with open(path, "rb") as f:
-            size = os.fstat(f.fileno()).st_size
+            st = os.fstat(f.fileno())
+            size = st.st_size
+            nl = min(32, size)
+            new_ident = {"i": st.st_ino, "h": zlib.crc32(f.read(nl)) & 0xffffffff, "l": nl}
             skip_first = False
             if off is None:
                 off = max(0, size - READ_MAX)
@@ -567,13 +597,18 @@ def _chunk(path, off):
             elif off > size:
                 off = 0
             elif off > 0:
-                f.seek(off - 1)
-                if f.read(1) != b"\n":
-                    off = 0
+                if isinstance(ident, dict) and isinstance(ident.get("l"), int):
+                    f.seek(0)
+                    if ident.get("i") != st.st_ino or ident.get("h") != (zlib.crc32(f.read(ident["l"])) & 0xffffffff):
+                        off = 0
+                if off > 0:
+                    f.seek(off - 1)
+                    if f.read(1) != b"\n":
+                        off = 0
             f.seek(off)
             data = f.read(READ_MAX)
     except OSError:
-        return [], off or 0
+        return [], off or 0, ident
     end = data.rfind(b"\n") + 1
     if end == 0 and len(data) >= READ_MAX:
         end = len(data)  # one giant line: skip it rather than stall
@@ -588,7 +623,7 @@ def _chunk(path, off):
             continue
         if isinstance(d, dict):
             recs.append(d)
-    return recs, off + end
+    return recs, off + end, new_ident
 
 
 def _sev(d, is_finding):
@@ -635,7 +670,7 @@ def _news(sid, cur, now):
     items = []
     fresh_cut = now - 3600
     for key, name, is_f in (("n", "notices.jsonl", False), ("f", "findings.jsonl", True)):
-        recs, new_off = _chunk(os.path.join(WATCH, name), cur.get(key + "o"))
+        recs, new_off, ident = _chunk(os.path.join(WATCH, name), cur.get(key + "o"), cur.get(key + "i"))
         first = cur.get(key + "o") is None
         seqs = [r.get("seq") for r in recs if isinstance(r.get("seq"), int)]
         last = cur.get(key, 0)
@@ -654,6 +689,8 @@ def _news(sid, cur, now):
                     continue  # history from before this session's first prompt hour
                 items.append((_sev(r, is_f), ts, _wtext(r, is_f), (r.get("id"), r.get("pattern"))))
         cur[key], cur[key + "o"] = top, new_off
+        if isinstance(ident, dict):
+            cur[key + "i"] = ident
     seen, out = set(), []
     for it in sorted(items, key=lambda x: (-x[0], -x[1])):
         if it[3] in seen:
@@ -663,9 +700,11 @@ def _news(sid, cur, now):
     return out
 
 
-def watch_hook(inp, event):
+def watch_hook(inp, event, emit=None):
     """Print at most one line for the main session. Fast path: both files unchanged since the last call -> only the
-    optional down check. Subagents (agent_id) deliver nothing and move no cursor."""
+    optional down check. Subagents (agent_id) deliver nothing and move no cursor. The cursor (and the down-line
+    stamp) move only after the line was composed and handed to emit() (main prints it); without emit the result is
+    returned instead."""
     sid = inp.get("session_id")
     if not isinstance(sid, str) or not SID_OK.match(sid):
         return None
@@ -683,13 +722,13 @@ def watch_hook(inp, event):
     except OSError:
         changed = sig != "-|-"
     line = None
+    commits = []
     if changed:
         cur = _read_cursor(os.path.join(cdir, sid))
         items = _news(sid, cur, time.time())
-        _put(os.path.join(cdir, sid), json.dumps(cur, separators=(",", ":")))
-        _put(spath, sig)
         if items:
             line = _compose(items)
+        commits.append(lambda: (_put(os.path.join(cdir, sid), json.dumps(cur, separators=(",", ":"))), _put(spath, sig)))
     if line is None and os.path.exists(os.path.join(WATCH, "installed")) and hb_state() == "stale":
         stamp = os.path.join(cdir, sid + ".down")
         try:
@@ -697,11 +736,14 @@ def watch_hook(inp, event):
         except OSError:
             due = True
         if due:
-            _put(stamp, "1")
+            commits.append(lambda: _put(stamp, "1"))
             line = "tf-watchd is down: tf-watch check"
-    if line is None:
-        return None
-    return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": line}}
+    out = {"hookSpecificOutput": {"hookEventName": event, "additionalContext": line}} if line is not None else None
+    if out is not None and emit is not None:
+        emit(out)
+    for c in commits:
+        c()
+    return None if emit is not None else out
 
 
 def inbox_hint(inp, sid):
@@ -807,6 +849,11 @@ def index_line(inp):
     return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": head + first + more}}
 
 
+def _emit(out):
+    sys.stdout.write(json.dumps(out))
+    sys.stdout.flush()
+
+
 def main(argv):
     try:
         ev = argv[1] if len(argv) > 1 else ""
@@ -819,7 +866,7 @@ def main(argv):
         if ev == "pre-tool":
             out = h34(inp, m) or h6(inp, m)
         elif ev in ("user-prompt", "post-tool"):
-            out = watch_hook(inp, "UserPromptSubmit" if ev == "user-prompt" else "PostToolUse")
+            out = watch_hook(inp, "UserPromptSubmit" if ev == "user-prompt" else "PostToolUse", emit=_emit)
         elif ev == "session-start":
             session_start(inp, m)
             out = handoff_line(inp) or index_line(inp)

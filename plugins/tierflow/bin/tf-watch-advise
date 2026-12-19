@@ -79,27 +79,39 @@ def _now():
 
 # ---- small helpers ----
 
-_SECRET_RES = [
-    (re.compile(r"(?i)\b(authorization)\s*[:=]\s*(bearer\s+)?\S+"), r"\1=***"),
-    (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{6,}"), "Bearer ***"),
-    (re.compile(r"(?i)\b([A-Za-z0-9_.-]*(?:api[_-]?key|token|secret|passw(?:or)?d|pwd|credential)[A-Za-z0-9_.-]*)"
-                r"\s*[:=]\s*\S+"), r"\1=***"),
-    (re.compile(r"://[^/\s:@]+:[^/\s@]+@"), "://***@"),
-    (re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}"), "***"),
-    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{10,}"), "***"),
-    (re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{8,}"), "***"),
-    (re.compile(r"\bAKIA[0-9A-Z]{12,}\b"), "***"),
+# tf-mask:begin  one masking rule; this block is the same text in tf-hook.py, tf-watch-advise and tf-watch-triage
+_MASK_NAME = r"[A-Za-z0-9_.-]*(?:pass(?!ed|ing)|token|secret|key|auth|credential)[A-Za-z0-9_.-]*"
+_MASK_RES = [
+    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@:]+:[^\s/@]*@"), r"\1***@"),
+    (re.compile(r'(?i)("' + _MASK_NAME + r'"\s*:\s*)("(?:[^"\\]|\\.)*"|[^\s,}\]]+)'), r'\1"***"'),
+    (re.compile(r"(?i)(--" + _MASK_NAME + r")(\s+)(\"[^\"]*\"|'[^']*'|[^\s-]\S*)"), r"\1\2***"),
+    (re.compile(r"(?i)(?<![A-Za-z0-9_.-])(" + _MASK_NAME + r")(\s*[=:]\s*)"
+                r"((?:(?:bearer|basic)\s+)?(?:\"[^\"]*\"|'[^']*'|[^\s,;&\"']+))"), r"\1\2***"),
+    (re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]{6,}"), r"\1 ***"),
+    (re.compile(r"(?i)\b(basic)\s+[A-Za-z0-9+/]{8,}={0,2}"), r"\1 ***"),
+    (re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{6,}"), "***"),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{6,}"), "***"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{6,}"), "***"),
+    (re.compile(r"\bxox[abprso]-[A-Za-z0-9-]{4,}"), "***"),
+    (re.compile(r"\bAKIA[0-9A-Z]{8,}"), "***"),
     (re.compile(r"\b[0-9a-fA-F]{32,}\b"), "***"),
-    (re.compile(r"\b[A-Za-z0-9+/]{40,}={0,2}"), "***"),
+    (re.compile(r"[A-Za-z0-9+/_-]{40,}={0,2}"), "***"),
 ]
+
+
+def mask_secrets(s):
+    s = str(s)
+    for rx, rep in _MASK_RES:
+        s = rx.sub(rep, s)
+    return s
+# tf-mask:end
+
 _CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
 
 def mask(s):
     s = _CTRL.sub("", str(s))
-    for rx, rep in _SECRET_RES:
-        s = rx.sub(rep, s)
-    return s
+    return mask_secrets(s)
 
 
 def _short(s, n):

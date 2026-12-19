@@ -343,11 +343,13 @@ if os.path.isdir("/proc/self"):
 sd = W + "/sessions"; os.makedirs(sd, exist_ok=True)
 open(sd + "/111.json", "w").write(json.dumps({"pid": 111, "sessionId": "S-live"}))
 open(sd + "/222.json", "w").write(json.dumps({"pid": 222, "sessionId": "S-dead"}))
-open(sd + "/333.json", "w").write("not json")
 os.environ["TF_WATCH_PROC"] = W + "/proc3.json"
 open(W + "/proc3.json", "w").write(json.dumps({"111": {"alive": True}, "222": {"alive": False}}))
 os.environ["TF_WATCH_SESSIONS_DIR"] = sd
 chk("live sessions", w.live_sessions(), ({"S-live"}, True))
+open(sd + "/333.json", "w").write("not json")  # F2: an unreadable session file means "cannot tell", never "gone"
+chk("live sessions: bad file => not ok", w.live_sessions(), ({"S-live"}, False))
+os.unlink(sd + "/333.json")
 os.environ["TF_WATCH_SESSIONS_DIR"] = W + "/nosuchdir"
 chk("sessions dir missing => unknown", w.live_sessions(), (set(), False))
 del os.environ["TF_WATCH_SESSIONS_DIR"]

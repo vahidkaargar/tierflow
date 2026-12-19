@@ -27,6 +27,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 
@@ -71,7 +72,7 @@ def watch_dir():
 class Lock:
     """flock with retry + timeout. ok is False when the lock could not be taken."""
 
-    def __init__(self, path, wait=3.0):
+    def __init__(self, path, wait=0.5):
         self.path, self.wait, self.f, self.ok = path, wait, None, False
 
     def __enter__(self):
@@ -114,24 +115,36 @@ def save(path, obj):
 
 
 # ---- masking -------------------------------------------------------------------------------------------------
-MASKS = [
+# tf-mask:begin  one masking rule; this block is the same text in tf-hook.py, tf-watch-advise and tf-watch-triage
+_MASK_NAME = r"[A-Za-z0-9_.-]*(?:pass(?!ed|ing)|token|secret|key|auth|credential)[A-Za-z0-9_.-]*"
+_MASK_RES = [
     (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@:]+:[^\s/@]*@"), r"\1***@"),
-    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+"), "Bearer ***"),
-    (re.compile(r"(?i)\b(api[_-]?key|access[_-]?key|key|token|password|passwd|secret)(\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;&\"']+)"),
-     r"\1\2***"),
-    (re.compile(r"\bsk-[A-Za-z0-9_-]{6,}"), "***"),
+    (re.compile(r'(?i)("' + _MASK_NAME + r'"\s*:\s*)("(?:[^"\\]|\\.)*"|[^\s,}\]]+)'), r'\1"***"'),
+    (re.compile(r"(?i)(--" + _MASK_NAME + r")(\s+)(\"[^\"]*\"|'[^']*'|[^\s-]\S*)"), r"\1\2***"),
+    (re.compile(r"(?i)(?<![A-Za-z0-9_.-])(" + _MASK_NAME + r")(\s*[=:]\s*)"
+                r"((?:(?:bearer|basic)\s+)?(?:\"[^\"]*\"|'[^']*'|[^\s,;&\"']+))"), r"\1\2***"),
+    (re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]{6,}"), r"\1 ***"),
+    (re.compile(r"(?i)\b(basic)\s+[A-Za-z0-9+/]{8,}={0,2}"), r"\1 ***"),
+    (re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{6,}"), "***"),
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{6,}"), "***"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{6,}"), "***"),
     (re.compile(r"\bxox[abprso]-[A-Za-z0-9-]{4,}"), "***"),
+    (re.compile(r"\bAKIA[0-9A-Z]{8,}"), "***"),
     (re.compile(r"\b[0-9a-fA-F]{32,}\b"), "***"),
     (re.compile(r"[A-Za-z0-9+/_-]{40,}={0,2}"), "***"),
 ]
 
 
-def mask(s):
-    for rx, rep in MASKS:
+def mask_secrets(s):
+    s = str(s)
+    for rx, rep in _MASK_RES:
         s = rx.sub(rep, s)
     return s
+# tf-mask:end
+
+
+def mask(s):
+    return mask_secrets(s)
 
 
 def clean(v, cap):
@@ -301,7 +314,9 @@ def has_bus():
     return os.path.exists(os.path.join(rd, "bus"))
 
 
-def run_or_record(argv):
+def run_or_record(argv, detach=False):
+    """Journal calls (detach=False) run in the foreground with a 2 s timeout. Desktop notifiers (detach=True) are
+    started in their own session and never waited for, so a stuck notifier cannot block the daemon loop."""
     rec = os.environ.get("TF_WATCH_ALERT_RUN") if testing() else None  # test-only seam
     try:
         if rec:
@@ -311,8 +326,13 @@ def run_or_record(argv):
         if argv[0] == "stderr":
             sys.stderr.write(argv[1] + "\n")
             return
+        if detach:
+            p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True, shell=False)
+            threading.Thread(target=p.wait, daemon=True).start()  # reap it when it ends (no zombies in the daemon)
+            return
         subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       timeout=10, shell=False)
+                       timeout=2, shell=False)
     except Exception:
         pass
 
@@ -342,7 +362,7 @@ def rate_ok(aid, t):
 
 def alert(a):
     ev, aid = clean(a["event"], 40), clean(a["id"], 120)
-    sid, cmd0, reason = clean(a.get("sid"), 64)[:8], clean(a.get("cmd0"), 60), clean(a.get("reason"), 200)
+    sid, cmd0, reason = clean(a.get("sid"), 64)[:8], mask(clean(a.get("cmd0"), 60)), mask(clean(a.get("reason"), 200))
     line = "tf-watchd: event=%s id=%s sid=%s cmd=%s reason=%s" % (ev, aid, sid, cmd0, reason)
     osn = alert_os()
     if osn == "macos":
@@ -355,9 +375,9 @@ def alert(a):
     body = ("%s: %s" % (cmd0, reason) if cmd0 else reason) or ev
     if osn == "macos":
         script = 'display notification "%s" with title "%s"' % (esc_as(body), esc_as(title))
-        run_or_record(["osascript", "-e", script])
+        run_or_record(["osascript", "-e", script], detach=True)
     elif has_bus() and (shutil.which("notify-send") or (testing() and os.environ.get("TF_WATCH_ALERT_RUN"))):
-        run_or_record(["notify-send", "-a", "tf-watchd", "--", title, body])
+        run_or_record(["notify-send", "-a", "tf-watchd", "--", title, body], detach=True)
 
 
 def parse_alert(argv):

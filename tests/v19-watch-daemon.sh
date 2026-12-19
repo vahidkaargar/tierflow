@@ -141,7 +141,7 @@ chk("sd_notify WATCHDOG", "WATCHDOG=1" in msgs, True)
 hb = os.path.join(w.WATCH, "heartbeat")
 h1 = json.load(open(hb))
 chk("heartbeat pid", h1["pid"], p.pid)
-chk("heartbeat fields", sorted(h1) == sorted(["ts", "pid", "ver", "interval", "tasks", "loopMs"]), True)
+chk("heartbeat fields", sorted(h1) == sorted(["ts", "pid", "ver", "interval", "tasks", "loopMs", "fails", "failStreak", "modules"]), True)
 chk("heartbeat mode 0600", oct(os.stat(hb).st_mode & 0o777), "0o600")
 time.sleep(2.5)
 h2 = json.load(open(hb))
@@ -698,6 +698,292 @@ fin()
 PYEOF
 PYT "$W2/t15.py"
 unset TF_WATCH_LLM_URL TF_WATCH_KEY TF_WATCH_LLM_FAKE
+
+# ---- 16. review fixes F1 F2 F3 F5 F6 F7 F8 F9 F11 (one group per finding; each guard turns a crash into a FAIL line)
+newstate s16
+mkdir -p "$W2/bin-broken"
+for f in tf-watch-triage tf-budget tf-doctor tf-metrics tf-tune; do ln -sf "$D/plugins/tierflow/bin/$f" "$W2/bin-broken/$f"; done
+printf 'def scan(:\n' > "$W2/bin-broken/tf-watch-advise"
+cat > "$W2/t16.py" <<'PYEOF'
+import io, contextlib, socket, stat, traceback
+def guard(name, fn):
+    try:
+        fn()
+    except BaseException as e:  # noqa: BLE001
+        chk(name + " (no crash)", "crash %s: %s" % (type(e).__name__, e), "ok")
+def kids(p):
+    return [x for x in w.group_pids(p) if x != p]
+
+# ---- F1: kill_step signals verified pids one by one, never killpg, never a late squatter
+def f1():
+    calls = []
+    real_killpg = os.killpg
+    os.killpg = lambda *a: calls.append(a)
+    try:
+        # A: leader verified by pidStart is killed; a group member that started after the TERM is spared
+        L = bg(["sh", "-c", "trap '' TERM; sleep 300 & wait"]); time.sleep(0.4)
+        C = kids(L.pid)[0]
+        at = time.time() - 30
+        mk("fa", source="run", sid="s1", cmd0="sh", pid=L.pid, pgid=L.pid, pidStart=w.read_start(L.pid), safeKill=True,
+           state="kill_pending", killed={"at": at, "atReal": at, "sig": "TERM", "rule": "R5", "noticed": False})
+        w.kill_step(time.time() + 5)
+        chk("F1 leader killed", waitgone(L.pid), True)
+        chk("F1 late member spared", alive(C), True)
+        chk("F1 task closed", ld("fa")["state"], "killed")
+        os.kill(C, 9)
+        # B: leader gone (pid reused by a squatter that started after the TERM): nothing signalled, task closed
+        S = bg(["sleep", "300"]); time.sleep(0.2)
+        at = time.time() - 30
+        mk("fb", source="run", sid="s1", cmd0="x", pid=S.pid, pgid=S.pid, pidStart="1", safeKill=True,
+           state="kill_pending", killed={"at": at, "atReal": at, "sig": "TERM", "rule": "R5", "noticed": False})
+        w.kill_step(time.time() + 5)
+        chk("F1 squatter spared", alive(S.pid), True)
+        chk("F1 squatter task closed", ld("fb")["state"], "killed")
+        os.kill(S.pid, 9)
+        # C: members that predate the TERM are signalled one by one
+        L2 = bg(["sh", "-c", "trap '' TERM; sleep 300 & wait"]); time.sleep(0.4)
+        M = kids(L2.pid)[0]
+        at = time.time() + 3
+        mk("fc", source="run", sid="s1", cmd0="sh", pid=L2.pid, pgid=L2.pid, pidStart="1", safeKill=True,
+           state="kill_pending", killed={"at": at - 40, "atReal": at, "sig": "TERM", "rule": "R5", "noticed": False})
+        w.kill_step(time.time() + 5)
+        chk("F1 old member killed", waitgone(M), True)
+        chk("F1 old leader as member killed", waitgone(L2.pid), True)
+        # D: record without a real-clock stamp: members cannot be re-identified, only the verified leader is killed
+        L3 = bg(["sh", "-c", "trap '' TERM; sleep 300 & wait"]); time.sleep(0.4)
+        M3 = kids(L3.pid)[0]
+        mk("fd", source="run", sid="s1", cmd0="sh", pid=L3.pid, pgid=L3.pid, pidStart=w.read_start(L3.pid), safeKill=True,
+           state="kill_pending", killed={"at": 1, "sig": "TERM", "rule": "R5", "noticed": False})
+        w.kill_step(time.time() + 5)
+        chk("F1 no stamp: leader killed", waitgone(L3.pid), True)
+        chk("F1 no stamp: member not signalled", alive(M3), True)
+        os.kill(M3, 9)
+        chk("F1 killpg never used", calls, [])
+    finally:
+        os.killpg = real_killpg
+guard("F1", f1)
+
+# ---- F2: sessions
+def f2():
+    sd = fresh_state("sess-f2")
+    os.environ["TF_WATCH_PROC"] = os.path.join(W2, "proc-f2.json")
+    json.dump({"111": {"alive": True}}, open(os.environ["TF_WATCH_PROC"], "w"))
+    os.environ["TF_WATCH_SESSIONS_DIR"] = sd
+    json.dump({"pid": 111, "sessionId": "S-live"}, open(sd + "/111.json", "w"))
+    chk("F2 clean dir ok", w.live_sessions(), ({"S-live"}, True))
+    open(sd + "/222.json", "w").write("{broken")
+    chk("F2 unparsable file => not ok", w.live_sessions()[1], False)
+    os.unlink(sd + "/222.json")
+    json.dump({"pid": "abc", "sessionId": "S-x"}, open(sd + "/333.json", "w"))
+    chk("F2 non-int pid => not ok", w.live_sessions()[1], False)
+    os.unlink(sd + "/333.json")
+    json.dump(["x"], open(sd + "/444.json", "w"))
+    chk("F2 non-dict record => not ok", w.live_sessions()[1], False)
+    os.unlink(sd + "/444.json")
+    h = getattr(w, "claude_sessions_dir", None)
+    chk("F2 config dir helper", h and h({"CLAUDE_CONFIG_DIR": "/x/cc"}), "/x/cc/sessions")
+    chk("F2 default config dir", h and h({}), os.path.expanduser("~/.claude/sessions"))
+    # manual reap needs a reparented process
+    now_ = 9000000.0
+    P = lambda **k: dict({"pid": 4242, "ppid": 77, "parent": "bash", "sid": "S-dead", "start": "9", "start_ts": now_ - 10000,
+                          "args": "node x", "cwd": None, "cpu": 1.0}, **k)
+    row = {"pid": 4242, "age": 10000, "cmd0": "node", "sid": "S-dead", "sid8": "S-dead", "cwd": None,
+           "reason": "session gone", "idle": 5, "orphan": True}
+    chk("F2 manual: live-parented refused", w.stop_targets(now_, manual=True, procs=[P()], rows=[row]), [])
+    chk("F2 manual: reparented listed", [t["pid"] for t in w.stop_targets(now_, manual=True, procs=[P(ppid=1, parent="systemd")], rows=[row])], [4242])
+    chk("F2 claude parent is never an orphan",
+        w.orphan_reason(P(parent="claude"), {"S-live"}, True, now_), None)
+    del os.environ["TF_WATCH_SESSIONS_DIR"]; del os.environ["TF_WATCH_PROC"]
+guard("F2", f2)
+
+# ---- F3: watchers
+def f3():
+    old = os.path.join(W2, "oldlog"); open(old, "w").write("x\n"); os.utime(old, (1, 1))
+    exe = os.path.join(W2, "oldexe"); open(exe, "w").write("x\n"); os.chmod(exe, 0o755); os.utime(exe, (1, 1))
+    now_ = time.time()
+    W = lambda a: w._is_watcher({"args": a})
+    chk("F3 tail -F file", W("tail -F %s" % old), True)
+    chk("F3 tail -f without a file", W("tail -f"), False)
+    chk("F3 tail -n 5 -F file", W("tail -n 5 -F %s" % old), True)
+    chk("F3 plain until/sleep shell", W("bash -c until false; do sleep 1; done"), False)
+    chk("F3 until-loop reading a log", W("bash -c until grep -q DONE %s; do sleep 5; done" % old), True)
+    chk("F3 stale log (tail)", w._log_stale({"args": "tail -F %s" % old}, now_), True)
+    chk("F3 stale log (until)", w._log_stale({"args": "bash -c until grep -q DONE %s; do sleep 5; done" % old}, now_), True)
+    chk("F3 executable is not a log", w._log_stale({"args": "tail -F %s" % exe}, now_), False)
+    chk("F3 directory is not a log", w._log_stale({"args": "tail -F %s" % W2}, now_), False)
+    chk("F3 tail target, not last path", w._log_stale({"args": "tail -F %s -n 5 %s" % (old, exe)}, now_), True)
+guard("F3", f3)
+
+# ---- F5: cmd0
+def f5():
+    c = getattr(w, "cmd0_of", None)
+    chk("F5 env words and wrappers skipped", c and c("FOO=1 BAR=2 sudo -n nice -n 5 env X=1 /usr/bin/make all"), "make")
+    chk("F5 only assignments", c and c("TOKEN=abc"), "")
+    chk("F5 plain", c and c("npm test"), "npm")
+    d = w.Daemon()
+    os.makedirs(os.path.join(w.WATCH, "inbox"), exist_ok=True)
+    mk("bxyz12345", source="harness", sid="s5", kind="bash", cmd0="bash", startedAt=1, lastOutput=1, log=None)
+    json.dump({"backgroundTaskId": "bxyz12345", "cmd": "DB_PASSWORD=hunter2secret sudo make test"},
+              open(os.path.join(w.WATCH, "inbox", "s5-%d.json" % int(time.time() * 1000)), "w"))
+    d.inbox(time.time())
+    chk("F5 inbox cmd0 is the program", ld("bxyz12345")["cmd0"], "make")
+guard("F5", f5)
+
+# ---- F6: failing sections, failStreak, watchdog
+def f6():
+    sp = os.path.join(W2, "notify6.sock")
+    if os.path.exists(sp): os.unlink(sp)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); s.bind(sp); s.settimeout(0.3)
+    os.environ["NOTIFY_SOCKET"] = sp
+    def pings():
+        n = 0
+        while True:
+            try:
+                if s.recv(256) == b"WATCHDOG=1": n += 1
+            except socket.timeout:
+                return n
+    d = w.Daemon()
+    def boom(now_): raise RuntimeError("section boom")
+    d.findings = boom
+    hb = lambda: json.load(open(os.path.join(w.WATCH, "heartbeat")))
+    d.once(); h1 = hb()
+    chk("F6 fails counted", (h1.get("fails"), h1.get("failStreak")), (1, 1))
+    chk("F6 ping while streak < 3", pings(), 1)
+    d.once(); d.once(); h3 = hb()
+    chk("F6 streak 3", h3.get("failStreak"), 3)
+    pings()
+    d.once()
+    chk("F6 no watchdog ping at streak >= 3", pings(), 0)
+    d.findings = lambda now_: None
+    d.once(); h5 = hb()
+    chk("F6 healthy loop resets", (h5.get("fails"), h5.get("failStreak")), (0, 0))
+    chk("F6 ping resumes", pings(), 1)
+    # check: failStreak >= 3 is rc 4
+    open(w.INSTALLED, "w").close()
+    json.dump({"ts": time.time(), "pid": os.getpid(), "ver": "x", "interval": 15, "tasks": 0, "loopMs": 1,
+               "fails": 2, "failStreak": 3, "modules": {"advise": "ok", "triage": "ok"}}, open(w.HEARTBEAT, "w"))
+    os.environ["TF_WATCH_CHECK_UNIT"] = "skip"
+    fd = w.acquire_daemon_lock()
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = w.cmd_check(None)
+    chk("F6 check rc 4 on failStreak", rc, 4)
+    chk("F6 check names it", "fail" in buf.getvalue(), True)
+    json.dump({"ts": time.time(), "pid": os.getpid(), "ver": "x", "interval": 15, "tasks": 0, "loopMs": 1,
+               "fails": 0, "failStreak": 0, "modules": {"advise": "ok", "triage": "ok"}}, open(w.HEARTBEAT, "w"))
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = w.cmd_check(None)
+    chk("F6 check rc 0 when healthy", rc, 0)
+    # F9: a failed module makes check rc 4
+    json.dump({"ts": time.time(), "pid": os.getpid(), "ver": "x", "interval": 15, "tasks": 0, "loopMs": 1,
+               "fails": 0, "failStreak": 0, "modules": {"advise": "failed", "triage": "ok"}}, open(w.HEARTBEAT, "w"))
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = w.cmd_check(None)
+    chk("F9 check rc 4 on failed module", rc, 4)
+    chk("F9 check names the module", "advise" in buf.getvalue(), True)
+    os.close(fd); del os.environ["TF_WATCH_CHECK_UNIT"]; del os.environ["NOTIFY_SOCKET"]
+guard("F6", f6)
+
+# ---- F7: one bad task does not drop the others; notices are retried
+def f7():
+    mk("a-bad", source="run", sid="s7", cmd0="x", pid=801, pgid=801, pidStart="1", startedAt=1, lastOutput=1)
+    mk("z-ok", source="run", sid="s7", cmd0="x", startedAt=2, lastOutput=2, exit={"code": 0, "signal": None, "timedOut": False, "at": 5})
+    real = w.proc_info
+    def pi(t):
+        if t["id"] == "a-bad": raise RuntimeError("bad task")
+        return real(t)
+    w.proc_info = pi
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(err):
+            trs = w.scan_once(1000.0)
+    finally:
+        w.proc_info = real
+    chk("F7 other task still transitions", [(t["id"], t["new"]) for t in trs], [("z-ok", "done")])
+    chk("F7 failure logged", "a-bad" in err.getvalue(), True)
+    # pendingNotice: kept while append_notice fails, cleared after it works
+    os.unlink(w.task_path("a-bad")); os.unlink(w.task_path("z-ok"))
+    mk("p7", source="run", sid="s7", cmd0="x", startedAt=2, lastOutput=2, exit={"code": 0, "signal": None, "timedOut": False, "at": 5})
+    d = w.Daemon()
+    real_an = w.append_notice
+    w.append_notice = lambda *a, **k: None
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            d.once()
+    finally:
+        w.append_notice = real_an
+    chk("F7 state done though notice failed", ld("p7")["state"], "done")
+    chk("F7 pendingNotice kept", bool(ld("p7").get("pendingNotice")), True)
+    chk("F7 no notice yet", [x for x in notices() if x["id"] == "p7"], [])
+    d.once()
+    chk("F7 notice retried", [x["state"] for x in notices() if x["id"] == "p7"], ["done"])
+    chk("F7 pendingNotice cleared", bool(ld("p7").get("pendingNotice")), False)
+    d.once()
+    chk("F7 exactly once", len([x for x in notices() if x["id"] == "p7"]), 1)
+guard("F7", f7)
+
+# ---- F8: killed notice only after the append worked
+def f8():
+    mk("k8", source="run", sid="s8", cmd0="x", state="killed", stateAt=1, killed={"at": 1, "sig": "TERM", "rule": "R5", "noticed": False})
+    real_an = w.append_notice
+    w.append_notice = lambda *a, **k: None
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            w.killed_notices(100.0)
+    finally:
+        w.append_notice = real_an
+    chk("F8 not noticed after a failed append", ld("k8")["killed"]["noticed"], False)
+    chk("F8 no alert yet", len([x for x in alerts() if "id=k8" in x]), 0)
+    w.killed_notices(101.0)
+    chk("F8 noticed after the retry", ld("k8")["killed"]["noticed"], True)
+    chk("F8 one notice", [x["state"] for x in notices() if x["id"] == "k8"], ["killed"])
+    chk("F8 one alert", len([x for x in alerts() if "id=k8" in x]), 1)
+    w.killed_notices(102.0)
+    chk("F8 no repeat", len([x for x in notices() if x["id"] == "k8"]), 1)
+guard("F8", f8)
+
+# ---- F9: broken module is reported once and shown in the heartbeat
+def f9():
+    d = w.Daemon()
+    d.once()
+    hb = json.load(open(os.path.join(w.WATCH, "heartbeat")))
+    chk("F9 modules ok", hb.get("modules"), {"advise": "ok", "triage": "ok"})
+    old_bin = os.environ["TF_WATCH_BIN_DIR"]
+    os.environ["TF_WATCH_BIN_DIR"] = os.path.join(W2, "bin-broken")
+    w._MODS.clear()
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        d.once(); d.once()
+    hb = json.load(open(os.path.join(w.WATCH, "heartbeat")))
+    chk("F9 modules failed", hb.get("modules"), {"advise": "failed", "triage": "ok"})
+    chk("F9 failure logged once", len([x for x in err.getvalue().splitlines() if "tf-watch-advise" in x]), 1)
+    os.environ["TF_WATCH_BIN_DIR"] = old_bin
+    w._MODS.clear()
+guard("F9", f9)
+
+# ---- F11: non-regular files are skipped, never opened
+def f11():
+    ff = os.path.join(W2, "fifo11"); os.mkfifo(ff)
+    code = ("import importlib.machinery, importlib.util, sys, os\n"
+            "l = importlib.machinery.SourceFileLoader('tfw', sys.argv[1]); s = importlib.util.spec_from_loader('tfw', l)\n"
+            "w = importlib.util.module_from_spec(s); l.exec_module(w)\n"
+            "print(repr(w._tail(sys.argv[2])))\n"
+            "d = os.path.join(sys.argv[3], 'sid11', 'tasks'); os.makedirs(d)\n"
+            "p = os.path.join(d, 'b12345678.output'); os.mkfifo(p)\n"
+            "print(repr(w._harness_rec(p, 1e12)))\n")
+    try:
+        r = subprocess.run([sys.executable, "-I", "-c", code, TW, ff, os.path.join(W2, "h11")], capture_output=True,
+                           text=True, timeout=6, env=dict(os.environ))
+        out = r.stdout.split()
+    except subprocess.TimeoutExpired:
+        out = ["hang"]
+    chk("F11 fifo: _tail and _harness_rec skip", out, ["''", "None"])
+guard("F11", f11)
+fin()
+PYEOF
+PYT "$W2/t16.py"
 
 # ---- cleanup
 rm -rf "$W2/state" 2>/dev/null
