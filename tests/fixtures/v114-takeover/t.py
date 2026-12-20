@@ -103,7 +103,7 @@ class World(object):
         open(os.path.join(self.state, ".tf-test-marker"), "w").close()
         self.env = dict(os.environ)
         self.env.update({
-            "HOME": self.home, "TF_STATE": self.state, "TF_TEST": "1", "TF_OWNER_NONCE": "remove", "TF_NOW": "1800000000", "PYTHONDONTWRITEBYTECODE": "1",
+            "HOME": self.home, "TF_STATE": self.state, "TF_TEST": "1", "TF_OWNER_NONCE": "remove", "TF_SWITCH_PROC": "bash", "TF_NOW": "1800000000", "PYTHONDONTWRITEBYTECODE": "1",
             "TF_IFACE": os.path.join(self.fx, "iface.py") if iface else os.path.join(self.fx, "none.py"),
             "FX_COVERS": os.path.join(self.fx, "covers.json"), "FX_DECLOG": os.path.join(self.fx, "decisions.jsonl"),
             "FX_LOG": os.path.join(self.fx, "calls.log"), "FX_CRON": os.path.join(self.fx, "cron.txt"),
