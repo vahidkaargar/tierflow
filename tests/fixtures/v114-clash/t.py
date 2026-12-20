@@ -195,7 +195,7 @@ try:
 
     # --- branch claims: plain repo, worktree .git file, detached
     reset()
-    R = os.path.join(W, "repo")
+    R = os.path.join(os.path.realpath(W), "repo")  # the hook keys on realpath (macOS /var -> /private/var)
     os.makedirs(os.path.join(R, ".git"))
     open(os.path.join(R, ".git/HEAD"), "w").write("ref: refs/heads/feat/x\n")
     os.makedirs(os.path.join(R, "src"))
