@@ -177,6 +177,7 @@ has "$(sed -n 1,30p "$D/plugins/tierflow/bin/tf-doctor")" "tf-doctor index" "tf-
 
 # ---- G1 at session start: tf-hook.py session-start index line
 XHK="$D/plugins/tierflow/hooks/tf-hook.py"; XIS="$XS/index-status"; mkdir -p "$XIS"
+: > "$XS/.tf-test-marker"  # the TF_HOOK_INDEX_CMD seam is gated on this marker
 XREAL="$(cd "$XR" && pwd -P)"; XSL="$(printf '%s' "${XREAL#/}" | sed 's/[^A-Za-z0-9._-][^A-Za-z0-9._-]*/_/g')"; XF1="$XIS/$XSL.json"
 XIN='{"session_id":"sI","cwd":"'"$XR"'/"}'
 XH1(){ printf '%s' "${2:-$XIN}" | HOME="$XH" TF_TEST=1 TF_STATE="$XS" PATH="$XP/bin:/usr/bin:/bin" "$XPY" -I "$XHK" session-start 2>/dev/null; }

@@ -1,0 +1,1382 @@
+#!/usr/bin/env python3
+"""tf-takeover: take over jobs TierFlow already covers, and remove old copies safely. Python 3.9+, stdlib only.
+
+Removal is a delete hard stop. Every removal is backed up first, listed once, and acted on only after a person at a
+terminal types the word "remove". An agent can plan, pick and read backups. It can never confirm.
+
+  tf-takeover plan [--json]              build ONE list from inventory/items.json + inventory/clashes.json, save it as
+                                         removal/<hash>.json. Every row starts at pick "keep". Changes nothing else, except:
+                                         worth-having items with no TierFlow cover get an "adopt" proposal in improve/queue.jsonl.
+  tf-takeover pick <hash> <id> <keep|disable|remove>
+                                         set the pick of one row (nothing is acted on)
+  tf-takeover apply <hash>               act on the picks. rc 6 without a terminal, without the typed word "remove", when
+                                         the list is stale against the current inventory, or when the delete switch cannot
+                                         be read. Files are MOVED into backups/<ts>/<id>/. Settings, ~/.claude.json,
+                                         plugin, crontab, launchd and systemd items get backups/<ts>/remove.sh and
+                                         restore.sh; apply prints exactly one owner-run line for them.
+  tf-takeover restore <ts> [<id>]        copy files back and verify sha256; config items print one owner-run restore line
+  tf-takeover backups                    list backups (never pruned)
+  tf-takeover keep <id>                  never list this item again (inventory/keep.json)
+
+Only proven (exact) clashes of kind 1, 3 or 4 can reach the list. Never listed: items that can deny (guard hooks), managed
+scope, TierFlow's own items, inventory/keep.json ids, plugin-owned parts, advice-only clashes.
+  takeover  TierFlow covers the job (I2 covers(tag) answers and its check_cmd exits 0).
+  adopted   no cover yet, but the adopt proposal (improve/queue.jsonl row with a "pr") shows MERGED in `gh pr view --json state`.
+Exit: 0 ok, 1 failed, 3 nothing to read (no inventory/list/backup), 6 refused or usage.
+Seams (only when TF_TEST=1): TF_NOW, TF_IFACE (module path), TF_GH_BIN, TF_CLASSIFY_JOBS, TF_INV_CRONTAB, TF_INV_LAUNCHCTL,
+TF_INV_SYSTEMCTL, TF_INV_CLAUDE, TF_DECISIONS_LOG. Env: TF_STATE (default ~/.claude/tierflow), HOME.
+"""
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+SELF = os.path.join(HERE, "tf-takeover")
+DAYS14 = 14 * 86400
+PICKS = ("keep", "disable", "remove")
+FILE_KINDS = ("skill", "command", "agent")
+OK_SCOPES = ("user", "project", "local")
+HASH_RE = re.compile(r"^[0-9a-f]{16}$")
+TS_RE = re.compile(r"^\d{8}T\d{6}Z(-\d+)?$")
+ID_RE = re.compile(r"^[0-9a-f]{12}$")
+KEY_RE = re.compile(r"^[A-Za-z0-9._@:+-]{1,200}$")
+DISABLED_MARK = "#tf-takeover-disabled# "
+
+
+# ---------------------------------------------------------------- basics
+
+def _load_gate():
+    try:
+        ld = importlib.machinery.SourceFileLoader("tf_gate_takeover", os.path.join(HERE, "tf_gate.py"))
+        sp = importlib.util.spec_from_loader("tf_gate_takeover", ld)
+        m = importlib.util.module_from_spec(sp)
+        ld.exec_module(m)
+        return m
+    except BaseException:  # noqa: BLE001  no gate, no seams and no owner action
+        return None
+
+
+GATE = _load_gate()
+
+
+def _seam(name):
+    """A test seam: the value only in test mode (TF_TEST=1, marker file, throwaway state), else None."""
+    return GATE.seam(name) if GATE is not None else None
+
+
+def _owner(action, what, proc="TF_SWITCH_PROC"):
+    """The one owner gate. -> None or the plain reason."""
+    if GATE is None:
+        return "the owner gate (tf_gate.py) did not load."
+    return GATE.owner_ok(action, what, proc)
+
+
+
+def seam():
+    return GATE is not None and GATE.test_mode()
+
+
+def state():
+    return os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+
+
+def now():
+    if seam():
+        try:
+            return float(_seam("TF_NOW"))
+        except (KeyError, ValueError):
+            pass
+    return time.time()
+
+
+def home():
+    return os.environ.get("HOME") or os.path.expanduser("~")
+
+
+def say(msg, rc=0, err=False):
+    print(msg, file=sys.stderr if err else sys.stdout)
+    return rc
+
+
+def expand(p):
+    p = str(p)
+    if p == "~":
+        return home()
+    if p.startswith("~/"):
+        return os.path.join(home(), p[2:])
+    return p
+
+
+def sha_bytes(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def sha_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sha_tree(path):
+    """sha256 of a file, or of a folder (sorted rel path + file sha / link target)."""
+    if os.path.islink(path):
+        return sha_bytes(("L:" + os.readlink(path)).encode("utf-8", "replace"))
+    if os.path.isfile(path):
+        return sha_file(path)
+    lines = []
+    for root, dirs, files in os.walk(path, followlinks=False):
+        dirs.sort()
+        for nm in sorted(files + [d for d in dirs if os.path.islink(os.path.join(root, d))]):
+            p = os.path.join(root, nm)
+            rel = os.path.relpath(p, path)
+            lines.append("%s:%s" % (rel, sha_tree(p) if os.path.islink(p) else sha_file(p)))
+        if not files and not dirs:
+            lines.append("%s/" % os.path.relpath(root, path))
+    return sha_bytes("\n".join(lines).encode("utf-8", "replace"))
+
+
+def jload(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def jread(path):
+    try:
+        return jload(path)
+    except (OSError, ValueError):
+        return None
+
+
+def atomic_json(path, obj, mode=None, indent=1):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    if mode is None:
+        try:
+            mode = os.stat(path).st_mode & 0o777
+        except OSError:
+            mode = 0o600
+    tmp = "%s.tmp%d" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=indent, ensure_ascii=False, sort_keys=indent == 1)
+        f.write("\n")
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+_MODS = {}
+
+
+def load_mod(name, path):
+    if name in _MODS:
+        return _MODS[name]
+    m = None
+    if os.path.isfile(path):
+        try:
+            ld = importlib.machinery.SourceFileLoader(name, path)
+            sp = importlib.util.spec_from_loader(name, ld)
+            m = importlib.util.module_from_spec(sp)
+            ld.exec_module(m)
+        except Exception:  # noqa: BLE001
+            m = None
+    _MODS[name] = m
+    return m
+
+
+def inv():
+    return load_mod("tf_inv_tk", os.path.join(HERE, "tf-inventory"))
+
+
+def cls():
+    return load_mod("tf_cls_tk", os.path.join(HERE, "tf-classify"))
+
+
+def evmod():
+    return load_mod("tf_events_tk", os.path.join(HERE, "tf-events"))
+
+
+def mask_short(s, n=200):
+    i = inv()
+    return i.short(s, n) if i else str(s)[:n]
+
+
+def cmd_hash(cmd):
+    i = inv()
+    return i.sha(i.mask(cmd))
+
+
+# ---------------------------------------------------------------- interfaces (I1/I2 with stubs)
+
+def iface():
+    """The real tf-iface when it exists. A file that exists but cannot be loaded is an error, never a silent stub."""
+    p = _seam("TF_IFACE") or os.path.join(HERE, "tf-iface")
+    m = load_mod("tf_iface_tk", p)
+    if m is None and os.path.isfile(p):
+        raise RuntimeError("tf-iface exists but cannot be loaded")
+    return m
+
+
+def covers(tag):
+    try:
+        m = iface()
+    except Exception:  # noqa: BLE001  broken interface: nothing counts as covered
+        return None
+    if m is not None and hasattr(m, "covers"):
+        try:
+            return m.covers(tag)
+        except Exception:  # noqa: BLE001  an error is "not covered"
+            return None
+    c = cls()
+    jobs = c.load_jobs()[0] if c else []
+    for j in jobs:
+        if tag in (j.get("tags") or []) and not j.get("planned") and j.get("file"):
+            return {"unit": j.get("name"), "check_cmd": ["test", "-x", os.path.join(os.path.dirname(HERE), j["file"])]}
+    return None
+
+
+def check_passes(cov):
+    cmd = cov.get("check_cmd") if isinstance(cov, dict) else None
+    if isinstance(cmd, str):
+        try:
+            cmd = shlex.split(cmd)
+        except ValueError:
+            return False
+    if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) for x in cmd):
+        return False
+    try:
+        return subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=30).returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def switch_state(name):
+    """-> 'on'|'off'. Raises when the lookup fails: the caller refuses (rc 6)."""
+    m = iface()
+    if m is not None and hasattr(m, "switch_state"):
+        v = m.switch_state(name)
+        if v not in ("on", "off"):
+            raise ValueError("switch state unreadable")
+        prob = m.switch_problem() if hasattr(m, "switch_problem") else None
+        if prob:
+            raise ValueError("switch state problem: %s" % prob)
+        return v
+    return "on"
+
+
+def log_decision(rec):
+    try:
+        m = iface()
+        if m is not None and hasattr(m, "log_decision"):
+            m.log_decision(rec)
+            return
+        p = _seam("TF_DECISIONS_LOG") or os.path.join(
+            os.environ.get("TF_COORD_DIR") or os.path.join(os.getcwd(), ".tierflow"), "decisions", "log.jsonl")
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, (json.dumps(rec, sort_keys=True) + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+    except Exception:  # noqa: BLE001  logging never blocks the owner's act
+        pass
+
+
+def record(verb, row_or_m, ts, list_hash):
+    """One decision-log line and one tf.takeover event per act. No paths, no secrets."""
+    r = row_or_m
+    iid, kind, name = r.get("id"), r.get("kind"), mask_short(r.get("name") or "", 80)
+    log_decision({"id": "takeover-%s-%s" % (ts, iid), "ts": round(now(), 3), "type": "takeover", "action": verb, "item": iid,
+                  "item_kind": kind, "name": name, "backup": ts, "list": list_hash, "decided_by": "owner"})
+    ev = evmod()
+    if ev is not None:
+        try:
+            ev.append({"event": "tf.takeover", "status": "ok", "verdict": verb, "item_kind": kind, "repeat_hash": iid})
+        except Exception:  # noqa: BLE001
+            pass
+
+
+# ---------------------------------------------------------------- reading the inventory
+
+def inv_dir():
+    return os.path.join(state(), "inventory")
+
+
+def id_set(path):
+    d = jread(path)
+    if isinstance(d, dict):
+        d = d.get("ids") or d.get("keep") or []
+    return set(str(x) for x in d) if isinstance(d, list) else set()
+
+
+def queue_rows():
+    out = []
+    try:
+        with open(os.path.join(state(), "improve", "queue.jsonl"), encoding="utf-8") as f:
+            for ln in f:
+                try:
+                    r = json.loads(ln)
+                except ValueError:
+                    continue
+                if isinstance(r, dict):
+                    out.append(r)
+    except OSError:
+        pass
+    return out
+
+
+def adoption_pr(item_id):
+    ref = None
+    for r in queue_rows():
+        if r.get("item") == item_id and r.get("pr"):
+            ref = str(r["pr"])
+    return ref
+
+
+def improve_repo():
+    for p in (os.path.join(state(), "improve.json"), os.path.join(state(), "improve", "improve.json")):
+        d = jread(p)
+        if isinstance(d, dict) and isinstance(d.get("repo"), str) and os.path.isdir(expand(d["repo"])):
+            return expand(d["repo"])
+    return None
+
+
+def pr_merged(ref):
+    if not ref or len(ref) > 200 or ref.startswith("-") or not re.match(r"^[\w:/.#@-]+$", ref):
+        return False
+    gh = shlex.split(_seam("TF_GH_BIN")) if _seam("TF_GH_BIN") else ["gh"]
+    try:
+        p = subprocess.run(gh + ["pr", "view", ref, "--json", "state"], stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, timeout=20, cwd=improve_repo())
+        return p.returncode == 0 and json.loads(p.stdout).get("state") == "MERGED"
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def worth_having(it, marks, t):
+    if it["id"] in marks:
+        return "marked by the owner"
+    lt = it.get("last_triggered")
+    if isinstance(lt, (int, float)) and t - lt <= DAYS14:
+        return "ran in the last 14 days"
+    files = (it.get("touches") or {}).get("files")
+    for f in files if isinstance(files, list) else []:
+        p = expand(f)
+        if not os.path.isabs(p) or (inv() and inv().denied(p)):
+            continue
+        try:
+            if t - os.stat(p).st_mtime <= DAYS14:
+                return "its files changed in the last 14 days"
+        except OSError:
+            pass
+    return None
+
+
+# ---------------------------------------------------------------- what may be acted on
+
+def forbidden(it, keep):
+    if it.get("can_deny"):
+        return "it can block tool calls (guard)"
+    if it.get("scope") == "managed":
+        return "managed by the organisation"
+    if it.get("scope") == "tierflow" or it.get("tf"):
+        return "part of TierFlow"
+    if it.get("id") in keep:
+        return "on the keep list"
+    return None
+
+
+def act_info(it):
+    """-> dict (how to act) or str (why not)."""
+    kind, scope, src, name = it.get("kind"), it.get("scope"), str(it.get("source") or ""), str(it.get("name") or "")
+    p = expand(src)
+    if kind in FILE_KINDS:
+        if scope not in OK_SCOPES:
+            return "owned by a plugin"
+        if os.path.basename(p) == "SKILL.md":
+            p = os.path.dirname(p)
+        if not os.path.isabs(p) or not os.path.lexists(p) or os.path.islink(p):
+            return "path not found"
+        real, hm = os.path.realpath(p), os.path.realpath(home())
+        if not real.startswith(hm + os.sep) or inv().denied(p):
+            return "path outside home or secret-like"
+        return {"op": "move", "path": p}
+    if kind == "hook":
+        if scope in OK_SCOPES and p.endswith(".json") and it.get("event") and it.get("cmd_hash"):
+            return {"op": "hook", "path": p, "event": str(it["event"]), "matcher": str(it.get("matcher") or ""),
+                    "cmd_hash": str(it["cmd_hash"])}
+        return "hook source is not a settings file"
+    if kind == "mcp":
+        if scope in OK_SCOPES and p.endswith(".json"):
+            return {"op": "mcp", "path": p, "name": name, "scope": scope}
+        return "server source is not a config file"
+    if kind == "rule":
+        m = re.match(r"^perm:(allow|deny|ask):([0-9a-f]{8})$", name)
+        if m and scope in OK_SCOPES and p.endswith(".json"):
+            return {"op": "perm", "path": p, "mode": m.group(1), "sha8": m.group(2)}
+        return "text rules are not removed"
+    if kind == "plugin":
+        if scope in OK_SCOPES and KEY_RE.match(name):
+            return {"op": "plugin", "key": name, "scope": scope}
+        return "plugin name not usable"
+    if kind == "cron" and src == "crontab":
+        return {"op": "cron", "name": name}
+    if kind == "launchd" and p.endswith(".plist") and os.path.isabs(p) and KEY_RE.match(name):
+        return {"op": "launchd", "label": name, "path": p}
+    if kind == "systemd" and KEY_RE.match(name) and name.endswith(".timer"):
+        return {"op": "systemd", "unit": name}
+    return "kind not supported"
+
+
+def jobs_by_name():
+    c = cls()
+    return {j.get("name"): j for j in (c.load_jobs()[0] if c else []) if isinstance(j, dict)}
+
+
+def item_tags(it):
+    """The job tags of the item itself (same words tf-classify uses). No shared tag = no proof that TierFlow does its job."""
+    c = cls()
+    if c is None:
+        return set()
+    text = "%s %s" % (it.get("name") or "", it.get("does") or "")
+    tags = set(k for k, rx in c.TAG_RE.items() if rx.search(text))
+    if str(it.get("name")).startswith("statusLine"):
+        tags.add("status-line")
+    return tags
+
+
+def cover_of(it, clashes, jobs):
+    mine = item_tags(it)
+    for c in clashes:
+        job = jobs.get((c.get("b") or {}).get("name"))
+        if not job or job.get("planned"):
+            continue
+        for tag in sorted(mine & set(job.get("tags") or [])):
+            cov = covers(tag)
+            if cov and check_passes(cov):
+                return tag, str(cov.get("unit") or job.get("name"))
+    return None
+
+
+def build(t, write_queue=False):
+    """-> dict {rows, skipped, proposals, hash} or None when there is no inventory yet."""
+    doc = jread(os.path.join(inv_dir(), "items.json"))
+    cl = jread(os.path.join(inv_dir(), "clashes.json"))
+    if not isinstance(doc, dict) or not isinstance(cl, dict) or inv() is None:
+        return None
+    byid = {i.get("id"): i for i in doc.get("items") or [] if isinstance(i, dict)}
+    keep, marks = id_set(os.path.join(inv_dir(), "keep.json")), id_set(os.path.join(inv_dir(), "adopt.json"))
+    jobs = jobs_by_name()
+    per = {}
+    for c in cl.get("clashes") or []:
+        if isinstance(c, dict) and c.get("exact") is True and c.get("kind") in (1, 3, 4) and (c.get("a") or {}).get("id") in byid:
+            per.setdefault(c["a"]["id"], []).append(c)
+    rows, skipped, proposals = [], {}, []
+    for iid in sorted(per):
+        it = byid[iid]
+        why_not = forbidden(it, keep)
+        act = None if why_not else act_info(it)
+        if why_not or isinstance(act, str):
+            skipped[iid] = why_not or act
+            continue
+        ev = []
+        for c in per[iid]:
+            for e in c.get("evidence") or []:
+                if isinstance(e, dict) and len(ev) < 6:
+                    ev.append({"source": mask_short(e.get("source"), 120), "line_or_value": mask_short(e.get("line_or_value"), 200)})
+        cov = cover_of(it, per[iid], jobs)
+        ref = adoption_pr(iid)
+        if cov:
+            basis, why, pr = "takeover", "TierFlow already does this job (%s, by %s) and its own check passed." % cov, None
+        elif ref and pr_merged(ref):
+            basis, why, pr = "adopted", "TierFlow now has its own copy: the adoption change is merged.", ref
+        else:
+            w = worth_having(it, marks, t)
+            skipped[iid] = "TierFlow does not cover it yet"
+            if w and not ref:
+                proposals.append({"id": "adopt:" + iid, "type": "adopt", "item": iid, "item_kind": it.get("kind"),
+                                  "scope": it.get("scope"), "name": mask_short(it.get("name"), 120),
+                                  "does": mask_short(it.get("does"), 120), "why": w, "ts": round(t, 3), "status": "proposed"})
+            continue
+        kind = it.get("kind")
+        rec = "disable" if kind in ("plugin", "cron", "launchd", "systemd") else "remove"
+        rows.append({"id": iid, "kind": kind, "scope": it.get("scope"), "name": mask_short(it.get("name"), 120),
+                     "source": str(it.get("source") or ""), "basis": basis, "why": why, "pr": pr, "evidence": ev,
+                     "recommended": rec, "pick": "keep",
+                     "undo": "tf-takeover restore <backup time> %s   (tf-takeover backups lists them)" % iid})
+    stable = [[r["id"], r["kind"], r["scope"], r["name"], r["source"], r["basis"], r["why"], r["pr"], r["evidence"]] for r in rows]
+    h = sha_bytes(json.dumps(stable, sort_keys=True).encode("utf-8"))[:16]
+    if write_queue and proposals:
+        have = set(r.get("id") for r in queue_rows())
+        p = os.path.join(state(), "improve", "queue.jsonl")
+        os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
+        fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            for r in proposals:
+                if r["id"] not in have:
+                    os.write(fd, (json.dumps(r, sort_keys=True) + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+    return {"rows": rows, "skipped": skipped, "proposals": proposals, "hash": h}
+
+
+# ---------------------------------------------------------------- JSON config edits (run only by the owner script)
+
+def hook_locate(d, ev, matcher, want):
+    for gi, g in enumerate(((d.get("hooks") or {}).get(ev)) or []):
+        if not isinstance(g, dict) or str(g.get("matcher") or "")[:120] != matcher:
+            continue
+        for hi, h in enumerate(g.get("hooks") or []):
+            if not isinstance(h, dict):
+                continue
+            cmd = h.get("command") if h.get("type", "command") == "command" and isinstance(h.get("command"), str) else \
+                "(%s)" % h.get("type", "hook")
+            if cmd_hash(cmd) == want:
+                return gi, hi
+    return None
+
+
+NEEDS_OWNER = "NEEDS-OWNER (the saved text held secret-like values, so it was not saved: put this entry back yourself)"
+
+
+def mask_obj(o):
+    """-> (copy with every string masked, True if the mask changed anything). Backups only ever hold the masked copy."""
+    if isinstance(o, str):
+        m = inv().mask(o)
+        return m, m != o
+    if isinstance(o, list):
+        r = [mask_obj(x) for x in o]
+        return [a for a, _ in r], any(b for _, b in r)
+    if isinstance(o, dict):
+        r = {k: mask_obj(v) for k, v in o.items()}
+        return {k: a for k, (a, _) in r.items()}, any(b for _, b in r.values())
+    return o, False
+
+
+def hook_x(act):
+    d = jload(act["path"])
+    if act["event"] == "statusLine":
+        sl = d.get("statusLine")
+        if isinstance(sl, dict) and isinstance(sl.get("command"), str) and cmd_hash(sl["command"]) == act["cmd_hash"]:
+            m, ch = mask_obj(sl)
+            return {"statusLine": m, "needs_owner": ch}
+        raise ValueError("entry not found")
+    loc = hook_locate(d, act["event"], act["matcher"], act["cmd_hash"])
+    if not loc:
+        raise ValueError("entry not found")
+    m, ch = mask_obj(d["hooks"][act["event"]][loc[0]]["hooks"][loc[1]])
+    return {"event": act["event"], "matcher": act["matcher"], "hook": m, "needs_owner": ch,
+            "group_index": loc[0], "hook_index": loc[1]}
+
+
+def hook_remove(act, frag, pick):
+    d = jload(act["path"])
+    if act["event"] == "statusLine":
+        sl = d.get("statusLine")
+        if sl is None:
+            return "already gone"
+        if not (isinstance(sl, dict) and isinstance(sl.get("command"), str) and cmd_hash(sl["command"]) == act["cmd_hash"]):
+            return "SKIPPED (changed since the backup)"
+        del d["statusLine"]
+    else:
+        loc = hook_locate(d, act["event"], act["matcher"], act["cmd_hash"])
+        if not loc:
+            return "already gone"
+        groups = d["hooks"][act["event"]]
+        del groups[loc[0]]["hooks"][loc[1]]
+        if not groups[loc[0]]["hooks"]:
+            del groups[loc[0]]
+        if not groups:
+            del d["hooks"][act["event"]]
+        if not d["hooks"]:
+            del d["hooks"]
+    atomic_json(act["path"], d, indent=2)
+    return "removed"
+
+
+def hook_restore(act, frag):
+    if frag.get("needs_owner"):
+        return NEEDS_OWNER
+    d = jload(act["path"])
+    if act["event"] == "statusLine":
+        if "statusLine" in d:
+            return "already there"
+        d["statusLine"] = frag["statusLine"]
+    else:
+        groups = d.setdefault("hooks", {}).setdefault(act["event"], [])
+        g = next((x for x in groups if isinstance(x, dict) and str(x.get("matcher") or "")[:120] == act["matcher"]), None)
+        if g is None:
+            g = {"hooks": []}
+            if act["matcher"]:
+                g = {"matcher": act["matcher"], "hooks": []}
+            groups.insert(min(int(frag.get("group_index", len(groups))), len(groups)), g)
+        if frag["hook"] in g.setdefault("hooks", []):
+            return "already there"
+        g["hooks"].insert(min(int(frag.get("hook_index", len(g["hooks"]))), len(g["hooks"])), frag["hook"])
+    atomic_json(act["path"], d, indent=2)
+    return "restored"
+
+
+def mcp_box(d, act):
+    pk = act.get("pkey")
+    if pk is not None:
+        return ((d.get("projects") or {}).get(pk) or {}).get("mcpServers")
+    return d.get("mcpServers") if isinstance(d.get("mcpServers"), dict) else (d if os.path.basename(act["path"]) == ".mcp.json" else None)
+
+
+def mcp_x(act):
+    d = jload(act["path"])
+    names = sorted(set([act["name"], re.sub(r"#\d+$", "", act["name"])]))
+    boxes = []
+    if act.get("scope") == "local":
+        for k, v in (d.get("projects") or {}).items():
+            if isinstance(v, dict) and isinstance(v.get("mcpServers"), dict):
+                boxes.append((k, v["mcpServers"]))
+    else:
+        b = mcp_box(d, act)
+        if isinstance(b, dict):
+            boxes.append((None, b))
+    hits = [(k, n, b[n]) for k, b in boxes for n in names if n in b]
+    if len(hits) != 1:
+        raise ValueError("server not found" if not hits else "server name is not unique")
+    k, n, val = hits[0]
+    act["pkey"], act["name"] = k, n
+    return mcp_frag(n, k, val)
+
+
+def mcp_fp(val):
+    return sha_bytes(json.dumps(val, sort_keys=True, default=str).encode("utf-8"))
+
+
+def mcp_frag(n, k, val):
+    """Names and value hashes only: env and header VALUES are never written to a backup."""
+    plain = dict(val) if isinstance(val, dict) else {}
+    out = {"name": n, "pkey": k, "fp": mcp_fp(val), "env_keys": [], "env_sha": {}, "header_keys": [], "header_sha": {}}
+    for field, kk, sk in (("env", "env_keys", "env_sha"), ("headers", "header_keys", "header_sha")):
+        sec = plain.pop(field, None)
+        if isinstance(sec, dict):
+            out[kk] = sorted(str(x) for x in sec)
+            out[sk] = {str(x): sha_bytes(str(v).encode("utf-8", "replace")) for x, v in sec.items()}
+    out["server"], out["needs_owner"] = mask_obj(plain)
+    return out
+
+
+def mcp_remove(act, frag, pick):
+    d = jload(act["path"])
+    b = mcp_box(d, act)
+    if not isinstance(b, dict) or act["name"] not in b:
+        return "already gone"
+    if mcp_fp(b[act["name"]]) != frag["fp"]:
+        return "SKIPPED (changed since the backup)"
+    del b[act["name"]]
+    atomic_json(act["path"], d, indent=2)
+    return "removed"
+
+
+def mcp_restore(act, frag):
+    if frag.get("needs_owner"):
+        return NEEDS_OWNER
+    d = jload(act["path"])
+    b = mcp_box(d, act)
+    if b is None:
+        if act.get("pkey") is not None:
+            b = d.setdefault("projects", {}).setdefault(act["pkey"], {}).setdefault("mcpServers", {})
+        else:
+            b = d.setdefault("mcpServers", {})
+    if act["name"] in b:
+        return "already there"
+    entry = dict(frag["server"])
+    if frag.get("env_keys"):
+        entry["env"] = {k: "" for k in frag["env_keys"]}
+    if frag.get("header_keys"):
+        entry["headers"] = {k: "" for k in frag["header_keys"]}
+    b[act["name"]] = entry
+    atomic_json(act["path"], d, indent=2)
+    names = ["env " + k for k in frag.get("env_keys") or []] + ["header " + k for k in frag.get("header_keys") or []]
+    if names:
+        return "restored without secret values. Re-enter these from your vault: " + ", ".join(names)
+    return "restored"
+
+
+def perm_find(d, act):
+    lst = (d.get("permissions") or {}).get(act["mode"])
+    for s in lst if isinstance(lst, list) else []:
+        if isinstance(s, str) and inv().sha(inv().short(s, 200), 8) == act["sha8"]:
+            return s
+    return None
+
+
+def perm_x(act):
+    s = perm_find(jload(act["path"]), act)
+    if s is None:
+        raise ValueError("rule not found")
+    t, ch = mask_obj(s)
+    return {"mode": act["mode"], "text": t, "needs_owner": ch, "index": jload(act["path"])["permissions"][act["mode"]].index(s)}
+
+
+def perm_remove(act, frag, pick):
+    d = jload(act["path"])
+    s = perm_find(d, act)
+    if s is None:
+        return "already gone"
+    d["permissions"][act["mode"]].remove(s)
+    atomic_json(act["path"], d, indent=2)
+    return "removed"
+
+
+def perm_restore(act, frag):
+    if frag.get("needs_owner"):
+        return NEEDS_OWNER
+    d = jload(act["path"])
+    lst = d.setdefault("permissions", {}).setdefault(act["mode"], [])
+    if frag["text"] in lst:
+        return "already there"
+    lst.insert(min(int(frag.get("index", len(lst))), len(lst)), frag["text"])
+    atomic_json(act["path"], d, indent=2)
+    return "restored"
+
+
+# ---- plugin, cron, launchd, systemd
+
+def run_argv(argv, inp=None, timeout=30):
+    try:
+        p = subprocess.run(argv, input=inp, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL if inp is None else None)
+        return p.returncode
+    except Exception:  # noqa: BLE001
+        return 127
+
+
+def seam_prefix(name, default):
+    i = inv()
+    return i.seam_cmd(name, default)
+
+
+def plugin_x(act):
+    return {"key": act["key"], "scope": act["scope"]}
+
+
+def plugin_run(verb, act):
+    argv = seam_prefix("TF_INV_CLAUDE", ["claude"]) + ["plugin", verb, act["key"]]
+    if act.get("scope") in OK_SCOPES:
+        argv += ["--scope", act["scope"]]
+    return run_argv(argv)
+
+
+def plugin_remove(act, frag, pick):
+    return "removed (disabled)" if plugin_run("disable", act) == 0 else "FAILED"
+
+
+def plugin_restore(act, frag):
+    return "restored (enabled)" if plugin_run("enable", act) == 0 else "FAILED"
+
+
+def cron_find(act):
+    i = inv()
+    out = i.run_cmd(seam_prefix("TF_INV_CRONTAB", ["crontab"]), ["-l"], 5)
+    if out is None:
+        raise ValueError("crontab unreadable")
+    lines = out.splitlines()
+    ctx = i.Ctx()
+    base = re.sub(r"#\d+$", "", act["name"])
+    n = int(re.search(r"#(\d+)$", act["name"]).group(1)) if re.search(r"#\d+$", act["name"]) else 1
+    seen = 0
+    for idx, ln in enumerate(lines):
+        s = ln.strip()
+        if not s or s.startswith("#") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", s):
+            continue
+        if s.startswith("@"):
+            parts = s.split(None, 1)
+            sched, rest = parts[0], (parts[1] if len(parts) > 1 else "")
+        else:
+            parts = s.split(None, 5)
+            if len(parts) < 6:
+                continue
+            sched, rest = " ".join(parts[:5]), parts[5]
+        script, _t = ctx.script_info(rest)
+        if "%s|%s" % (sched, script) == base:
+            seen += 1
+            if seen == n:
+                return lines, idx
+    raise ValueError("cron line not found")
+
+
+def cron_write(lines):
+    return run_argv(seam_prefix("TF_INV_CRONTAB", ["crontab"]) + ["-"], inp="\n".join(lines) + "\n") == 0
+
+
+def cron_x(act):
+    lines, idx = cron_find(act)
+    t, ch = mask_obj(lines[idx])
+    return {"line": t, "needs_owner": ch, "line_sha": sha_bytes(lines[idx].encode("utf-8", "replace")), "index": idx}
+
+
+def cron_remove(act, frag, pick):
+    try:
+        lines, idx = cron_find(act)
+    except ValueError:
+        return "already gone"
+    if sha_bytes(lines[idx].encode("utf-8", "replace")) != frag["line_sha"]:
+        return "SKIPPED (changed since the backup)"
+    if pick == "disable":
+        lines[idx] = DISABLED_MARK + lines[idx]
+    else:
+        del lines[idx]
+    return "removed" if cron_write(lines) else "FAILED"
+
+
+def cron_restore(act, frag):
+    out = inv().run_cmd(seam_prefix("TF_INV_CRONTAB", ["crontab"]), ["-l"], 5) or ""
+    lines = out.splitlines()
+    shas = [sha_bytes(x.encode("utf-8", "replace")) for x in lines]
+    if frag["line_sha"] in shas:
+        return "already there"
+    dis = [i for i, x in enumerate(lines) if x.startswith(DISABLED_MARK) and
+           sha_bytes(x[len(DISABLED_MARK):].encode("utf-8", "replace")) == frag["line_sha"]]
+    if dis:
+        lines[dis[0]] = lines[dis[0]][len(DISABLED_MARK):]     # un-comment: needs no stored text
+    elif frag.get("needs_owner"):
+        return NEEDS_OWNER
+    else:
+        lines.insert(min(frag.get("index", len(lines)), len(lines)), frag["line"])
+    return "restored" if cron_write(lines) else "FAILED"
+
+
+def gui(label):
+    return "gui/%d/%s" % (os.getuid(), label)
+
+
+def launchd_x(act):
+    if not os.path.isfile(act["path"]):
+        raise ValueError("plist not found")
+    return {"label": act["label"]}
+
+
+def launchd_remove(act, frag, pick, bdir=None):
+    ctl = seam_prefix("TF_INV_LAUNCHCTL", ["launchctl"])
+    run_argv(ctl + ["bootout", gui(act["label"])])
+    if pick == "disable":
+        return "removed (disabled)" if run_argv(ctl + ["disable", gui(act["label"])]) == 0 else "FAILED"
+    saved = os.path.join(bdir, "data", os.path.basename(act["path"]))
+    if os.path.isfile(act["path"]):
+        if not os.path.isfile(saved) or sha_file(saved) != sha_file(act["path"]):
+            return "FAILED (backup copy differs)"
+        os.unlink(act["path"])
+    return "removed"
+
+
+def launchd_restore(act, frag, pick, bdir=None):
+    ctl = seam_prefix("TF_INV_LAUNCHCTL", ["launchctl"])
+    saved = os.path.join(bdir, "data", os.path.basename(act["path"]))
+    if not os.path.exists(act["path"]) and os.path.isfile(saved):
+        shutil.copy2(saved, act["path"])
+    if pick == "disable":
+        run_argv(ctl + ["enable", gui(act["label"])])
+    return "restored" if run_argv(ctl + ["bootstrap", "gui/%d" % os.getuid(), act["path"]]) == 0 else "FAILED"
+
+
+def systemd_x(act):
+    return {"unit": act["unit"]}
+
+
+def systemd_run(verb, act):
+    return run_argv(seam_prefix("TF_INV_SYSTEMCTL", ["systemctl"]) + ["--user", verb, "--now", act["unit"]])
+
+
+def systemd_remove(act, frag, pick):
+    return "removed (disabled)" if systemd_run("disable", act) == 0 else "FAILED"
+
+
+def systemd_restore(act, frag):
+    return "restored (enabled)" if systemd_run("enable", act) == 0 else "FAILED"
+
+
+EXTRACT = {"hook": hook_x, "mcp": mcp_x, "perm": perm_x, "plugin": plugin_x, "cron": cron_x, "launchd": launchd_x,
+           "systemd": systemd_x}
+REMOVE = {"hook": hook_remove, "mcp": mcp_remove, "perm": perm_remove, "plugin": plugin_remove, "cron": cron_remove,
+          "launchd": launchd_remove, "systemd": systemd_remove}
+RESTORE = {"hook": hook_restore, "mcp": mcp_restore, "perm": perm_restore, "plugin": plugin_restore, "cron": cron_restore,
+           "launchd": launchd_restore, "systemd": systemd_restore}
+
+
+# ---------------------------------------------------------------- backups
+
+def backups_dir():
+    return os.path.join(state(), "backups")
+
+
+def new_backup_dir():
+    base = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now()))
+    os.makedirs(backups_dir(), mode=0o700, exist_ok=True)
+    for n in range(0, 100):
+        ts = base if n == 0 else "%s-%d" % (base, n)
+        try:
+            os.mkdir(os.path.join(backups_dir(), ts), 0o700)
+            return ts
+        except FileExistsError:
+            continue
+    raise OSError("no free backup name")
+
+
+def copy_in(src, dst):
+    os.makedirs(os.path.dirname(dst), mode=0o700, exist_ok=True)
+    if os.path.isdir(src) and not os.path.islink(src):
+        shutil.copytree(src, dst, symlinks=True)
+    else:
+        shutil.copy2(src, dst, follow_symlinks=False)
+
+
+def _secret_name(name):
+    b = name.lower()
+    return (b.startswith(".env") or b.endswith(".env") or ".env." in b or b.endswith((".pem", ".key")) or b.startswith("id_")
+            or "credential" in b or "secret" in b or "token" in b)
+
+
+def safe_copy_in(src, dst):
+    """Copy a file or folder into the backup WITHOUT secret files; mask secret-looking values in text.
+    -> (skipped, masked): lists of {"name", "sha256", "needs_owner": True}. Never raises for a skipped file."""
+    skipped, masked = [], []
+
+    def one(s, d, rel):
+        if os.path.islink(s):
+            if _secret_name(os.path.basename(s)):
+                skipped.append({"name": rel, "sha256": sha_tree(s), "needs_owner": True})
+                return
+            os.makedirs(os.path.dirname(d), mode=0o700, exist_ok=True)
+            os.symlink(os.readlink(s), d)
+            return
+        if os.path.isdir(s):
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            for nm in sorted(os.listdir(s)):
+                one(os.path.join(s, nm), os.path.join(d, nm), os.path.join(rel, nm) if rel else nm)
+            shutil.copystat(s, d, follow_symlinks=False)
+            return
+        if _secret_name(os.path.basename(s)):
+            skipped.append({"name": rel, "sha256": sha_file(s), "needs_owner": True})
+            return
+        os.makedirs(os.path.dirname(d), mode=0o700, exist_ok=True)
+        raw = open(s, "rb").read()
+        try:
+            txt = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            txt = None
+        if txt is not None and inv().mask(txt) != txt:
+            masked.append({"name": rel, "sha256": sha_bytes(raw), "needs_owner": True, "masked": True})
+            raw = inv().mask(txt).encode("utf-8")
+        fd = os.open(d, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+        shutil.copystat(s, d, follow_symlinks=False)
+
+    one(src, dst, os.path.basename(src))
+    return skipped, masked
+
+
+def backup_item(row, act, ts, list_hash):
+    """Copy first, verify, write manifest. Returns the manifest. Raises on any problem (nothing acted on yet)."""
+    bdir = os.path.join(backups_dir(), ts, row["id"])
+    os.makedirs(bdir, mode=0o700)
+    m = {"v": 1, "id": row["id"], "kind": row["kind"], "name": row["name"], "scope": row["scope"], "pick": row["pick"],
+         "list": list_hash, "ts": ts, "act": act, "fragment": None, "restore": "copy-back" if act["op"] == "move" else "owner",
+         "approved": True, "state": "backed-up"}
+    if act["op"] == "move":
+        p = act["path"]
+        m["path"], m["mode"] = p, os.lstat(p).st_mode & 0o7777
+        dst = os.path.join(bdir, "data", os.path.basename(p))
+        m["sha256"] = sha_tree(p)
+        skipped, masked = safe_copy_in(p, dst)
+        m["backup_path"] = dst
+        if skipped or masked:
+            # the copy is partial: the original is never removed by the tool; the owner keeps it
+            m["needs_owner"] = skipped + masked
+            m["restore"], m["state"] = "kept", "backed-up-partial"
+            m["backup_sha256"] = sha_tree(dst)
+        elif sha_tree(dst) != m["sha256"]:
+            raise OSError("backup copy differs for %s" % row["id"])
+    else:
+        p = act["path"] if act.get("path") else None
+        if act["op"] in ("hook", "mcp", "perm", "launchd") and p:
+            m["path"], m["sha256"] = p, sha_file(p)
+            m["mode"] = os.stat(p).st_mode & 0o7777
+        m["fragment"] = EXTRACT[act["op"]](act)
+        if act["op"] == "launchd" and row["pick"] == "remove":
+            raw = open(p, "rb").read().decode("utf-8", "replace")
+            if inv().mask(raw) != raw or "EnvironmentVariables" in raw:
+                raise OSError("the plist for %s holds secret-like values and cannot be backed up. Pick disable, or remove it yourself" % row["id"])
+            dst = os.path.join(bdir, "data", os.path.basename(p))
+            copy_in(p, dst)
+            if sha_file(dst) != m["sha256"]:
+                raise OSError("backup copy differs for %s" % row["id"])
+    atomic_json(os.path.join(bdir, "manifest.json"), m, 0o600)
+    return m
+
+
+def save_manifest(m):
+    atomic_json(os.path.join(backups_dir(), m["ts"], m["id"], "manifest.json"), m, 0o600)
+
+
+def read_manifests(ts):
+    base = os.path.join(backups_dir(), ts)
+    out = []
+    try:
+        for nm in sorted(os.listdir(base)):
+            m = jread(os.path.join(base, nm, "manifest.json"))
+            if isinstance(m, dict) and m.get("id") == nm:
+                out.append(m)
+    except OSError:
+        pass
+    return out
+
+
+def write_scripts(ts):
+    py = shlex.quote(sys.executable)
+    me = shlex.quote(SELF)
+    q = shlex.quote(ts)
+    head = "#!/bin/sh\n# Written by tf-takeover after the owner typed yes. Run it yourself. Undo: sh %s --restore\n"
+    d = os.path.join(backups_dir(), ts)
+    files = {
+        "remove.sh": (head % shlex.quote(os.path.join(d, "remove.sh")) +
+                      'if [ "$1" = "--restore" ]; then shift; exec %s %s _owner restore %s "$@"; fi\n'
+                      'exec %s %s _owner remove %s\n' % (py, me, q, py, me, q)),
+        "restore.sh": ((head % shlex.quote(os.path.join(d, "remove.sh"))) + 'exec %s %s _owner restore %s "$@"\n' % (py, me, q)),
+    }
+    for nm, body in files.items():
+        p = os.path.join(d, nm)
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)
+        with os.fdopen(fd, "w") as f:
+            f.write(body)
+        os.chmod(p, 0o700)
+    return os.path.join(d, "remove.sh"), os.path.join(d, "restore.sh")
+
+
+# ---------------------------------------------------------------- commands
+
+def is_tty():
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def real_home_refused():
+    """Test mode never touches the real HOME (the world a test builds must be a fake one)."""
+    if GATE is None or not GATE.test_mode():
+        return None
+    try:
+        if os.path.realpath(home()) == os.path.realpath(pwd_home()):
+            return "test mode refuses the real HOME."
+    except Exception:  # noqa: BLE001
+        return "test mode refuses an unreadable HOME."
+    return None
+
+
+def pwd_home():
+    import pwd
+    return pwd.getpwuid(os.getuid()).pw_dir
+
+
+def cmd_plan(as_json):
+    b = build(now(), write_queue=True)
+    if b is None:
+        return say("tf-takeover: no inventory or clash list yet. Run: tf-inventory scan, then tf-classify run", 3, True)
+    h = b["hash"]
+    p = os.path.join(state(), "removal", h + ".json")
+    old = jread(p) or {}
+    picks = {r["id"]: (old.get("picks") or {}).get(r["id"], "keep") for r in b["rows"]}
+    picks = {k: (v if v in PICKS else "keep") for k, v in picks.items()}
+    doc = {"v": 1, "hash": h, "ts": round(now(), 3), "rows": b["rows"], "picks": picks, "skipped": b["skipped"]}
+    atomic_json(p, doc, 0o600)
+    if as_json:
+        print(json.dumps(doc))
+        return 0
+    print("Takeover list %s: %d item(s). Nothing is changed by this step." % (h, len(b["rows"])))
+    for r in b["rows"]:
+        print("- %s  %s %s (%s)" % (r["id"], r["kind"], r["name"], r["scope"]))
+        print("    why: %s" % r["why"])
+        for e in r["evidence"][:3]:
+            print("    evidence: %s: %s" % (e["source"], e["line_or_value"]))
+        print("    suggested: %s   your pick now: %s   undo: %s" % (r["recommended"], picks[r["id"]], r["undo"]))
+    if b["proposals"]:
+        print("%d item(s) have no TierFlow cover yet; an adopt proposal was queued for them." % len(b["proposals"]))
+    if b["rows"]:
+        print("Pick with: tf-takeover pick %s <id> keep|disable|remove" % h)
+        print("Then, in a terminal: tf-takeover apply %s" % h)
+    return 0
+
+
+def cmd_pick(h, iid, pick):
+    if not HASH_RE.match(h) or not ID_RE.match(iid) or pick not in PICKS:
+        return say("usage: tf-takeover pick <list hash> <item id> keep|disable|remove", 6, True)
+    p = os.path.join(state(), "removal", h + ".json")
+    doc = jread(p)
+    if not isinstance(doc, dict):
+        return say("tf-takeover: no such list. Run: tf-takeover plan", 3, True)
+    if iid not in {r["id"] for r in doc.get("rows") or []}:
+        return say("tf-takeover: that item is not in this list", 3, True)
+    doc.setdefault("picks", {})[iid] = pick
+    atomic_json(p, doc, 0o600)
+    return say("Pick saved: %s -> %s. Nothing was acted on." % (iid, pick))
+
+
+def other_machines(ids):
+    mine = inv().machine_hash()
+    out = []
+    try:
+        names = sorted(os.listdir(inv_dir()))
+    except OSError:
+        return out
+    for nm in names:
+        if not nm.endswith(".json") or nm in ("items.json", "cache.json", "prev.json", "clashes.json", "keep.json", "adopt.json"):
+            continue
+        d = jread(os.path.join(inv_dir(), nm))
+        if isinstance(d, dict) and d.get("machine") and d["machine"] != mine and any(
+                isinstance(i, dict) and i.get("id") in ids for i in d.get("items") or []):
+            out.append(str(d["machine"])[:12])
+    return out
+
+
+def cmd_apply(h):
+    bad = real_home_refused()
+    if bad:
+        return say("tf-takeover: " + bad + " Nothing changed.", 6, True)
+    if not is_tty():
+        return say("Removal needs a person at a terminal. Nothing changed. Open a terminal and run: tf-takeover apply %s" % h, 6, True)
+    if not HASH_RE.match(h):
+        return say("usage: tf-takeover apply <list hash>", 6, True)
+    saved = jread(os.path.join(state(), "removal", h + ".json"))
+    if not isinstance(saved, dict):
+        return say("tf-takeover: no such list. Run: tf-takeover plan", 3, True)
+    cur = build(now())
+    if cur is None or cur["hash"] != h:
+        return say("The list is out of date: the workspace changed since it was made. Nothing changed. Run: tf-takeover plan", 6, True)
+    picks = saved.get("picks") if isinstance(saved.get("picks"), dict) else {}
+    todo = [(r, picks.get(r["id"])) for r in cur["rows"] if picks.get(r["id"]) in ("disable", "remove")]
+    try:
+        switch_state("delete")
+    except Exception:  # noqa: BLE001
+        return say("The delete switch cannot be read. Nothing changed.", 6, True)
+    if not todo:
+        return say("No item is picked for disable or remove. Nothing changed.")
+    print("This will act on %d item(s) from list %s. Each one is backed up first:" % (len(todo), h))
+    for r, pk in todo:
+        print("  %s  %s %s -> %s" % (r["id"], r["kind"], r["name"], pk))
+    err = _owner("tf-takeover apply", "remove the listed items")
+    if err:
+        return say(err + " Nothing changed.", 6, True)
+    ts = new_backup_dir()
+    mans = []
+    try:
+        for r, pk in todo:
+            row = dict(r)
+            row["pick"] = pk
+            act = act_info(_item(r["id"]))
+            if isinstance(act, str):
+                raise OSError("cannot act on %s: %s" % (r["id"], act))
+            mans.append(backup_item(row, act, ts, h))
+    except Exception as e:  # noqa: BLE001  nothing has been acted on yet
+        return say("Backup failed (%s). Nothing was removed. Backup folder: %s" % (e, os.path.join(backups_dir(), ts)), 1, True)
+    done, owner = [], []
+    for m in mans:
+        if m["restore"] == "kept":
+            save_manifest(m)
+            print("Kept in place (holds secret files; backup has names only): %s %s" % (m["kind"], m["name"]))
+            record(m["pick"], m, ts, h)
+            continue
+        if m["restore"] == "copy-back":
+            p = m["path"]
+            try:
+                if sha_tree(m["backup_path"]) != m["sha256"] or sha_tree(p) != m["sha256"]:
+                    raise OSError("the item or its backup changed after the backup was made")
+                if os.path.isdir(p) and not os.path.islink(p):
+                    shutil.rmtree(p)
+                else:
+                    os.unlink(p)
+            except OSError as e:
+                return say("Could not move %s into the backup (%s). Stopped. Restore with: tf-takeover restore %s" % (m["id"], e, ts), 1, True)
+            m["state"] = "removed"
+            done.append(m)
+        else:
+            m["state"] = "pending-owner"
+            owner.append(m)
+        save_manifest(m)
+        record(m["pick"], m, ts, h)
+    for m in done:
+        print("Moved into backup: %s %s" % (m["kind"], m["name"]))
+    if owner:
+        rm, _rs = write_scripts(ts)
+        print("owner-run: sh %s    (undo: sh %s --restore)" % (shlex.quote(rm), shlex.quote(rm)))
+    for mach in other_machines({m["id"] for m in mans}):
+        print("Machine %s has the same item: run on that machine: tf-takeover plan" % mach)
+    print("Backup %s. Undo: tf-takeover restore %s" % (ts, ts))
+    return 0
+
+
+def _item(iid):
+    doc = jread(os.path.join(inv_dir(), "items.json")) or {}
+    for i in doc.get("items") or []:
+        if isinstance(i, dict) and i.get("id") == iid:
+            return i
+    return {}
+
+
+def cmd_owner(mode, ts, only=None):
+    if mode not in ("remove", "restore") or not TS_RE.match(ts or ""):
+        return say("tf-takeover: internal command", 6, True)
+    if not is_tty():
+        return say("This changes your settings or schedulers, so it needs a person at a terminal. Nothing changed. Run the line from a terminal.", 6, True)
+    bad = real_home_refused()
+    if bad:
+        return say("tf-takeover: " + bad + " Nothing changed.", 6, True)
+    err = _owner("tf-takeover " + mode, "%s the owner-side items" % mode)
+    if err:
+        return say(err + " Nothing changed.", 6, True)
+    rc = 0
+    mans = [m for m in read_manifests(ts) if m.get("restore") == "owner" and m.get("approved") is True]
+    if only:
+        mans = [m for m in mans if m["id"] == only]
+    if not mans:
+        return say("Nothing to do in backup %s." % ts, 3, True)
+    for m in mans:
+        act, frag, bdir = m["act"], m.get("fragment"), os.path.join(backups_dir(), ts, m["id"])
+        op = act["op"]
+        try:
+            if mode == "remove":
+                if m.get("state") == "removed":
+                    res = "already done"
+                elif op == "launchd":
+                    res = REMOVE[op](act, frag, m["pick"], bdir)
+                else:
+                    res = REMOVE[op](act, frag, m["pick"])
+                if res.startswith(("FAILED", "SKIPPED")):
+                    rc = 1
+                elif res.startswith("already gone"):
+                    m["state"] = "absent"      # was gone before this ran: restore must not put it back
+                else:
+                    m["state"] = "removed"
+            else:
+                if m.get("state") not in ("removed", "restored"):
+                    res = "nothing to restore (not removed by this script)"
+                elif op == "launchd":
+                    res = RESTORE[op](act, frag, m["pick"], bdir)
+                else:
+                    res = RESTORE[op](act, frag)
+                if res.startswith("FAILED"):
+                    rc = 1
+                elif res.startswith(("NEEDS-OWNER", "nothing")):
+                    pass
+                else:
+                    m["state"] = "restored"
+        except Exception as e:  # noqa: BLE001
+            res, rc = "FAILED (%s)" % e, 1
+        save_manifest(m)
+        print("%s %s %s: %s" % (m["kind"], m["name"], m["id"], res))
+        if not res.startswith(("FAILED", "SKIPPED", "already", "nothing", "NEEDS-OWNER")):
+            record("restore" if mode == "restore" else m["pick"], m, ts, m.get("list"))
+    return rc
+
+
+def cmd_restore(ts, only=None):
+    if not TS_RE.match(ts) or (only is not None and not ID_RE.match(only)):
+        return say("usage: tf-takeover restore <backup time> [<item id>]", 6, True)
+    mans = read_manifests(ts)
+    if only:
+        mans = [m for m in mans if m["id"] == only]
+    if not mans:
+        return say("tf-takeover: no such backup or item", 3, True)
+    rc, owner = 0, False
+    for m in mans:
+        if m.get("restore") == "kept":
+            print("Kept in place, nothing to restore: %s" % m["name"])
+            continue
+        if m.get("restore") != "copy-back":
+            owner = True
+            continue
+        p, src = m["path"], m.get("backup_path")
+        if m.get("state") == "restored" and os.path.lexists(p) and sha_tree(p) == m["sha256"]:
+            print("Already restored: %s" % m["name"])
+            continue
+        if not src or not os.path.lexists(src) or sha_tree(src) != m["sha256"]:
+            print("The backup copy of %s is missing or changed. Not restored." % m["name"], file=sys.stderr)
+            rc = 1
+            continue
+        if os.path.lexists(p):
+            print("Something is already at the old place of %s. Not restored." % m["name"], file=sys.stderr)
+            rc = 6 if rc == 0 else rc
+            continue
+        copy_in(src, p)
+        try:
+            os.chmod(p, m["mode"]) if not os.path.islink(p) else None
+        except OSError:
+            pass
+        if sha_tree(p) != m["sha256"]:
+            print("Restored copy of %s differs from the backup. Check it." % m["name"], file=sys.stderr)
+            rc = 1
+            continue
+        m["state"] = "restored"
+        save_manifest(m)
+        record("restore", m, ts, m.get("list"))
+        print("Restored: %s %s" % (m["kind"], m["name"]))
+    if owner:
+        rs = os.path.join(backups_dir(), ts, "restore.sh")
+        print("owner-run: sh %s%s" % (shlex.quote(rs), " " + only if only else ""))
+    return rc
+
+
+def cmd_backups():
+    try:
+        names = sorted(n for n in os.listdir(backups_dir()) if TS_RE.match(n))
+    except OSError:
+        names = []
+    if not names:
+        return say("No backups.", 3)
+    for ts in names:
+        ms = read_manifests(ts)
+        print("%s  %d item(s): %s" % (ts, len(ms), ", ".join("%s %s [%s]" % (m["kind"], m["name"], m.get("state")) for m in ms)[:300]))
+    return 0
+
+
+def cmd_keep(iid):
+    if not ID_RE.match(iid):
+        return say("usage: tf-takeover keep <item id>", 6, True)
+    p = os.path.join(inv_dir(), "keep.json")
+    ids = id_set(p)
+    ids.add(iid)
+    atomic_json(p, {"ids": sorted(ids)}, 0o600)
+    return say("Kept: %s will not be listed again." % iid)
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 6 if not argv else 0
+    c, a = argv[0], argv[1:]
+    if inv() is None:
+        return say("tf-takeover: tf-inventory is missing next to this tool", 1, True)
+    if c == "plan" and all(x == "--json" for x in a):
+        return cmd_plan("--json" in a)
+    if c == "pick" and len(a) == 3:
+        return cmd_pick(*a)
+    if c == "apply" and len(a) == 1:
+        return cmd_apply(a[0])
+    if c == "restore" and len(a) in (1, 2):
+        return cmd_restore(*a)
+    if c == "backups" and not a:
+        return cmd_backups()
+    if c == "keep" and len(a) == 1:
+        return cmd_keep(a[0])
+    if c == "_owner" and len(a) in (2, 3):
+        return cmd_owner(*a)
+    return say("usage: tf-takeover plan [--json] | pick <hash> <id> <pick> | apply <hash> | restore <ts> [id] | backups | keep <id>", 6, True)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)

@@ -46,6 +46,22 @@ REDIR = re.compile(r"(?<![-=>])(?:&|\d*)>>?(?!&)\s*([^\s;&|<>()]+)")
 COPY_RE = re.compile(r"(?:^|[;&|`(\n]|\bsudo\s|\bxargs\s)[ \t]*(?:[^\s;&|`(]*/)?(?:cp|dd|install|ln|rsync|truncate)(?=\s)")
 
 
+def _seam(name):
+    """Test seam: read only through tf_gate.seam() (TF_TEST=1, marker file, throwaway state). Loaded only when asked for."""
+    if name not in os.environ:
+        return None
+    try:
+        import importlib.machinery
+        import importlib.util
+        ld = importlib.machinery.SourceFileLoader("tf_gate_h", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "tf_gate.py"))
+        sp = importlib.util.spec_from_loader("tf_gate_h", ld)
+        m = importlib.util.module_from_spec(sp)
+        ld.exec_module(m)
+        return m.seam(name)
+    except BaseException:  # noqa: BLE001
+        return None
+
+
 def mode():
     try:
         with open(os.path.join(STATE, "hooks-mode")) as f:
@@ -149,6 +165,108 @@ def h5(inp, m):
     return None
 
 
+_INTERP = re.compile(r"^(?:python[0-9.]*|node|nodejs|ruby|perl|php|lua|deno|bun|osascript)$")
+_WRAP = ("sudo", "env", "nohup", "time", "command", "exec", "nice", "doas", "builtin")
+
+
+def write_targets(cmd, depth=0):
+    """Real write targets of a Bash command: redirect targets, tee args, the last arg of cp/install/ln/rsync, mv and rm
+    args, dd of=, sed -i files, truncate args. Mentions (echo, grep, cat, a commit message) are not targets.
+    -> list of path words, or None when the text cannot be split (the caller then uses the old whole-text rule)."""
+    import shlex
+    if depth > 3:
+        return None
+    text = re.sub(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?\n\s*\2(?=\n|$)", lambda mo: "<<" + mo.group(2), cmd, flags=re.S)
+    # an unquoted newline ends a command, like ';' (shlex would read it as plain whitespace and hide the next command)
+    buf, q, esc = [], "", False
+    for ch in text:
+        if esc:
+            esc = False
+        elif ch == "\\" and q != "'":
+            esc = True
+        elif q:
+            q = "" if ch == q else q
+        elif ch in "'\"":
+            q = ch
+        elif ch == "\n":
+            ch = " ; "
+        buf.append(ch)
+    text = "".join(buf)
+    try:
+        lx = shlex.shlex(text, posix=True, punctuation_chars=";&|<>()")
+        lx.whitespace_split = True
+        lx.commenters = ""
+        toks = list(lx)
+    except ValueError:
+        return None
+    segs, cur = [], []
+    for t in toks:
+        if t and set(t) <= set(";&|()"):
+            segs.append(cur)
+            cur = []
+        else:
+            cur.append(t)
+    segs.append(cur)
+    out = []
+    for words in segs:
+        k = 0
+        while k < len(words):
+            w = words[k]
+            if w and set(w) <= set("<>") and w != "<" and not w.startswith("<<") and k + 1 < len(words):
+                out.append(words[k + 1])
+                del words[k:k + 2]
+                continue
+            k += 1
+        words = [w for w in words if not (w and set(w) <= set("<>"))]
+        while words and (re.match(r"^[A-Za-z_]\w*=", words[0]) or os.path.basename(words[0]) in _WRAP):
+            words = words[1:]
+        if not words:
+            continue
+        base, args = os.path.basename(words[0]), words[1:]
+        pos = [a for a in args if not a.startswith("-")]
+        if base == "tee":
+            out += pos
+        elif base in ("cp", "install", "ln", "rsync"):
+            if "-t" in args or any(a.startswith("--target-directory") for a in args):
+                out += pos
+            elif pos:
+                out.append(pos[-1])
+        elif base == "mv" or base in ("rm", "unlink", "shred", "truncate"):
+            out += pos
+        elif base == "dd":
+            out += [a[3:] for a in args if a.startswith("of=")]
+        elif base == "sed" and any(re.match(r"^-[A-Za-z]*i|^--in-place", a) for a in args):
+            out += pos if any(a in ("-e", "-f") for a in args) else pos[1:]
+        elif base in ("sh", "bash", "zsh", "dash", "eval", "xargs"):
+            for a in args:
+                if " " in a or ">" in a:
+                    sub = write_targets(a, depth + 1)
+                    if sub is None:
+                        return None
+                    out += sub
+        elif _INTERP.match(base):
+            for a in args:
+                if " " in a and (write_like(a) or (SETTINGS_RE.search(a) and re.search(r"open|write|copy|rename|replace|dump", a))):
+                    out.append(a)
+    return out
+
+
+def settings_write(cmd):
+    """True when a Bash command writes a Claude settings file (real targets only; unresolved variables count)."""
+    tg = write_targets(cmd)
+    if tg is None:
+        return (write_like(cmd, exempt=tmp_only) or "<<" in cmd or bool(COPY_RE.search(cmd))) and bool(SETTINGS_RE.search(cmd))
+    names = dict(re.findall(r"(?:^|[;&|\s])([A-Za-z_]\w*)=([^\s;&|]+)", cmd))
+    for t in tg:
+        for _ in range(3):
+            t = re.sub(r"\$\{?([A-Za-z_]\w*)\}?", lambda mo: names.get(mo.group(1), mo.group(0)), t)
+        if SETTINGS_RE.search(t):
+            return True
+        if re.search(r"[$`*?\[]", t) and SETTINGS_RE.search(cmd):
+            return True
+    return False
+
+
 def h34(inp, m):
     tool, ti = inp.get("tool_name"), inp.get("tool_input")
     if tool not in ("Edit", "Write", "Bash") or not isinstance(ti, dict):
@@ -156,8 +274,8 @@ def h34(inp, m):
     target = ti.get("command") if tool == "Bash" else ti.get("file_path")
     if not isinstance(target, str):
         return None
-    writes = write_like(target, exempt=tmp_only) or "<<" in target or bool(COPY_RE.search(target)) if tool == "Bash" else True
-    if writes and SETTINGS_RE.search(target):
+    hit = settings_write(target) if tool == "Bash" else bool(SETTINGS_RE.search(target))
+    if hit:
         log("pre-tool", inp, "H4", m, "deny")
         return deny("tierflow: agents never edit Claude settings files. A human does this.")
     if tool == "Bash" and inp.get("agent_type") == "tierflow:verifier" and write_like(target):
@@ -441,7 +559,7 @@ def tune_in_background():
         import shlex
         import subprocess
         bindir = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "bin")
-        cmd = os.environ.get("TF_TUNE_CMD") or " ; ".join(
+        cmd = _seam("TF_TUNE_CMD") or " ; ".join(
             f"{shlex.quote(sys.executable)} -I {shlex.quote(os.path.join(bindir, t))} {a}"
             for t, a in (("tf-doctor", "probe --save"), ("tf-metrics", "ingest-watch"), ("tf-tune", "tick --quiet")))
         with open(os.path.join(STATE, "tuning", "last-run.log"), "a", encoding="utf-8") as log_f:
@@ -848,7 +966,7 @@ def index_line(inp):
         import subprocess
         bindir = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "bin")
         cmd = [sys.executable, "-I", os.path.join(bindir, "tf-doctor"), "index", "--save", "--repo", root]
-        seam = os.environ.get("TF_HOOK_INDEX_CMD") if os.environ.get("TF_TEST") == "1" else None  # test-only seam
+        seam = _seam("TF_HOOK_INDEX_CMD")  # test-only seam
         if seam:
             cmd = shlex.split(seam)
         try:

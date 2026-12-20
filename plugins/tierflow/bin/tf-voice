@@ -1,0 +1,443 @@
+#!/usr/bin/env python3
+"""tf-voice: plain words for every message that reaches a person (library + CLI). Python 3.9+, stdlib only.
+
+Rules (spec 13): the first line is the result; about 60 words (a list or plan may be longer); no jargon, no raw output
+(stack traces, hashes, ids, home paths, log lines); exactly one recommended action, or "nothing needed".
+A message that fails is rewritten once by a cheap model (haiku). Still failing: the raw parts are cut out and the
+leader gets one note ($TF_STATE/voice/leader-notes.jsonl). Units whose manifest says human_facing is not true cannot send.
+
+CLI:
+  tf-voice check <text|->                  prints one problem code per line; rc 0 clean, 4 problems
+  tf-voice send --from <unit> <text|->     prints the cleaned text; rc 4 when the unit may not talk to people
+  tf-voice say <text|->                    same without a unit
+Library (load with importlib SourceFileLoader):
+  check(text, kind=None) -> [codes]        kind "step" = one walkthrough step (no length or action rules)
+  voice(text, unit=None, kind=None) -> str raises Refused
+  strip_raw(text) -> str
+  ask(prompt, model="haiku") -> str | None one headless no-tools call (seam below)
+
+Model call: claude -p --model haiku --output-format text --tools "" --no-session-persistence
+--setting-sources project --exclude-dynamic-system-prompt-sections + tf-budget lean args (1.11 C8); prompt on stdin.
+Test seams (only with TF_TEST=1): TF_VOICE_CLAUDE (command instead of claude), TF_VOICE_TIMEOUT.
+Manifest lookup (same order as tf-units): the shipped <plugin>/units/<unit>.json wins; $TF_STATE/units/<unit>/manifest.json and
+$TF_STATE/units/<unit>.json count only for a unit name that is not shipped. A missing manifest is allowed and logged
+(tf.voice, status nomanifest).
+Leader note: each stripped message appends one line to $TF_STATE/voice/leader-notes.jsonl and, at most once an hour, files one
+tf-coord lead (reader of the notes; seam TF_COORD_BIN, test mode only).
+Env: TF_STATE (default ~/.claude/tierflow). rc: 0 ok, 4 refused or problems, 6 usage.
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.dont_write_bytecode = True
+
+MAX_WORDS = 60
+SAFE_UNIT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+JARGON = ("stack trace", "stacktrace", "traceback", "exception", "segfault", "core dump", "exit code", "return code",
+          "rc", "sha", "hash", "checksum", "daemon", "stdout", "stderr", "argv", "regex", "payload", "json", "yaml",
+          "mutex", "deadlock", "race condition", "idempotent", "worktree", "rebase", "cherry-pick", "symlink",
+          "flock", "lockfile", "pid", "uuid", "sigkill", "sigterm", "oom", "nan", "null", "repeat_hash",
+          "loop_count", "api", "cli", "stderr", "env var", "tty", "ipc")
+JARGON_RE = re.compile(r"(?<![\w-])(?:" + "|".join(re.escape(j) for j in JARGON) + r")(?![\w-])", re.I)
+
+HOME_RE = re.compile(r"(?:/Users/|/home/|/root/|~/|[A-Za-z]:\\Users\\|/(?:var|tmp|private|etc|opt|usr)/)[^\s,;)\]\"']*")
+HEX_RE = re.compile(r"\b[0-9a-fA-F]{12,}\b")
+UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
+ID_RE = re.compile(r"\b(?:trig|sess|sid|run|job|msg|tsk)_[A-Za-z0-9]{4,}\b|\b(?:id|sid|pid)\s*[=:]\s*\S+|\b\d{8,}\b", re.I)
+TRACE_LINE = re.compile(r"^\s*(?:Traceback \(most recent call last\)|File \".*\", line \d+|Exception in thread|panic:|"
+                        r"at [\w.$<>/-]+\(.*:\d+(?::\d+)?\)|at \S+:\d+:\d+|\w+(?:\.\w+)*(?:Error|Exception): .*\S\s*$)")
+LOG_LINE = re.compile(r"^\s*(?:\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}|\[?(?:INFO|WARN|WARNING|ERROR|DEBUG|TRACE|FATAL)\b[\]:]?)")
+RAW_RES = (HOME_RE, HEX_RE, UUID_RE, ID_RE)
+
+OPENER_RE = re.compile(r"^\s*(?:hi|hello|hey|dear|sorry|so|well|ok so|okay|um|let me|let's|i (?:will|am going|have been|was|think|wanted|just)"
+                       r"|just|here is|here's|this is a|thanks|thank you|good (?:morning|evening)|first|firstly|to start|as you know)\b", re.I)
+BULLET_RE = re.compile(r"^\s*(?:[-*]|\d+[.)])\s+")
+RECO_RE = re.compile(r"\b(?:i recommend|we recommend|recommended|recommend|you should|you could|i suggest|suggest|please|my advice|next step is)\b", re.I)
+IMPER_RE = re.compile(r"^\s*(?:(?:then|or|and|also|now),?\s+)?(?:approve|reply|run|restart|retry|open|check|send|wait|pick|choose|say|tell|click|review|merge|cancel|stop|start|allow|deny)\b", re.I)
+NOTHING_RE = re.compile(r"\b(?:nothing (?:is )?(?:needed|to do|for you)|no action(?: is)? (?:needed|required)|nothing needed)\b", re.I)
+
+
+def here():
+    return os.path.dirname(os.path.realpath(__file__))
+
+
+def test_mode():
+    return os.environ.get("TF_TEST") == "1"
+
+
+_EV = None
+
+
+def ev():
+    global _EV
+    if _EV is None:
+        try:
+            loader = importlib.machinery.SourceFileLoader("tf_events_v", os.path.join(here(), "tf-events"))
+            spec = importlib.util.spec_from_loader("tf_events_v", loader)
+            mod = importlib.util.module_from_spec(spec)
+            loader.exec_module(mod)
+            _EV = mod
+        except Exception:  # noqa: BLE001
+            _EV = False
+    return _EV or None
+
+
+def state_dir():
+    e = ev()
+    if e:
+        return e.state_dir()
+    return os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+
+
+def mask(s):
+    e = ev()
+    try:
+        return e.mask_secrets(s) if e else s
+    except Exception:  # noqa: BLE001
+        return s
+
+
+def log(status, unit=None, problems=None):
+    """One tf.voice event. Never carries message text."""
+    e = ev()
+    if not e:
+        return
+    rec = {"event": "tf.voice", "status": status}
+    if unit:
+        rec["agent"] = unit
+    if problems:
+        rec["verdict"] = ",".join(problems)
+    e.append(rec)
+
+
+# ---- check ----
+
+def _words(text):
+    return len(text.split())
+
+
+def _is_list_or_plan(text, lines):
+    if sum(1 for l in lines if BULLET_RE.match(l)) >= 3:
+        return True
+    first = lines[0].strip().lower() if lines else ""
+    return first.startswith("plan") or first.startswith("[step")
+
+
+def _sentences(text):
+    parts = re.split(r"(?<=[.!?])\s+|\n+", text)
+    return [p for p in parts if p.strip()]
+
+
+def has_raw(text):
+    for line in text.splitlines():
+        if TRACE_LINE.match(line) or LOG_LINE.match(line):
+            return True
+    return any(r.search(text) for r in RAW_RES)
+
+
+def check(text, kind=None):
+    """-> list of problem codes (empty = fine)."""
+    out = []
+    t = (text or "").strip()
+    if not t:
+        return ["empty"]
+    lines = [l for l in t.splitlines() if l.strip()]
+    if has_raw(t):
+        out.append("raw")
+    if JARGON_RE.search(t):
+        out.append("jargon")
+    if kind == "step":
+        return out
+    first = lines[0]
+    if TRACE_LINE.match(first) or LOG_LINE.match(first) or OPENER_RE.match(first) or BULLET_RE.match(first):
+        out.append("no_result")
+    if _words(t) > MAX_WORDS and not _is_list_or_plan(t, lines):
+        out.append("too_long")
+    sents = _sentences(t)
+    acts = sum(1 for s in sents if RECO_RE.search(s) or IMPER_RE.match(s))
+    if acts > 1:
+        out.append("many_actions")
+    elif acts == 0 and not NOTHING_RE.search(t):
+        out.append("no_action")
+    return out
+
+
+# ---- strip ----
+
+def strip_raw(text):
+    keep = []
+    for line in (text or "").splitlines():
+        if TRACE_LINE.match(line) or LOG_LINE.match(line):
+            continue
+        keep.append(line)
+    t = "\n".join(keep)
+    t = HOME_RE.sub("a file", t)
+    t = UUID_RE.sub("", t)
+    t = HEX_RE.sub("", t)
+    t = ID_RE.sub("", t)
+    t = re.sub(r"[ \t]+", " ", t)
+    t = re.sub(r"\s+([,.;:])", r"\1", t)
+    t = re.sub(r"\n{3,}", "\n\n", t)
+    return "\n".join(l.strip() for l in t.splitlines()).strip()
+
+
+# ---- model ----
+
+def claude_argv(model):
+    seam = (_gate_seam("TF_VOICE_CLAUDE") or "").strip()
+    flags = ["-p", "--model", model, "--output-format", "text"]
+    if seam:
+        try:
+            base = shlex.split(seam)
+        except ValueError:
+            return None
+        lean = []
+    else:
+        exe = shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
+        base = [exe]
+        try:
+            r = subprocess.run([sys.executable, "-I", os.path.join(here(), "tf-budget"), "lean", "--args"],
+                               capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+            lean = shlex.split(r.stdout) if r.returncode == 0 else []
+        except (OSError, subprocess.SubprocessError, ValueError):
+            lean = []
+    return base + flags + lean + ["--no-session-persistence", "--setting-sources", "project",
+                                  "--exclude-dynamic-system-prompt-sections", "--tools", ""]
+
+
+def _timeout():
+    if test_mode():
+        try:
+            return float(os.environ["TF_VOICE_TIMEOUT"])
+        except (KeyError, ValueError):
+            pass
+    return 90.0
+
+
+def ask(prompt, model="haiku"):
+    """One headless call, no tools. -> text or None (unavailable, error, empty)."""
+    argv = claude_argv(model)
+    if not argv:
+        return None
+    env = {k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")}
+    try:
+        with tempfile.TemporaryDirectory(prefix="tf-voice-") as cwd:
+            proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    cwd=cwd, env=env, start_new_session=True)
+            try:
+                so, _ = proc.communicate(prompt.encode("utf-8"), timeout=_timeout())
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                proc.communicate()
+                return None
+    except (OSError, ValueError):
+        return None
+    if proc.returncode != 0:
+        return None
+    out = so.decode("utf-8", "replace").strip()
+    return out or None
+
+
+RULES_TEXT = (
+    "Rewrite the message below for a busy non-technical owner. Rules: first line states the result or impact; "
+    "at most 60 words; simple words, no jargon; no stack traces, logs, ids, hashes or file paths; "
+    "end with exactly ONE recommended action with a short reason, or the words 'Nothing needed from you.'. "
+    "Keep every true fact. Reply with the rewritten message only.")
+
+
+def rewrite(text, problems, kind=None):
+    if kind == "step":
+        rules = ("Rewrite this one walkthrough step in plain words. Keep the lines [Step X/N], Action:, Check:, Reply:. "
+                 "No jargon, ids, hashes, paths or logs. Reply with the step only.")
+    else:
+        rules = RULES_TEXT
+    nonce = secrets.token_hex(6)
+    prompt = "%s\nProblems found: %s\n<<DATA %s\n%s\nDATA %s>>\n" % (rules, ", ".join(problems), nonce, text, nonce)
+    out = ask(prompt, "haiku")
+    if out is None:
+        return None
+    out = mask(out).strip()
+    return out if out and len(out) <= 4000 else None
+
+
+# ---- unit gate ----
+
+class Refused(Exception):
+    pass
+
+
+def _manifest_paths(unit):
+    sd = state_dir()
+    shipped = os.path.join(os.path.dirname(here()), "units", unit + ".json")
+    if os.path.isfile(shipped):
+        return [shipped]
+    return [os.path.join(sd, "units", unit, "manifest.json"), os.path.join(sd, "units", unit + ".json")]
+
+
+def gate(unit):
+    """-> status string. Raises Refused when the unit may not talk to people."""
+    if not unit:
+        return "ok"
+    if not SAFE_UNIT.match(unit):
+        raise Refused("bad unit name")
+    for p in _manifest_paths(unit):
+        if os.path.isfile(p):
+            try:
+                with open(p, encoding="utf-8") as f:
+                    m = json.load(f)
+            except (OSError, ValueError):
+                raise Refused("manifest for %s unreadable" % unit)
+            if not isinstance(m, dict) or m.get("human_facing") is not True:
+                raise Refused("unit %s is not human facing" % unit)
+            return "ok"
+    return "nomanifest"
+
+
+def _gate_seam(name):
+    for p in (os.path.join(here(), "tf_gate.py"), os.path.join(here(), "..", "bin", "tf_gate.py")):
+        if os.path.isfile(p):
+            try:
+                ld = importlib.machinery.SourceFileLoader("tf_gate_voice", p)
+                m = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld))
+                ld.exec_module(m)
+                return m.seam(name)
+            except Exception:  # noqa: BLE001
+                return None
+    return None
+
+
+def _file_lead(unit, problems, d):
+    """One tf-coord lead per hour for the leader notes. Never raises, never blocks long."""
+    mp = os.path.join(d, "leader-lead.json")
+    try:
+        with open(mp, encoding="utf-8") as f:
+            last = float(json.load(f).get("last", 0))
+    except (OSError, ValueError, TypeError, AttributeError):
+        last = 0.0
+    t = time.time()
+    if t - last < 3600:
+        return False
+    cmd = _gate_seam("TF_COORD_BIN")
+    if not cmd and test_mode():
+        return False                      # tests: no real coordinator unless a seam names one
+    try:
+        import subprocess
+        argv = (shlex.split(cmd) if cmd else [os.path.join(here(), "tf-coord")]) + [
+            "lead", "--kind", "voice-note", "--ctx", "A message to the owner failed the plain-words check twice and was cut down.",
+            "--opt", "Look at the notes", "--opt", "Ignore it", "--rec", "1",
+            "--detail", "notes: %s" % os.path.join(d, "leader-notes.jsonl")]
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+        if r.returncode != 0:
+            return False
+        with open(mp + ".tmp", "w", encoding="utf-8") as f:
+            json.dump({"last": t, "unit": unit or ""}, f)
+        os.replace(mp + ".tmp", mp)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def leader_note(unit, problems):
+    try:
+        d = os.path.join(state_dir(), "voice")
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        rec = {"ts": round(time.time(), 3), "unit": unit or "", "problems": problems,
+               "note": "a message to the owner failed the plain-words check twice; raw parts were removed"}
+        fd = os.open(os.path.join(d, "leader-notes.jsonl"), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, (json.dumps(rec, separators=(",", ":")) + "\n").encode())
+        finally:
+            os.close(fd)
+        _file_lead(unit, problems, d)
+    except OSError:
+        pass
+
+
+def voice(text, unit=None, kind=None):
+    try:
+        g = gate(unit)
+    except Refused:
+        log("refused", unit)
+        raise
+    if g == "nomanifest":
+        log("nomanifest", unit)
+    t = mask(text or "").strip()
+    probs = check(t, kind)
+    if not probs:
+        log("ok", unit)
+        return t
+    new = rewrite(t, probs, kind)
+    if new is not None:
+        p2 = check(new, kind)
+        if not p2:
+            log("rewritten", unit, probs)
+            return new
+    else:
+        p2 = probs
+    out = strip_raw(new if new is not None else t)
+    if not out:
+        out = "Something went wrong and the details were removed. Nothing needed from you."
+    leader_note(unit, p2)
+    log("stripped", unit, p2)
+    return out
+
+
+# ---- cli ----
+
+def _text_arg(v):
+    if v == "-":
+        return sys.stdin.read()
+    return v
+
+
+def main(argv):
+    import argparse
+    ap = argparse.ArgumentParser(prog="tf-voice")
+    sub = ap.add_subparsers(dest="cmd")
+    s = sub.add_parser("check")
+    s.add_argument("text")
+    s.add_argument("--kind", choices=("step",))
+    s = sub.add_parser("send")
+    s.add_argument("--from", dest="unit", required=True)
+    s.add_argument("text")
+    s = sub.add_parser("say")
+    s.add_argument("text")
+    try:
+        a = ap.parse_args(argv)
+    except SystemExit:
+        return 6
+    if not a.cmd:
+        ap.print_usage(sys.stderr)
+        return 6
+    text = _text_arg(a.text)
+    if a.cmd == "check":
+        probs = check(text, a.kind)
+        for p in probs:
+            print(p)
+        return 4 if probs else 0
+    unit = a.unit if a.cmd == "send" else None
+    try:
+        print(voice(text, unit))
+    except Refused as e:
+        print("refused: %s" % e, file=sys.stderr)
+        return 4
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

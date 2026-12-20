@@ -7,6 +7,7 @@ Usage: tf-pulse.py <session-start|pre|post|stop|subagent-stop>   (hook JSON on s
   every call      write the session's heartbeat $TF_STATE/heartbeats/<sid>.json (a subagent: <sid>.<agent_id>.json)
   pre             deny the call when $TF_STATE/stop/ALL or stop/<sid> exists (continue:false ends the turn; inside a
                   subagent only that subagent stops), and deny Edit/Write/Bash that target the stop folder
+                  and hand the worker the help text the tf-ladder has ready for the session, once, as a deny (that call does not run)
   post            pair with the pre call for latency_ms; count consecutive equal failures (loop_count)
   stop            tokens from the transcript (the part used since the last Stop)
 
@@ -259,6 +260,30 @@ def deny(text, end_turn):
     sys.stdout.flush()
 
 
+def ladder_help(sid, now):
+    """Help text the ladder has ready for this session, delivered once (None when there is none). A one-time deny carries it
+    to the worker: the call that met it is not run and the worker tries again. Costs one directory stat when no help exists."""
+    if not sid or not os.path.isdir(os.path.join(state_dir(), "help", "sid")):
+        return None
+    here = os.path.dirname(os.path.realpath(__file__))
+    p = os.path.join(os.path.dirname(here), "bin", "tf-ladder")
+    if not os.path.isfile(p):
+        return None
+    ld = importlib.machinery.SourceFileLoader("tf_ladder_pulse", p)
+    sp = importlib.util.spec_from_loader("tf_ladder_pulse", ld)
+    mod = importlib.util.module_from_spec(sp)
+    ld.exec_module(mod)
+    rec = read_json(mod.sid_path(sid), {})
+    keys = rec.get("keys") if isinstance(rec, dict) else None
+    for k, res in sorted((keys or {}).items()):
+        if res in ("stop",):
+            continue
+        text = mod.deliver(k, now)
+        if text:
+            return text
+    return None
+
+
 # ---- main ----
 
 def handle(mode, inp, lib, now):
@@ -297,6 +322,13 @@ def handle(mode, inp, lib, now):
             denied = ("stop", "TierFlow is stopped: %s. Owner resumes with tf-stop --resume." % reason.rstrip("."))
         elif protects_stop(tool, tool_input):
             denied = ("guard", "The TierFlow stop file belongs to the owner. Use tf-stop --status to read it.")
+        else:
+            try:
+                helped = ladder_help(sid, now)
+            except BaseException:  # noqa: BLE001  help is a bonus: it never blocks a call by failing
+                helped = None
+            if helped:
+                denied = ("help", "TierFlow help for this job (this call did not run; go on with the advice): " + helped)
         rec["loop_count"] = int(loop.get("count") or 0) if loop.get("hash") == rec["repeat_hash"] else 0
         if denied:
             rec["verdict"], rec["status"] = "deny", "error"

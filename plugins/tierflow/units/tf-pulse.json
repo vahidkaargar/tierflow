@@ -1,0 +1,15 @@
+{
+  "name": "tf-pulse",
+  "version": "1.13.0",
+  "description": "Pre-tool hook: keeps the pulse of running work. A hook unit: never restarted, never rolled back.",
+  "capabilities": ["hook.pulse"],
+  "needs": {"units": [], "secrets": []},
+  "budget": {"tokens_day": 0, "per_call": 0},
+  "health": {"kind": "cmd", "cmd": "tf-units probe-files tf-pulse", "max_age_s": 600},
+  "human_facing": false,
+  "mindsets": ["system-design"],
+  "owner_machine": "any",
+  "files": ["hooks/tf-pulse.py"],
+  "service": null,
+  "hook": true
+}

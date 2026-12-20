@@ -67,24 +67,58 @@ has "$out" '"continue": false' "pre also ends the turn"
 eq "$(EVPY "$WB/tf-events" "m.stopped('other')")" "None" "other session not stopped"
 rm -rf "$TF_STATE/stop"
 
-# 3. three equal failures via tf-pulse post (both hook names) -> guard loop-guard -> stop file -> pre deny
+# 3. three equal failures via tf-pulse post (both hook names) -> guard loop-guard -> tf-ladder -> stop file -> pre deny
+# (a plain session id here: tf-ladder names its stop file with its own sanitiser, tf-events with safe_id; they agree
+# on plain ids only)
+SID='guardloop1'
 for i in 1 2 3; do
-  PULSE post '{"session_id":"guard/loop sid:1","cwd":"'"$WW"'","hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_input":{"command":"make test"},"tool_use_id":"f'$i'","error":"Exit code 1"}' >/dev/null
+  PULSE post '{"session_id":"guardloop1","cwd":"'"$WW"'","hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_input":{"command":"make test"},"tool_use_id":"f'$i'","error":"Exit code 1"}' >/dev/null
 done
 LF="$(ls "$TF_STATE/events/.loop" 2>/dev/null | head -n 1)"
 [ -n "$LF" ] && ok || { echo "FAIL: no loop counter file"; exit 1; }
 eq "$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["count"])' "$TF_STATE/events/.loop/$LF")" "3" "pulse loop counter is 3"
-out="$(python3 -I "$WB/tf-watch-guard" scan --json --apply 2>&1)"
+# 1.11: the guard goes through tf-ladder. Round 1 writes no stop file and delivers the help text; with no tf-ladder-deep
+# the stop comes after round 2 (the third new key). A bin copy without tf-ladder-deep stands in for "deep is absent".
+WBN="$WW/bin-nodeep"; mkdir -p "$WBN"
+for f in "$WB"/*; do
+  case "$f" in */tf-ladder-deep|*/__pycache__) ;; *) cp -R "$f" "$WBN/";; esac
+done
+export TF_ARBITER_CMD="echo coach-help"
+out="$(python3 -I "$WBN/tf-watch-guard" scan --json --apply 2>&1)"
 has "$out" "loop-guard" "guard scan reports loop-guard"
-eq "$(EVPY "$WB/tf-events" "m.stopped(sys.argv[3]) is not None" "$SID")" "True" "loop-guard stop is seen by tf-events"
-out="$(PULSE pre '{"session_id":"guard/loop sid:1","tool_name":"Edit","tool_input":{"file_path":"x"},"tool_use_id":"t9"}')"
+has "$out" "Help round 1 started." "round 1 tells the worker help started"
+eq "$(EVPY "$WB/tf-events" "m.stopped(sys.argv[3]) is None" "$SID")" "True" "round 1 writes no stop file"
+KEY="$(ls "$TF_STATE/help" | /usr/bin/grep -E '\.json$' | /usr/bin/grep -v '^sid' | head -n 1)"
+[ -n "$KEY" ] && ok || { echo "FAIL: no help item written by the ladder"; exit 1; }
+KEY="${KEY%.json}"
+HELP=""
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  HELP="$(python3 -I "$WBN/tf-ladder" deliver "$KEY" 2>/dev/null)"
+  [ -n "$HELP" ] && break
+  sleep 0.5
+done
+[ -n "$HELP" ] && ok || { echo "FAIL: ladder help not delivered for $KEY"; exit 1; }
+eq "$(python3 -I "$WBN/tf-ladder" deliver "$KEY" 2>/dev/null)" "" "ladder help is delivered once"
+for r in 2 3; do
+  for i in 1 2 3; do
+    PULSE post '{"session_id":"guardloop1","cwd":"'"$WW"'","hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_input":{"command":"make test"},"tool_use_id":"f'$r$i'","error":"Exit code 1"}' >/dev/null
+  done
+  out="$(python3 -I "$WBN/tf-watch-guard" scan --json --apply 2>&1)"
+  if [ "$r" = 2 ]; then
+    has "$out" "Help round 2 started." "round 2 tells the worker help started"
+    eq "$(EVPY "$WB/tf-events" "m.stopped(sys.argv[3]) is None" "$SID")" "True" "round 2 writes no stop file"
+  fi
+done
+eq "$(EVPY "$WB/tf-events" "m.stopped(sys.argv[3]) is not None" "$SID")" "True" "loop-guard stop (after round 2, no deep) is seen by tf-events"
+unset TF_ARBITER_CMD
+out="$(PULSE pre '{"session_id":"guardloop1","tool_name":"Edit","tool_input":{"file_path":"x"},"tool_use_id":"t9"}')"
 has "$out" '"permissionDecision": "deny"' "pre denies after loop-guard"
 # PostToolUse with a failing exit counts the same way
 for i in 1 2 3; do
   PULSE post '{"session_id":"plain1","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"npm test"},"tool_use_id":"p'$i'","tool_response":{"exit_code":2}}' >/dev/null
 done
 eq "$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["count"])' "$TF_STATE/events/.loop/plain1.json")" "3" "plain session counter 3"
-rm -rf "$TF_STATE/stop" "$TF_STATE/guard"
+rm -rf "$TF_STATE/stop" "$TF_STATE/guard" "$TF_STATE/help"
 
 # 4. drift model call: prompt before the variadic --tools flag, no tools, print mode (fake claude on PATH)
 FB="$WW/fakebin"; mkdir -p "$FB"
@@ -122,11 +156,23 @@ import sys, json, importlib.machinery, importlib.util
 l = importlib.machinery.SourceFileLoader("tfw110", sys.argv[1])
 s = importlib.util.spec_from_loader("tfw110", l); w = importlib.util.module_from_spec(s); l.exec_module(w)
 seen = []
-w.guard_step = (lambda f: (lambda now_: (seen.append("guard"), f(now_))[1]))(w.guard_step)
-w.flake_tick = (lambda f: (lambda now_: (seen.append("flake"), f(now_))[1]))(w.flake_tick)
+def wrap(attr, tag):
+    f = getattr(w, attr)
+    def g(now_):
+        seen.append(tag)
+        return f(now_)
+    g.__name__ = f.__name__
+    setattr(w, attr, g)
+wrap("guard_step", "guard")
+wrap("flake_tick", "flake")
+LATER = ["lease", "outcomes", "wallet", "fleet", "research", "inventory", "improve"]
+for t in LATER:
+    wrap(t + "_tick", t)
 w.daemon_loop(max_loops=1)
 hb = json.load(open(sys.argv[2]))
-assert seen == ["guard", "flake"], seen
+# ordered superset of the 1.10 passes: guard then flake first, then the 1.11+ sections in their fixed order
+assert seen == ["guard", "flake"] + LATER, seen
+
 assert hb["modules"].get("guard") == "ok" and hb["modules"].get("flake") == "ok", hb["modules"]
 assert hb["fails"] == 0, hb["fails"]
 PY

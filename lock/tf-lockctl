@@ -1,0 +1,591 @@
+#!@PY@ -IS
+"""tf-lockctl: the ONLY writer of the TierFlow lock (root-owned state). Python 3.9+, stdlib only plus tf_lock_ledger.py.
+
+Usage (installed, always through sudo from the owner terminal):
+  tf-lockctl init                          create the first ledger line and an all-on state
+  tf-lockctl set <switch> on|off           change one switch (spend can never be set off)
+  tf-lockctl preset careful|normal|autopilot
+  tf-lockctl allow-once <pending-id> <pending-file>   one permit for the exact pending item, 10 minutes, single use
+  tf-lockctl cap spend <n>                 spend cap (spend itself stays on)
+  tf-lockctl protected <name>[,<name>...]|clear   extra protected branch names
+  tf-lockctl repair                        chain intact: rebuild state.json; chain broken: archive and restart (all on)
+  tf-lockctl passphrase set|clear|status   optional owner passphrase (scrypt hash in secret/pass, root 0600)
+  tf-lockctl prove <action>                actions: stop-resume fable-leader fable-clear takeover-apply takeover-restore takeover-other improve-enable units-rollback; token 60 s
+  tf-lockctl show [--json]                 read the lock state (no root, no word needed)
+
+Rules. Every verb except show needs geteuid()==0 (test mode: `--root <dir>` while INSTALLED is False, any uid). A changing
+verb also needs /dev/tty (a controlling terminal), prints the exact change on it, and wants the shown word typed there, plus
+the owner passphrase when one is set (every changing verb: never less proof for an on than for an off). init and show need no
+tty. Every attempt, allowed or refused, is appended to gate.jsonl in the lock root, and sent to logger(1) when INSTALLED.
+Exit codes: 0 ok; 2 usage; 3 not root or no /dev/tty; 4 owner did not confirm; 5 state or ledger damaged (run repair); 6 refused
+by rule (for example --root while INSTALLED); 7 permit item not found, id mismatch or damaged. `--root` is refused when
+INSTALLED. The installed copy reads no environment except SUDO_USER (allow-once, owner uid of the pending file) and parses no
+TF_* variable. lock/stamp.py rewrites the three stamp lines (INSTALLED, LOCK_ROOT, PY) and the shebang placeholder.
+"""
+import base64
+import errno
+import hashlib
+import hmac
+import json
+import os
+import pwd
+import re
+import secrets
+import select
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+INSTALLED = False
+LOCK_ROOT = None
+PY = None
+LIBDIR = "/usr/local/libexec/tierflow"
+REAL_ROOTS = ("/var/lib/tierflow/lock", "/var/db/tierflow/lock")
+sys.dont_write_bytecode = True
+sys.path.insert(0, LIBDIR if INSTALLED else os.path.dirname(os.path.abspath(__file__)))
+import tf_lock_ledger as L  # noqa: E402
+
+PRESETS = {"careful": {}, "normal": {}, "autopilot": {"merge-integration": "off"}}
+FLOOR_WORDS = ("floor", "money", "payments", "secrets", "secret", "audit", "trail", "events", "ledger", "prod-data", "rules")
+PERMIT_TTL = 600
+TOKEN_TTL = 60
+TTY_WAIT = 300
+WORDS = ("amber", "birch", "cobalt", "delta", "ember", "fjord", "garnet", "harbor", "indigo", "juniper", "kestrel", "lagoon",
+         "marble", "nectar", "onyx", "pewter", "quartz", "raven", "saffron", "tundra")
+ID_RE = re.compile(r"^[0-9a-f]{12}$")
+NAME_RE = re.compile(r"^[A-Za-z0-9._/-]{1,100}$")
+ACTIONS = ("stop-resume", "fable-leader", "fable-clear", "takeover-apply", "takeover-restore", "takeover-other", "improve-enable", "units-rollback")
+MIN_PASS = 8
+SCRYPT = (2 ** 15, 8, 1)
+
+
+class Refuse(Exception):
+    rc = 6
+
+
+class Usage(Refuse):
+    rc = 2
+
+
+class NoRoot(Refuse):
+    rc = 3
+
+
+class NoConfirm(Refuse):
+    rc = 4
+
+
+class Damaged(Refuse):
+    rc = 5
+
+
+class NotFound(Refuse):
+    rc = 7
+
+
+class Ctx:
+    root = None
+    uid = None
+    tty = None
+    ttyname = ""
+    verb = ""
+    argv = ()
+
+
+# --------------------------------------------------------------------------------------------- audit
+def audit(ctx, ok, why=""):
+    rec = {"ts": round(time.time(), 3), "verb": ctx.verb, "args": " ".join(ctx.argv)[:200], "ok": bool(ok), "why": why[:200],
+           "tty": ctx.ttyname, "euid": os.geteuid(), "sudo_user": os.environ.get("SUDO_USER", "") if INSTALLED else ""}
+    line = json.dumps(rec, sort_keys=True, separators=(",", ":")) + "\n"
+    try:
+        if ctx.root and not (INSTALLED and os.geteuid() != 0):  # a non-root try cannot write the log; it fails at the door
+            fd = os.open(os.path.join(ctx.root, "gate.jsonl"), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+            try:
+                os.write(fd, line.encode("utf-8"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+    except OSError as e:
+        print("warning: could not write gate.jsonl (%s)" % e.strerror, file=sys.stderr)
+    if INSTALLED and os.geteuid() == 0:
+        try:
+            subprocess.run(["/usr/bin/logger", "-t", "tierflow-lock", "%s %s ok=%s %s" % (ctx.verb, rec["args"], ok, why[:80])],
+                           timeout=5, env={}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+# --------------------------------------------------------------------------------------------- tty
+class Tty:
+    def __init__(self):
+        self.fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+        try:
+            self.name = os.ttyname(self.fd)
+        except OSError:
+            self.name = "tty"
+
+    def write(self, text):
+        os.write(self.fd, text.encode("utf-8"))
+
+    def readline(self, prompt, hidden=False):
+        self.write(prompt)
+        old = None
+        if hidden:
+            import termios
+            try:
+                old = termios.tcgetattr(self.fd)
+                new = termios.tcgetattr(self.fd)
+                new[3] = new[3] & ~termios.ECHO
+                termios.tcsetattr(self.fd, termios.TCSADRAIN, new)
+            except termios.error:
+                old = None
+        try:
+            buf = b""
+            end = time.time() + TTY_WAIT
+            while b"\n" not in buf:
+                left = end - time.time()
+                if left <= 0:
+                    raise NoConfirm("timed out waiting on the terminal")
+                r, _, _ = select.select([self.fd], [], [], left)
+                if not r:
+                    continue
+                b = os.read(self.fd, 256)
+                if not b:
+                    raise NoConfirm("terminal closed")
+                buf += b
+                if len(buf) > 4096:
+                    raise NoConfirm("too much input")
+            return buf.split(b"\n", 1)[0].decode("utf-8", "replace").rstrip("\r")
+        finally:
+            if old is not None:
+                import termios
+                termios.tcsetattr(self.fd, termios.TCSADRAIN, old)
+                self.write("\n")
+
+
+# --------------------------------------------------------------------------------------------- passphrase
+def _pass_path(root):
+    return os.path.join(root, "secret", "pass")
+
+
+def has_passphrase(ctx):
+    try:
+        L.read_checked(_pass_path(ctx.root), ctx.uid)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True  # unreadable or untrusted: treat as set, so a damaged file never opens the gate
+
+
+def _scrypt(pw, salt, n, r, p):
+    return hashlib.scrypt(pw.encode("utf-8"), salt=salt, n=n, r=r, p=p, dklen=32, maxmem=256 * 1024 * 1024)
+
+
+def check_passphrase(ctx, pw):
+    try:
+        kind, n, r, p, salt, want = L.read_checked(_pass_path(ctx.root), ctx.uid).strip().split("$")
+        n, r, p = int(n), int(r), int(p)
+        if kind != "scrypt" or n < 2 ** 10 or n > 2 ** 16 or n & (n - 1) or not 1 <= r <= 16 or not 1 <= p <= 4:
+            return False
+        got = _scrypt(pw, base64.b64decode(salt), n, r, p)
+        return hmac.compare_digest(got, base64.b64decode(want))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def store_passphrase(ctx, pw):
+    if len(pw) < MIN_PASS:
+        raise Usage("the passphrase needs at least %d characters" % MIN_PASS)
+    salt = os.urandom(16)
+    n, r, p = SCRYPT
+    rec = "scrypt$%d$%d$%d$%s$%s\n" % (n, r, p, base64.b64encode(salt).decode(), base64.b64encode(_scrypt(pw, salt, n, r, p)).decode())
+    d = os.path.join(ctx.root, "secret")
+    path = os.path.join(d, "pass")
+    tmp = os.path.join(d, ".pass.%d.tmp" % os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, rec.encode("ascii"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.rename(tmp, path)
+
+
+def clear_passphrase(ctx):
+    """Move the hash aside (never deleted): secret/pass.cleared-<ts>."""
+    p = _pass_path(ctx.root)
+    if os.path.exists(p):
+        os.rename(p, "%s.cleared-%d" % (p, int(time.time())))
+
+
+# --------------------------------------------------------------------------------------------- guards
+def _same_or_inside(a, b):
+    return a == b or a.startswith(b.rstrip("/") + "/") or b.startswith(a.rstrip("/") + "/")
+
+
+def test_root(path):
+    """Test mode only: realpath under system temp, owned by this uid, holds .tf-lock-test, unrelated to the real roots."""
+    if not path:
+        raise Usage("--root needs a folder")
+    real = os.path.realpath(path)
+    temps = {os.path.realpath(tempfile.gettempdir())}
+    for t in ("/tmp", "/private/tmp", "/var/tmp", "/dev/shm"):
+        if os.path.isdir(t):
+            temps.add(os.path.realpath(t))
+    try:  # macOS per-user temp dir (same rule as tf_gate._in_system_temp); test_root runs only when INSTALLED is False
+        temps.add(os.path.realpath(os.confstr(65537)))
+    except (AttributeError, ValueError, OSError):
+        pass
+    if not any(real.startswith(t.rstrip("/") + "/") for t in temps):
+        raise Refuse("test root must be under the system temp folder")
+    if any(_same_or_inside(real, os.path.realpath(r)) for r in REAL_ROOTS):
+        raise Refuse("test root overlaps the real lock root")
+    st = os.lstat(real)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+        raise Refuse("test root must be a folder owned by this user")
+    m = os.path.join(real, ".tf-lock-test")
+    try:
+        ms = os.lstat(m)
+    except OSError:
+        raise Refuse("test root has no .tf-lock-test marker")
+    if not stat.S_ISREG(ms.st_mode):
+        raise Refuse("test root marker is not a file")
+    return real
+
+
+def ensure_dirs(root):
+    for nm, mode in (("permits", 0o755), ("tokens", 0o755), ("secret", 0o700)):
+        p = os.path.join(root, nm)
+        if not os.path.isdir(p):
+            os.mkdir(p, mode)
+            os.chmod(p, mode)
+
+
+def confirm(ctx, desc):
+    """Print the exact change on /dev/tty, then ask for the shown word and, when set, the owner passphrase."""
+    word = "%s-%04d" % (secrets.choice(WORDS), secrets.randbelow(10000))
+    ctx.tty.write("\n=== TierFlow lock change ===\n%s\nLock root: %s\nWord: %s\n" % (desc, ctx.root, word))
+    got = ctx.tty.readline("Type the word: ")
+    if got.strip() != word:
+        raise NoConfirm("the word did not match")
+    if has_passphrase(ctx):
+        pw = ctx.tty.readline("Passphrase: ", hidden=True)
+        if not check_passphrase(ctx, pw):
+            raise NoConfirm("the passphrase did not match")
+
+
+def need_clean(ctx):
+    st = L.read_state(ctx.root, ctx.uid)
+    if st["problem"]:
+        raise Damaged("the lock state has a problem (%s); every switch reads ON. Run repair." % st["problem"])
+    return st
+
+
+# --------------------------------------------------------------------------------------------- verbs
+def v_init(ctx, args):
+    if args:
+        raise Usage("usage: init")
+    recs, prob = L.verify_chain(ctx.root)
+    if prob:
+        raise Damaged("the ledger has a problem (%s); run repair" % prob)
+    if recs:
+        return None, "Already initialised (ledger has %d line(s))." % len(recs)
+    ensure_dirs(ctx.root)
+
+    def go():
+        L.init_state(ctx.root, "owner")
+        return "Lock initialised: every switch on."
+    return "create the first ledger line and an all-on state", go
+
+
+def v_set(ctx, args):
+    if len(args) != 2:
+        raise Usage("usage: set <switch> on|off")
+    name, to = args
+    if name in FLOOR_WORDS:
+        raise Refuse("%s is on the floor: it can never be switched off." % name)
+    if name not in L.SW:
+        raise Usage("unknown switch %s. Known: %s." % (name, ", ".join(L.SW)))
+    if to not in ("on", "off"):
+        raise Usage("say on or off")
+    if name == "spend" and to == "off":
+        raise Refuse("spend has no safe off yet")
+    st = need_clean(ctx)
+    cur = st["switches"][name]
+    if cur == to:
+        return None, "%s is already %s." % (name, to)
+
+    def go():
+        L.commit_change(ctx.root, ctx.uid, name, cur, to, "owner", lambda s: s["switches"].__setitem__(name, to))
+        return "%s is now %s." % (name, to)
+    return "switch %s: %s -> %s" % (name, cur, to), go
+
+
+def v_preset(ctx, args):
+    if len(args) != 1 or args[0] not in PRESETS:
+        raise Usage("usage: preset careful|normal|autopilot")
+    name = args[0]
+    st = need_clean(ctx)
+    want = {k: "on" for k in L.SW}
+    want.update(PRESETS[name])
+    changes = [(k, st["switches"][k], want[k]) for k in L.SW if st["switches"][k] != want[k]]
+    desc = "preset %s; changes: %s" % (name, ", ".join("%s %s->%s" % c for c in changes) or "none (already matching)")
+
+    def go():
+        for k, frm, to in changes:
+            L.commit_change(ctx.root, ctx.uid, k, frm, to, "owner", lambda s, k=k, to=to: s["switches"].__setitem__(k, to))
+        L.write_json_atomic(os.path.join(ctx.root, "preset.json"), {"preset": name, "ts": round(time.time(), 3)})
+        return "Preset %s set. Changed: %s." % (name, ", ".join(c[0] for c in changes) or "nothing")
+    return desc, go
+
+
+def v_cap(ctx, args):
+    if len(args) != 2 or args[0] != "spend" or not re.match(r"^[0-9]{1,9}$", args[1]):
+        raise Usage("usage: cap spend <whole number>")
+    n = int(args[1])
+    st = need_clean(ctx)
+
+    def go():
+        L.commit_change(ctx.root, ctx.uid, "spend-cap", str(st.get("spend_cap", 0)), str(n), "owner", lambda s: s.__setitem__("spend_cap", n))
+        return "Spend cap is %d. Spend itself stays on." % n
+    return "spend cap: %s -> %d" % (st.get("spend_cap", 0), n), go
+
+
+def v_protected(ctx, args):
+    if len(args) < 1:
+        raise Usage("usage: protected <name>[,<name>...]|clear")
+    names = [] if args == ["clear"] else [x for a in args for x in a.split(",") if x]
+    if args != ["clear"] and (not names or any(not NAME_RE.match(x) for x in names)):
+        raise Usage("protected names use letters, digits and . _ / - only")
+    st = need_clean(ctx)
+    frm, to = ",".join(st.get("protected", [])), ",".join(names)
+
+    def go():
+        L.commit_change(ctx.root, ctx.uid, "protected", frm, to, "owner", lambda s: s.__setitem__("protected", names))
+        return "Protected names: %s." % (to or "none")
+    return "extra protected names: [%s] -> [%s]" % (frm, to), go
+
+
+def _pending_uid(ctx):
+    if not INSTALLED:
+        return ctx.uid
+    try:
+        pw = pwd.getpwnam(os.environ.get("SUDO_USER", ""))
+    except KeyError:
+        raise Refuse("allow-once needs SUDO_USER (run it with sudo from the owner account)")
+    if pw.pw_uid == 0:
+        raise Refuse("SUDO_USER is root")
+    return pw.pw_uid
+
+
+_ESC_SEQ = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-Z\\-_]|[ -/]*[0-~]?)")
+
+
+def clean_text(s, dirty):
+    """Remove escape sequences and every control or format character (also C1, bidi marks); count what was removed in dirty[]."""
+    import unicodedata
+    before = len(s)
+    s2 = _ESC_SEQ.sub("", s)
+    s2 = "".join(c for c in s2 if unicodedata.category(c) not in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"))
+    if len(s2) != before:
+        dirty.append(before - len(s2))
+    return s2
+
+
+def v_allow(ctx, args):
+    if len(args) != 2 or not ID_RE.match(args[0]):
+        raise Usage("usage: allow-once <pending-id (12 hex)> <pending-file>")
+    pid, pfile = args
+    puid = _pending_uid(ctx)
+    try:
+        fd = os.open(pfile, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != puid or st.st_size > 65536:
+                raise NotFound("pending file is not a plain file of the owner")
+            it = json.loads(os.read(fd, 65536).decode("utf-8"))
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        raise NotFound("no readable pending item file %s" % pfile)
+    if not isinstance(it, dict) or it.get("switch") not in tuple(L.SW) + tuple(L.PERMIT_ONLY):
+        raise NotFound("pending item is damaged")
+    if any(not isinstance(it.get(k, ""), str) for k in L.ITEM_FIELDS):
+        raise NotFound("pending item has non-text fields")
+    if L.item_key(it) != pid:
+        raise NotFound("pending item is damaged: its fields do not make id %s" % pid)
+    if it["switch"] == "spend":
+        raise Refuse("spend has no safe off yet, so it cannot be allowed once")
+    if it.get("sha") in ("unknown", "all") or it.get("ref") == "unresolved" or "*" in it.get("ref", ""):
+        raise Refuse("this item names no exact branch and commit, so a permit would fit too much")
+    rec = {k: it.get(k, "") for k in L.ITEM_FIELDS}
+    dirty = []
+    shown = {k: clean_text(rec[k], dirty) for k in L.ITEM_FIELDS}
+    shown["why"] = clean_text(str(it.get("why", ""))[:200], dirty)
+    # one labelled line per field; the pending text is untrusted (an agent wrote it), so no control or escape character reaches the terminal
+    desc = "allow ONCE for 10 minutes:\n" + "\n".join("  %-10s %s" % (k, shown[k]) for k in tuple(L.ITEM_FIELDS) + ("why",))
+    if dirty:
+        desc += "\n  WARNING    %d control or escape characters were removed from the text above. Read it with care." % sum(dirty)
+
+    def go():
+        ensure_dirs(ctx.root)
+        now = time.time()
+        rec.update({"expires": round(now + PERMIT_TTL, 3), "issued": round(now, 3), "by": "owner"})
+        L.write_json_atomic(os.path.join(ctx.root, "permits", pid + ".json"), rec)
+        return "Allowed once: %s for 10 minutes. Run the step with: tf-land -- <command>" % pid
+    return desc, go
+
+
+def v_repair(ctx, args):
+    if args:
+        raise Usage("usage: repair")
+
+    def go():
+        kind, detail = L.repair(ctx.root, "owner")
+        return "Repair done (%s): %s" % (kind, detail)
+    return "repair the lock state (a broken ledger is archived and every switch turns ON)", go
+
+
+def v_passphrase(ctx, args):
+    if len(args) != 1 or args[0] not in ("set", "clear", "status"):
+        raise Usage("usage: passphrase set|clear|status")
+    if args[0] == "status":
+        return None, "owner passphrase: %s" % ("set" if has_passphrase(ctx) else "not set (the typed word alone is used)")
+    ensure_dirs(ctx.root)
+    if args[0] == "clear":
+        if not has_passphrase(ctx):
+            return None, "owner passphrase: not set"
+
+        def go_clear():
+            clear_passphrase(ctx)
+            return "Owner passphrase removed (hash kept as secret/pass.cleared-*)."
+        return "remove the owner passphrase", go_clear
+
+    def go():
+        a = ctx.tty.readline("New passphrase (at least %d characters): " % MIN_PASS, hidden=True)
+        b = ctx.tty.readline("Again: ", hidden=True)
+        if a != b:
+            raise NoConfirm("the two passphrases differ")
+        store_passphrase(ctx, a)
+        return "Owner passphrase set (salted scrypt hash, root 0600)."
+    return "set a new owner passphrase", go
+
+
+def v_prove(ctx, args):
+    if len(args) != 1 or args[0] not in ACTIONS:
+        raise Usage("usage: prove %s" % "|".join(ACTIONS))
+    action = args[0]
+
+    def go():
+        ensure_dirs(ctx.root)
+        nonce = secrets.token_hex(16)
+        now = time.time()
+        path = os.path.join(ctx.root, "tokens", nonce + ".json")
+        L.write_json_atomic(path, {"nonce": nonce, "action": action, "exp": round(now + TOKEN_TTL, 3), "by": "owner"})
+        print(json.dumps({"nonce": nonce, "action": action, "expires_in": TOKEN_TTL, "path": path}, sort_keys=True, separators=(",", ":")))
+        return "Token written (valid %d s)." % TOKEN_TTL
+    return "prove owner presence for action: %s (token valid 60 s)" % action, go
+
+
+VERBS = {"init": v_init, "set": v_set, "preset": v_preset, "cap": v_cap, "protected": v_protected, "allow-once": v_allow,
+         "repair": v_repair, "passphrase": v_passphrase, "prove": v_prove}
+
+
+def v_show(ctx, args):
+    as_json = args == ["--json"]
+    if args and not as_json:
+        raise Usage("usage: show [--json]")
+    st = L.read_state(ctx.root, ctx.uid)
+    preset = None
+    try:
+        v = json.loads(L.read_checked(os.path.join(ctx.root, "preset.json"), ctx.uid)).get("preset")
+        preset = v if v in PRESETS else None
+    except Exception:  # noqa: BLE001
+        pass
+    info = {"switches": st["switches"], "protected": st.get("protected", []), "preset": preset, "spend_cap": st.get("spend_cap", 0),
+            "seq": st.get("seq", 0), "by": st.get("by", ""), "problem": st.get("problem"), "passphrase": has_passphrase(ctx)}
+    if as_json:
+        print(json.dumps(info, sort_keys=True))
+        return
+    for k in L.SW:
+        print("%-18s %s" % (k, st["switches"][k]))
+    print("preset: %s" % (preset or "none"))
+    print("spend cap: %s" % info["spend_cap"])
+    print("protected: %s" % (",".join(info["protected"]) or "none"))
+    if info["problem"]:
+        print("PROBLEM: %s. Every switch reads ON until the owner repairs it." % info["problem"])
+
+
+# --------------------------------------------------------------------------------------------- main
+def run(argv, ctx):
+    root_opt = None
+    if argv[:1] == ["--root"]:
+        if len(argv) < 2:
+            raise Usage("--root needs a folder")
+        root_opt, argv = argv[1], argv[2:]
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.split("\n\n")[0])
+        return 0 if argv else 2
+    ctx.verb, ctx.argv = argv[0], tuple(argv[1:])
+    if INSTALLED:
+        if root_opt is not None:
+            raise Refuse("--root is refused on an installed lock")
+        ctx.root, ctx.uid = LOCK_ROOT, 0
+    else:
+        if root_opt is None:
+            raise Refuse("lock tool not installed: pass --root <test folder> (test mode only)")
+        ctx.root, ctx.uid = test_root(root_opt), os.geteuid()
+    if ctx.verb not in VERBS and ctx.verb != "show":
+        raise Usage("unknown verb %s" % ctx.verb)
+    if ctx.verb == "show":
+        v_show(ctx, argv[1:])
+        audit(ctx, True)
+        return 0
+    if INSTALLED and os.geteuid() != 0:
+        raise NoRoot("tf-lockctl must run as root: use sudo from the owner terminal")
+    if ctx.verb != "init" and not (ctx.verb == "passphrase" and argv[1:] == ["status"]):  # init: installer, no terminal; status: read only
+        try:
+            ctx.tty = Tty()
+            ctx.ttyname = ctx.tty.name
+        except OSError:
+            raise NoRoot("no /dev/tty: a changing verb needs a real terminal")
+    desc, go = VERBS[ctx.verb](ctx, argv[1:])
+    if desc is None:  # nothing to change: go is the message
+        print(go)
+        audit(ctx, True, "no change")
+        return 0
+    if ctx.tty is not None:
+        confirm(ctx, desc)
+    msg = go()
+    audit(ctx, True)
+    if ctx.tty is not None and not os.isatty(1):
+        ctx.tty.write(msg + "\n")
+    print(msg)
+    return 0
+
+
+def main(argv):
+    ctx = Ctx()
+    rc = 6
+    try:
+        return run(argv, ctx)
+    except Refuse as e:
+        why, rc = str(e), e.rc
+    except KeyboardInterrupt:
+        why, rc = "interrupted", 4
+    except (ValueError, OSError) as e:
+        why, rc = "failed: %s" % e, 5
+    except Exception as e:  # noqa: BLE001
+        why, rc = "failed: %s" % type(e).__name__, 5
+    if ctx.verb:
+        audit(ctx, False, why)
+    print("REFUSED: %s. Nothing changed." % why, file=sys.stderr)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

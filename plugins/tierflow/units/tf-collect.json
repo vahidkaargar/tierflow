@@ -1,0 +1,15 @@
+{
+  "name": "tf-collect",
+  "version": "1.13.0",
+  "description": "Hub-only collector: pulls events, heartbeats and inventory from other machines over ssh and rsync. Pull only, no port.",
+  "capabilities": ["collect.pull", "collect.summary", "collect.journald"],
+  "needs": {"units": ["tf-watchd"], "secrets": []},
+  "budget": {"tokens_day": 0, "per_call": 0},
+  "health": {"kind": "cmd", "cmd": "tf-units probe-files tf-collect", "max_age_s": 600},
+  "human_facing": false,
+  "mindsets": ["system-design"],
+  "owner_machine": "any",
+  "files": ["bin/tf-collect", "bin/tf-fleet"],
+  "service": {"linux": "tf-collect", "darwin": "com.tierflow.collect"},
+  "may_sleep": false
+}

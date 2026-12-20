@@ -1,0 +1,14 @@
+{
+  "name": "tf-voice",
+  "version": "1.13.0",
+  "description": "The only unit that speaks to the owner in plain words. Every other unit goes through it.",
+  "capabilities": ["voice.say", "voice.leader-note"],
+  "needs": {"units": [], "secrets": []},
+  "budget": {"tokens_day": 0, "per_call": 0},
+  "health": {"kind": "cmd", "cmd": "tf-units probe-files tf-voice", "max_age_s": 600},
+  "human_facing": true,
+  "mindsets": ["human-voice", "decisions"],
+  "owner_machine": "any",
+  "files": ["bin/tf-voice", "bin/tf-walk"],
+  "service": null
+}

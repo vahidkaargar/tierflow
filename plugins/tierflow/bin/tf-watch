@@ -1504,14 +1504,32 @@ def module_states():
     failed. guard and flake are 1.10 additions: absent from a bin folder that never had them, they are left out
     (a kit with only advise and triage reports exactly those two); present but broken is failed."""
     out = {}
-    for k, n, f, opt in (("advise", "tf_watch_advise", "tf-watch-advise", False),
-                         ("triage", "tf_watch_triage", "tf-watch-triage", False),
-                         ("guard", "tf_watch_guard", "tf-watch-guard", True),
-                         ("flake", "tf_watch_flake", "tf-watch-flake", True)):
+    for k, n, f, opt in _MODULE_TABLE:
         if opt and not os.path.isfile(os.path.join(bin_dir(), f)):
             continue
         out[k] = "ok" if _mod(n, f) is not None else "failed"
     return out
+
+
+# heartbeat module keys: (key, python name, file, optional). The 1.11+ keys are optional: a missing file leaves the key
+# out, a file that cannot be imported is failed. research shares tf-fleet (its research-tick command).
+_MODULE_TABLE = (("advise", "tf_watch_advise", "tf-watch-advise", False),
+                 ("triage", "tf_watch_triage", "tf-watch-triage", False),
+                 ("guard", "tf_watch_guard", "tf-watch-guard", True),
+                 ("flake", "tf_watch_flake", "tf-watch-flake", True),
+                 ("outcomes", "tf_outcomes", "tf-outcomes", True),
+                 ("lease", "tf_lease", "tf-lease", True),
+                 ("wallet", "tf_wallet", "tf-wallet", True),
+                 ("fleet", "tf_fleet", "tf-fleet", True),
+                 ("research", "tf_fleet", "tf-fleet", True),
+                 ("inventory", "tf_inventory", "tf-inventory", True),
+                 ("improve", "tf_improve", "tf-improve", True))
+
+
+def module_fallback():
+    """module_states() could not run at all: every module that exists (always advise, triage, guard, flake) is failed."""
+    return {k: "failed" for k, _n, f, opt in _MODULE_TABLE
+            if k in ("advise", "triage", "guard", "flake") or os.path.isfile(os.path.join(bin_dir(), f))}
 
 
 def _core():
@@ -1533,6 +1551,117 @@ def flake_tick(now_):
     """Daemon pass: queue test-fail findings and start one flake re-run when the machine is idle (tf-watch-flake)."""
     f = _mod("tf_watch_flake", "tf-watch-flake")
     return f.tick(_core(), now_) if f is not None else None
+
+
+# ---- 1.11+ daemon sections. Each one loads its tool with _mod, is gated by its own cadence file under
+# $TF_STATE/watch/ticks/<name> ({"last": ts}), and never raises: a broken tool is logged and the loop goes on.
+
+def _tick_due(name, every, now_):
+    """True (and the cadence file is stamped) when `every` seconds passed since the last run. The stamp is written
+    before the run, so a tool that fails is not retried in a tight loop. A stamp from the future (clock set back) is due."""
+    p = os.path.join(WATCH, "ticks", name)
+    last = _load_json(p, {}).get("last")
+    if isinstance(last, (int, float)) and not isinstance(last, bool) and 0 <= now_ - last < every:
+        return False
+    try:
+        _mkdir(os.path.dirname(p))
+        write_json_atomic(p, {"last": now_})
+    except OSError:
+        pass
+    return True
+
+
+def _safe_tick(name, fn, *a):
+    try:
+        return fn(*a)
+    except (Exception, SystemExit) as e:  # noqa: BLE001  one tool must not stop the others or the loop
+        print("tf-watchd: %s failed: %s: %s" % (name, type(e).__name__, e), file=sys.stderr)
+        return None
+
+
+def _quiet(fn, *a):
+    """Run a CLI-style function with its printed output dropped."""
+    import contextlib
+    import io
+    with contextlib.redirect_stdout(io.StringIO()):
+        return fn(*a)
+
+
+def _services_machine():
+    """False on a laptop (machine.json role laptop) unless it opted in to the background services
+    (machine.json "services": true, set when the service was installed with --services)."""
+    m = _load_json(os.path.join(STATE, "machine.json"), {})
+    return m.get("role") != "laptop" or m.get("services") is True
+
+
+def lease_tick(now_):
+    """tf-lease tick: re-queue expired leases and answered pauses. Every loop."""
+    if not _tick_due("lease", 0, now_):
+        return None
+    m = _mod("tf_lease", "tf-lease")
+    return _safe_tick("lease_tick", m.tick, now_) if m is not None else None
+
+
+def outcomes_tick(now_):
+    """tf-outcomes tick(now, repo): judge open decisions older than 24 h. Hourly."""
+    if not _tick_due("outcomes", 3600, now_):
+        return None
+    m = _mod("tf_outcomes", "tf-outcomes")
+    return _safe_tick("outcomes_tick", m.tick, now_, None) if m is not None else None
+
+
+def wallet_tick(now_):
+    """tf-wallet tick(now, repos): rebuild wallets whose recorded sha is stale. Every 5 minutes."""
+    if not _tick_due("wallet", 300, now_):
+        return None
+    m = _mod("tf_wallet", "tf-wallet")
+    return _safe_tick("wallet_tick", m.tick, now_) if m is not None else None
+
+
+def fleet_tick(now_):
+    """tf-fleet tick: release and re-queue silent remote runs. Every loop, only with a fleet.json; not on a laptop
+    that did not opt in to the services."""
+    if not os.path.isfile(os.path.join(STATE, "fleet.json")) or not _services_machine():
+        return None
+    if not _tick_due("fleet", 0, now_):
+        return None
+    m = _mod("tf_fleet", "tf-fleet")
+    return _safe_tick("fleet_tick", m.tick, now_) if m is not None else None
+
+
+def research_tick(now_):
+    """tf-fleet research-tick: each new research.jsonl line becomes a backlog item. Every 10 minutes; not on a laptop
+    that did not opt in."""
+    if not _services_machine() or not _tick_due("research", 600, now_):
+        return None
+    m = _mod("tf_fleet", "tf-fleet")
+    return _safe_tick("research_tick", _quiet, m.main, ["research-tick"]) if m is not None else None
+
+
+def inventory_tick(now_):
+    """tf-inventory check; only when it reports a change (rc 10) run scan and then tf-classify. Every 10 minutes; not on
+    a laptop that did not opt in."""
+    if not _services_machine() or not _tick_due("inventory", 600, now_):
+        return None
+    inv = _mod("tf_inventory", "tf-inventory")
+    if inv is None:
+        return None
+    rc = _safe_tick("inventory_tick", inv.check, None)
+    if rc != getattr(inv, "CHANGED_RC", 10):
+        return None
+    _safe_tick("inventory_tick", inv.run_scan, now_, False, None, True)
+    cl = _mod("tf_classify", "tf-classify")
+    if cl is not None:
+        _safe_tick("inventory_tick", _quiet, cl.run, False)
+    return "scanned"
+
+
+def improve_tick(now_):
+    """tf-improve tick(core, now): the self-improvement pass; it gates its own slots. Every loop."""
+    if not _tick_due("improve", 0, now_):
+        return None
+    m = _mod("tf_improve", "tf-improve")
+    return _safe_tick("improve_tick", m.tick, _core(), now_) if m is not None else None
 
 
 _CMD_WRAPPERS = {"env": ("-u", "-C", "-S"), "sudo": ("-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T"),
@@ -2509,6 +2638,8 @@ class Daemon:
         self.section(guard_step, now_)
         self.section(self.findings, now_)
         self.section(flake_tick, now_)
+        for tick_fn in (lease_tick, outcomes_tick, wallet_tick, fleet_tick, research_tick, inventory_tick, improve_tick):
+            self.section(tick_fn, now_)
         self.section(self.inbox, now_)
         self.section(self.stops, now_, m)
         self.section(self.maintenance, now_, m)
@@ -2520,7 +2651,7 @@ class Daemon:
             self.interval = None
         if self.interval is None:
             self.interval = (15.0 if tasks else 60.0) * (2 if self.budget_wait(m) else 1)
-        mods = self.section(module_states) or {"advise": "failed", "triage": "failed", "guard": "failed", "flake": "failed"}
+        mods = self.section(module_states) or module_fallback()
         self.fail_streak = self.fail_streak + 1 if self.fails else 0
         hb = {"ts": now_, "pid": os.getpid(), "ver": self.ver, "interval": self.interval, "tasks": len(tasks),
               "loopMs": int((time.monotonic() - t_start) * 1000), "fails": self.fails, "failStreak": self.fail_streak,

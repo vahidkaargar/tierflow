@@ -369,6 +369,32 @@ tierflow never stores your key and never edits your Claude settings. It writes a
 
 **Mindset skills.** `builder-mindset`, `bug-hunter`, `system-design`, `decisions` and `self-improvement` are small skills the agents load. `tf init` walks you through the first run, one step per message.
 
+## Switches, learning, running it all, workspace check (1.11 to 1.14)
+
+**Hard-stop switches (1.11).** Seven switches guard merge to main, merge to an integration branch, deploy, delete, force-push, wiping logs and spending. All are on until you turn one off. A hook (`tf-switch.py`) checks every Bash, edit and MCP call; if it cannot run, the call is blocked (exit 2). `tierflow switch show` reads them. Only you change them, in a terminal: `tierflow switch <name> on|off`, `tierflow switch preset careful|normal|autopilot`. `tierflow init preset` goes through the same gate. If the hook breaks and blocks everything, disable the plugin in Claude Code, fix it, enable it again.
+
+**Learning (1.12).** `tierflow registry` (reuse before build), `tierflow undo [list|show|<id>]` (undo a self-change), `tierflow voice` and `tierflow walk` (plain-words messages and walkthroughs). Help rounds 3 and 4 follow rounds 1 and 2 before a stuck job is stopped.
+
+**Running it all (1.13).** `tierflow fleet`, `tierflow health`, `tierflow wallet`, `tierflow accept`. `tierflow now` and `tierflow open` show machines and units too. `tierflow mcp` prints one `claude mcp add` line that registers the arbiter server; you run it. The Fable model is for the leader thread only.
+
+**Workspace check (1.14).** `tierflow inventory scan` lists what is in your workspace; `tierflow clashes` sorts overlaps with TierFlow into four kinds; `tierflow takeover` replaces an old copy after your yes; `tierflow improve status` shows the improvement unit. Nothing is removed without your yes.
+
+**Permissions.** `tf-setup perms` writes allow rules for the read-only commands and deny rules for the owner-only ones (switch changes, `tf-land`, `tf-takeover apply`, `tf-improve enable`, `tf-stop --resume`). `tf-undo <id>` has no deny rule (a prefix rule cannot allow `list` and `show` and deny the rest): it asks. The script `apply-perms.sh` merges both lists add-only after a backup; you run it. TierFlow never edits your settings.
+
+Details: `docs/specs` and `docs/plans`. Live probes against a real Claude Code are listed at the end of the 1.14 spec.
+
+## Real lock (1.15)
+
+1.11 to 1.14 kept the switch state in your own account, so an agent that runs as you could edit it. 1.15 adds an optional real lock. The decision point moves to a Claude Code managed hook (code in `/usr/local/libexec/tierflow`, owned by root) and the state moves to root-owned files. The user account cannot write them. Nothing here is installed by `install.sh`.
+
+- **Owner-run install.** You run `sudo bash lock/install-lock.sh` yourself, in your own terminal. The default is a dry run that prints every command and the sha256 of every file. `--apply` makes the change and `--uninstall` reverses it. No agent runs it, and no tool in this repo calls `sudo`.
+- **What the lock is.** Only two things: the managed hook and the root-owned files under the lock folder. Changes go through `sudo tf-lockctl`, which needs root and a terminal where you type a shown word (and your passphrase, if you set one).
+- **Honest labels.** Everything else is a guard rail: it helps you and is not a barrier. That covers `tf-switch`, `tf-fable`, `tf-land`, `tf-lease`, `tf-stop`, `tf-takeover` and the Fable daily count (the count log is append-only, but enforcement of the count is advisory). Owner actions in locked mode need a short-lived token from `sudo tf-lockctl prove <action>`.
+- **Still open.** Classifier evasion by encoded shell or binaries, nested `claude --bare` runs, a password you type for a prompt an agent triggered, and root compromise are residual risks. Live probes P1 to P9 (spec section 12) are yours to run. Remote branch protection stays the backstop.
+- **Also in 1.15.** A test-mode fix for macOS: `bash tests/run.sh` under `env -i` (no `TMPDIR`) now finds the per-user temp folder.
+
+Details and the threat table: `docs/specs/2026-12-19-tierflow-1.15-real-lock.md`.
+
 ## Terminal commands (optional)
 
 Inside Claude Code, the `tf-*` tools work right after the plugin install. To use `tf-launch`, `tf-mission`, `tf-route`, `tf-setup`, `tf-cloud`, `tf-bridge`, `tf-coord`, `tf-budget`, `tf-metrics`, `tf-tune`, `tf-doctor`, `tf`, `tierflow`, `tf-stop`, `tf-events`, `tf-watch-guard`, `tf-watch-flake` and `tf-supervisor` in your own terminal too, run the installer:

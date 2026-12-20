@@ -447,6 +447,65 @@ def _now():
     return int(time.time())
 
 
+PROPOSALS = os.path.join(STATE, "improve", "tune-proposals.jsonl")
+CONSUMED = os.path.join(TDIR, "proposals-consumed.jsonl")
+
+
+def _jsonl(path):
+    out = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(r, dict):
+                    out.append(r)
+    except OSError:
+        pass
+    return out
+
+
+def consume_proposal(cs, rows, now_):
+    """tf-improve's numeric proposals ($STATE/improve/tune-proposals.jsonl): take at most ONE unconsumed line per tick and
+    apply it as a trial (same bounds, same judging and rollback as any change). Every line taken is recorded in
+    tuning/proposals-consumed.jsonl, applied or refused. A line that cannot start a trial now (3 trials open, key already
+    on trial) stays for a later tick. -> report lines."""
+    done = {str(r.get("id")) for r in _jsonl(CONSUMED)}
+    todo = [r for r in _jsonl(PROPOSALS) if isinstance(r.get("id"), str) and r["id"] not in done]
+    if not todo:
+        return []
+    p = todo[0]
+
+    def record(result):
+        os.makedirs(TDIR, exist_ok=True)
+        with open(CONSUMED, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": now_, "id": p["id"], "key": p.get("target"), "result": result}, sort_keys=True) + "\n")
+
+    key = p.get("target")
+    ch = p.get("change")
+    new = ch.get(key) if isinstance(ch, dict) else ch
+    if key not in SPEC or isinstance(new, bool) or not isinstance(new, (int, float)):
+        record("refused: not a tunable number")
+        return ["TUNE proposal %s refused" % p["id"]]
+    open_keys = {c["key"] for c in cs if c.get("state") == "trial"}
+    if key in open_keys or len({k for k in open_keys if not k.startswith("rule:")}) >= MAX_TRIALS:
+        return []
+    guard, _ = m_guard(rows)
+    base, n = m_guard(rows)
+    cid = f"c{len(cs) + 1}"
+    old, new = set_param(key, step_value(key, load_params()[key], new), "tune-proposal " + p["id"])
+    if old == new:
+        record("refused: no change")
+        return ["TUNE proposal %s changes nothing" % p["id"]]
+    cs.append({"id": cid, "ts": now_, "key": key, "old": old, "new": new, "reason": "proposal " + p["id"], "metric": "guard",
+               "baseline": None if base is None else round(base, 4), "base_n": n,
+               "guard": None if guard is None else round(guard, 4), "state": "trial", "proposal": p["id"]})
+    record("trial " + cid)
+    return [f"TUNE trial {cid} {key} {fmt(old)}->{fmt(new)} (proposal {p['id']})"]
+
+
 def cmd_tick(quiet):
     os.makedirs(TDIR, exist_ok=True)
     with open(STAMP, "w", encoding="utf-8") as f:
@@ -460,6 +519,8 @@ def cmd_tick(quiet):
     cs = changes()
     lines = evaluate(cs, rows, now_)
     lines += apply_one(cs, rows, load_params(), now_)
+    if not lines:
+        lines += consume_proposal(cs, rows, now_)
     save_changes(cs)
     if lines or not quiet:
         print("\n".join(lines[:2]) if lines else "TUNE nothing to change")

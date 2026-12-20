@@ -81,4 +81,4 @@ A new session or subagent loads a big fixed context before it works. So:
 - Keep the brief and any CLAUDE.md short. `tf-budget off` turns the policy off.
 - Long work (tests, builds): start with `tf-watch run --safe-kill -- <cmd>`; wait with a foreground `tf-watch wait <id> --max 300` (Bash timeout 360000).
 - Never Monitor+tail chains or sleep-poll loops to wait for a job.
-- When a hook line says "tf-watch advise", run it.
+- When a hook line says "tf-watch advise", run it. Commands added in 1.11-1.14, which of them are owner-only, test seams: owner-only.md.

@@ -15,7 +15,9 @@ TF_HOME="${TF_HOME:-$HOME/.local/share/tierflow}"
 TF_BIN="${TF_BIN:-$HOME/.local/bin}"
 TF_STATE="${TF_STATE:-$HOME/.claude/tierflow}"
 MKT="tierflow-kit"; PLUGIN="tierflow@$MKT"
-CMDS=(tf-route tf-setup tf-mission tf-launch tf-cloud tf-bridge tf-coord tf-budget tf-metrics tf-tune tf-doctor tf-jade tf-watch tf-watch-svc tf-watch-triage tf-watch-advise tf tierflow tf-stop tf-events tf-watch-guard tf-watch-flake tf-supervisor)
+CMDS=(tf-route tf-setup tf-mission tf-launch tf-cloud tf-bridge tf-coord tf-budget tf-metrics tf-tune tf-doctor tf-jade tf-watch tf-watch-svc tf-watch-triage tf-watch-advise tf tierflow tf-stop tf-events tf-watch-guard tf-watch-flake tf-supervisor
+      tf-switch tf-land tf-arbiter tf-arbiter-mcp tf-ladder tf-decisions tf-registry tf-shadow tf-lease tf-undo tf-voice tf-walk tf-units tf-fleet tf-collect tf-page tf-health tf-envelope tf-wallet tf-fable tf-accept tf-inventory tf-classify tf-takeover tf-improve tf-iface)
+NEWCMDS=(tf-switch tf-land tf-arbiter tf-arbiter-mcp tf-ladder tf-decisions tf-registry tf-shadow tf-lease tf-undo tf-voice tf-walk tf-units tf-fleet tf-collect tf-page tf-health tf-envelope tf-wallet tf-fable tf-accept tf-inventory tf-classify tf-takeover tf-improve tf-iface)
 SCOPE=user; YES=0; DRY=0; HOOKS=1; MIGRATE=0; ACTION=install; SERVICES=auto
 
 say(){ printf '[tierflow] %s\n' "$*"; }
@@ -60,7 +62,8 @@ preflight(){
   [ -n "$CLAUDE" ] || warn "claude CLI not found: plugin step will print manual commands instead."
 }
 
-# --no-hooks drops only the tf-hook.py entries (guard hooks). The tf-pulse.py entries (kill switch, event log) stay.
+# --no-hooks drops only the guard hooks (tf-hook.py, tf-fable.py, tf-clash.py). The tf-pulse.py entries (kill switch, event log)
+# and the tf-switch.py entry (hard-stop switches) stay: they are the safety floor.
 strip_legacy_hooks(){
   [ -f "$1" ] || return 0
   python3 -I - "$1" <<'PY' || { warn "hooks.json not readable: removed it"; rm -f "$1"; }
@@ -71,7 +74,7 @@ hooks = d.get("hooks", {})
 for ev in list(hooks):
     groups = []
     for g in hooks[ev]:
-        g["hooks"] = [h for h in g.get("hooks", []) if "tf-hook.py" not in str(h.get("command", ""))]
+        g["hooks"] = [h for h in g.get("hooks", []) if not any(n in str(h.get("command", "")) for n in ("tf-hook.py", "tf-fable.py", "tf-clash.py"))]
         if g["hooks"]:
             groups.append(g)
     if groups:
@@ -138,7 +141,7 @@ do_install(){
     run mkdir -p "$(dirname "$TF_HOME")"
     if [ "$DRY" = 0 ]; then
       NEW="$TF_HOME.new.$$"; rm -rf "$NEW"; mkdir -p "$NEW"
-      for d in plugins .claude-plugin tests; do [ -d "$SRC/$d" ] && cp -R "$SRC/$d" "$NEW/$d"; done
+      for d in plugins .claude-plugin tests lock; do [ -d "$SRC/$d" ] && cp -R "$SRC/$d" "$NEW/$d"; done
       cp "$SRC/install.sh" "$SRC/README.md" "$SRC/LICENSE" "$NEW/" 2>/dev/null || true
       [ "$HOOKS" = 1 ] || strip_legacy_hooks "$NEW/plugins/tierflow/hooks/hooks.json"
       chmod +x "$NEW"/plugins/tierflow/bin/* "$NEW/install.sh"
@@ -158,6 +161,28 @@ do_install(){
   done
   # ~/.tierflow -> state folder, only when nothing is there yet
   if [ ! -e "$HOME/.tierflow" ] && [ ! -L "$HOME/.tierflow" ] && [ "$HOME/.tierflow" != "$TF_STATE" ]; then run ln -s "$TF_STATE" "$HOME/.tierflow"; fi
+  # this is a real install: mark the state folder so no test seam ever acts on it, and record what kind of machine this is
+  if [ "$DRY" = 0 ]; then
+    : > "$TF_STATE/.tf-real"
+    if on_battery; then MROLE=laptop; MSLEEP=true; else MROLE=worker; MSLEEP=false; fi
+    python3 -I - "$TF_STATE/machine.json" "$MROLE" "$MSLEEP" "$SERVICES" <<'PY' || warn "machine.json not written"
+import json, os, sys
+p, role, sleep, services = sys.argv[1:]
+try:
+    old = json.load(open(p))
+    if isinstance(old, dict) and old.get("role") == "hub":
+        role, sleep = "hub", str(bool(old.get("may_sleep"))).lower()
+except (OSError, ValueError):
+    pass
+tmp = p + ".tmp"
+with open(tmp, "w") as f:
+    m = {"role": role, "may_sleep": sleep == "true"}
+    if services == "on":
+        m["services"] = True  # tf-watch reads this for the laptop opt-in
+    json.dump(m, f)
+os.replace(tmp, p)
+PY
+  else say "dry-run: write $TF_STATE/.tf-real and machine.json (role from battery)"; fi
   [ -s "$TF_STATE/hooks-mode" ] || { [ "$DRY" = 1 ] || printf 'warn' > "$TF_STATE/hooks-mode"; }
   # 3. plugin registration (CLI optional)
   if [ -n "$CLAUDE" ]; then
@@ -179,6 +204,16 @@ do_install(){
   fi
   # 4. smoke test, no network
   [ "$DRY" = 1 ] || { "$TF_BIN/tf-route" --help >/dev/null && "$TF_BIN/tf-mission" --help >/dev/null && "$TF_BIN/tf-setup" --help >/dev/null && "$TF_BIN/tf-launch" --help >/dev/null && "$TF_BIN/tf-cloud" --help >/dev/null && "$TF_BIN/tf-bridge" --help >/dev/null && "$TF_BIN/tf-budget" --help >/dev/null && "$TF_BIN/tf-metrics" --help >/dev/null && "$TF_BIN/tf-tune" --help >/dev/null && "$TF_BIN/tf-doctor" --help >/dev/null && "$TF_BIN/tf-events" --help >/dev/null && "$TF_BIN/tf-stop" --help >/dev/null && "$TF_BIN/tf-watch-guard" --help >/dev/null && "$TF_BIN/tf-supervisor" --help >/dev/null || warn "smoke test failed"; }
+  if [ "$DRY" = 0 ]; then
+    for c in "${NEWCMDS[@]}"; do "$TF_BIN/$c" --help </dev/null >/dev/null 2>&1 || warn "smoke test failed: $c --help"; done
+    # first snapshot of the units, the workspace inventory (with the claude CLI lists) and the clash check; each may fail without harm
+    env TF_STATE="$TF_STATE" "$TF_BIN/tf-units" snapshot >/dev/null 2>&1 || warn "tf-units snapshot failed: run tf-units snapshot"
+    env TF_STATE="$TF_STATE" "$TF_BIN/tf-inventory" scan --quiet --cli >/dev/null 2>&1 || warn "tf-inventory scan failed: run tf-inventory scan --cli"
+    env TF_STATE="$TF_STATE" "$TF_BIN/tf-classify" run >/dev/null 2>&1 || true
+  else
+    say "dry-run: smoke --help for ${NEWCMDS[*]}"
+    say "dry-run: tf-units snapshot; tf-inventory scan --quiet --cli; tf-classify run"
+  fi
   case ":$PATH:" in *":$TF_BIN:"*) ;; *) warn "$TF_BIN not on PATH. Add: export PATH=\"$TF_BIN:\$PATH\"";; esac
   # 5. background service: on by default, off on a laptop unless --services
   local want=0
@@ -188,11 +223,27 @@ do_install(){
     *) if on_battery; then say "laptop found (battery): no background service. Opt in with: ./install.sh --services"; else want=1; fi;;
   esac
   if [ "$want" = 1 ]; then run env TF_STATE="$TF_STATE" "$TF_HOME/plugins/tierflow/bin/tf-watch-svc" install --yes || warn "watch service did not install: run tf-watch-svc install --yes"; fi
+  # 5b. health timer on every machine that gets the service (a laptop only with --services); collector timer only with a fleet file
+  if [ "$want" = 1 ]; then
+    hargs=(svc install --yes); [ "$SERVICES" = on ] && hargs+=(--force)
+    run env TF_STATE="$TF_STATE" "$TF_HOME/plugins/tierflow/bin/tf-health" "${hargs[@]}" || warn "health timer did not install: run tf-health svc install --yes"
+    if [ "$DRY" = 1 ] || [ -f "$TF_STATE/fleet.json" ]; then
+      run env TF_STATE="$TF_STATE" "$TF_HOME/plugins/tierflow/bin/tf-collect" svc install --yes || say "collector timer not installed (needs a hub with peers in fleet.json)"
+    fi
+  fi
   # 6. narrow allow-list file for the owner (never edits Claude settings)
   if [ "$DRY" = 1 ]; then say "dry-run: tf-setup perms"
   else env TF_HOME="$TF_HOME" TF_STATE="$TF_STATE" python3 -I "$TF_HOME/plugins/tierflow/bin/tf-setup" perms >/dev/null 2>&1 || warn "tf-setup perms failed"; fi
   say "done. Default profile = Claude models (no setup). Restart Claude Code, then /tierflow:run <goal>."
   say "Optional: /tierflow:setup to add an external API (e.g. openrouter.ai) or free 9router."
+  # 7. the real lock (1.15): only PRINT the owner step. This script never calls sudo and never installs the lock.
+  if [ -f "$SRC/lock/install-lock.sh" ]; then
+    say "Switches are NOT LOCKED until you install the real lock. It needs root, so you run it yourself, in your own terminal, from this source folder:"
+    say "  cd '$SRC' && sudo bash lock/install-lock.sh --dry-run    (shows every command and file hash; changes nothing)"
+    say "  cd '$SRC' && sudo bash lock/install-lock.sh --apply       (after you read the dry run)"
+  else
+    say "Switches are NOT LOCKED (advisory only). The real lock kit (lock/install-lock.sh) is not in this source folder."
+  fi
   # the last line is the one command for the owner to run
   local ap="$TF_STATE/apply-perms.sh"
   case "$ap" in "$HOME"/*) ap="~${ap#"$HOME"}";; esac

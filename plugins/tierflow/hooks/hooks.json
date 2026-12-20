@@ -12,6 +12,26 @@
         ]
       },
       {
+        "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-switch.py\"; [ -f \"$f\" ] || { echo \"tierflow switch hook missing\" >&2; exit 2; }; command -v python3 >/dev/null || exit 2; python3 \"$f\" pre",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Agent|Task|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-fable.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" pre",
+            "timeout": 5
+          }
+        ]
+      },
+      {
         "matcher": "Agent|Task",
         "hooks": [
           {
@@ -40,6 +60,16 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-clash.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" pre",
+            "timeout": 5
+          }
+        ]
       }
     ],
     "SessionStart": [
@@ -60,6 +90,15 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-clash.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" session-start",
+            "timeout": 5
+          }
+        ]
       }
     ],
     "SubagentStop": [
@@ -77,6 +116,15 @@
           {
             "type": "command",
             "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-hook.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" subagent-stop",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-clash.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" subagent-stop",
             "timeout": 5
           }
         ]
@@ -133,6 +181,15 @@
           {
             "type": "command",
             "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-pulse.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" stop",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-clash.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" stop",
             "timeout": 5
           }
         ]

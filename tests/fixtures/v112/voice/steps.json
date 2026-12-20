@@ -1,0 +1,7 @@
+{"steps": [
+  {"action": "Open the settings page in your browser.", "check": "You see a list of accounts.", "reply": "Reply done when you see it."},
+  {"action": "MACHINE-ONLY-STEP restart the helper.", "check": "n/a", "reply": "n/a", "machine": true},
+  {"action": "Click Add account and type the shop name.", "check": "The shop name shows in the list.", "reply": "Reply done, or tell us what you see."},
+  {"action": "Press Save at the bottom.", "check": "A green message says Saved.", "reply": "Reply done, or tell us what you see."},
+  {"action": "Close the page.", "check": "The page is gone.", "reply": "Reply done."}
+]}

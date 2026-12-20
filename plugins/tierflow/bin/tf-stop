@@ -22,6 +22,33 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 TERMINAL = ("done", "failed", "killed", "lost", "gone", "kill_pending")
 
 
+
+def _load_gate():
+    try:
+        ld = importlib.machinery.SourceFileLoader("tf_gate_stop", os.path.join(HERE, "tf_gate.py"))
+        sp = importlib.util.spec_from_loader("tf_gate_stop", ld)
+        m = importlib.util.module_from_spec(sp)
+        ld.exec_module(m)
+        return m
+    except BaseException:  # noqa: BLE001  no gate, no seams and no owner action
+        return None
+
+
+GATE = _load_gate()
+
+
+def _seam(name):
+    """A test seam: the value only in test mode (TF_TEST=1, marker file, throwaway state), else None."""
+    return GATE.seam(name) if GATE is not None else None
+
+
+def _owner(action, what, proc="TF_SWITCH_PROC"):
+    """The one owner gate. -> None or the plain reason."""
+    if GATE is None:
+        return "the owner gate (tf_gate.py) did not load."
+    return GATE.owner_ok(action, what, proc)
+
+
 def load(name, fname):
     """Load a sibling tool read-only. None when it cannot be loaded."""
     try:
@@ -99,6 +126,9 @@ def cmd_status(ev):
 def cmd_resume(ev, target):
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         return say("Resume needs a person at a terminal. Nothing changed. Open a terminal and run: tf-stop --resume", 6, True)
+    err = _owner("tf-stop --resume", "start TierFlow again")
+    if err:
+        return say(err + " Nothing changed.", 6, True)
     d = stop_dir(ev)
     try:
         names = [x for x in sorted(os.listdir(d)) if not x.startswith(".")]
@@ -108,14 +138,6 @@ def cmd_resume(ev, target):
         names = [x for x in names if x == ev.safe_id(target)]
     if not names:
         return say("Nothing is stopped.")
-    sys.stdout.write("This starts TierFlow again. Type resume to confirm: ")
-    sys.stdout.flush()
-    try:
-        word = sys.stdin.readline().strip()
-    except (OSError, KeyboardInterrupt):
-        word = ""
-    if word != "resume":
-        return say("Nothing changed. TierFlow is still stopped.", 6, True)
     for nm in names:
         try:
             os.unlink(os.path.join(d, nm))

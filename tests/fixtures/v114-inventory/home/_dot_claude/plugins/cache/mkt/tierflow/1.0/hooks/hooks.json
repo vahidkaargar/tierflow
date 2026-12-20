@@ -1,0 +1,1 @@
+{"hooks": {"PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "[ -f ${CLAUDE_PLUGIN_ROOT}/hooks/tf-pulse.py ] || exit 0; python3 ${CLAUDE_PLUGIN_ROOT}/hooks/tf-pulse.py post"}]}]}}

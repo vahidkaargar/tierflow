@@ -79,6 +79,7 @@ rc=0; O="$(PR parity)" || rc=$?; eq "$rc" "0" "differing new keys are not drift"
 
 # hook: stale stamp starts the detached command (seam unchanged); default chain runs probe --save first
 HS="$P/hstate"; mkdir -p "$HS/tuning"
+: > "$HS/.tf-test-marker"  # the TF_TUNE_CMD seam is gated on this marker
 t0=$(python3 -c 'import time;print(time.time())')
 printf '{"session_id":"sx"}' | TF_STATE="$HS" TF_TUNE_CMD="touch $P/tuned" python3 -I "$HK" session-start >/dev/null
 sleep 1; [ -e "$P/tuned" ] && ok || { echo "FAIL: TF_TUNE_CMD not run"; exit 1; }

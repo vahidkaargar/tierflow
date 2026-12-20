@@ -1,0 +1,15 @@
+{
+  "name": "tf-inventory",
+  "version": "1.14.0",
+  "description": "Read-only inventory of skills, plugins, hooks, MCP servers, rules and scheduled jobs in a workspace. Never reads secrets.",
+  "capabilities": ["inventory.scan", "inventory.check", "inventory.show", "inventory.diff"],
+  "needs": {"units": [], "secrets": []},
+  "budget": {"tokens_day": 0, "per_call": 0},
+  "health": {"kind": "cmd", "cmd": "tf-inventory show --json", "max_age_s": 3600},
+  "human_facing": false,
+  "mindsets": ["system-design", "decisions"],
+  "owner_machine": "any",
+  "files": ["bin/tf-inventory"],
+  "service": null,
+  "may_sleep": true
+}

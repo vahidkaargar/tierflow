@@ -1,0 +1,1093 @@
+#!/usr/bin/env python3
+"""tf-inventory: read-only inventory of what runs in a Claude Code workspace (library + CLI). Python 3.9+, stdlib only.
+
+Finds skills, plugins, hooks, MCP servers, commands, agents, monitors, rules, cron jobs, launchd jobs and systemd
+timers, so later tools can spot clashes. It only reads. It never writes under ~/.claude or settings files.
+
+CLI:
+  tf-inventory scan [--quiet] [--cli] [--project DIR]   full scan; writes inventory/items.json, inventory/<machine>.json,
+                                                        inventory/cache.json and one tf.inventory event
+  tf-inventory show [--json] [--kind K]                 print the last scan
+  tf-inventory check                                    fast path: rc 0 unchanged, rc 10 changed (or no scan yet)
+  tf-inventory diff [--json]                            items added/removed since the scan before the last one
+
+Library (load with importlib SourceFileLoader):
+  scan(now=None, use_cli=False, project=None) -> list[item]    pure read; fills seen_first from the last items.json
+  run_scan(now=None, use_cli=False, project=None, quiet=True)  scan + write outputs + event
+  fingerprint(project=None) -> str                             hash of known files' stat plus the MCP subset of ~/.claude.json
+  check(project=None) -> int                                   0 unchanged, 10 changed
+
+Item: id kind name scope source does touches{files,branches,ports,locks} triggers[{type,value}] can_deny seen_first seen_last
+(plus a few kind-specific extras such as env_keys, enabled, loaded). touches fields may be "unknown": unknown never matches.
+
+Never reads secrets: files named .env*, *.pem, *.key, id_*, *credential*, *secret*, anything under /proc is never opened.
+Env values, headers and command arguments are never stored: MCP keeps name, scope, transport, command basename,
+URL host and port, env key NAMES. A hook keeps event, matcher, script basename and a short hash of its masked command.
+Skills are never listed by scanning a guarded folder: config $TF_STATE/inventory.json {"skills_cmd": "...", "skills_scan": bool}
+runs an owner-chosen command that prints one JSON skill record per line; else manifests; else one-level scandir of
+skill roots only when no skill guard hook is inventoried.
+
+$TF_STATE/inventory.json keys: skills_cmd (owner command printing one JSON skill record per line), skills_scan (false =
+never scan skill folders), scan_on_laptop (true = a laptop scans at session start; default laptops skip, see machine.json).
+`claude plugin list --json` shape (scrubbed): JSON array (or {"plugins":[...]}) of objects with id (name@marketplace),
+version, scope (user|project|local|synced), enabled, mcpServers {name: {type, url}}. scope "synced" is stored as scope
+"user" with synced: true. From mcpServers only the server name and host:port are kept (item field mcp); installPath,
+URL path/query/userinfo and every other field are dropped.
+
+Test seams (tf_gate.seam: TF_TEST=1 + marker + throwaway state): TF_INV_CLAUDE, TF_INV_CRONTAB, TF_INV_LAUNCHCTL,
+TF_INV_SYSTEMCTL, TF_INV_MANAGED, TF_INV_HOST: each a command prefix. Env: TF_STATE (default ~/.claude/tierflow), HOME.
+"""
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+
+SELF_DIR = os.path.dirname(os.path.realpath(__file__))
+KINDS = ("skill", "plugin", "hook", "mcp", "command", "agent", "monitor", "rule", "cron", "launchd", "systemd")
+UNKNOWN = "unknown"
+CHANGED_RC = 10
+MAX_AGE = 6 * 3600           # check reports "changed" when the last full scan is older (cron/systemd have no stat)
+MAX_IMPORT_HOPS = 4
+RULE_CAP = 200               # rule items per file
+READ_SMALL = 65536
+READ_BIG = 8 * 1024 * 1024
+DENY_DIR_RE = re.compile(r"secret|credential", re.I)
+INTERPRETERS = {"sh", "bash", "zsh", "dash", "env", "python", "python3", "node", "perl", "ruby", "uv", "npx", "exec",
+                "nohup", "sudo", "time", "java", "deno", "bun"}
+SYS_PREFIXES = ("/dev/", "/bin/", "/sbin/", "/usr/", "/proc/", "/System/", "/Library/Apple/")
+GUARD_RE = re.compile(r"skill", re.I)
+GUARD2_RE = re.compile(r"guard|discover", re.I)
+DENY_EVENTS = ("PreToolUse", "UserPromptSubmit", "Stop", "SubagentStop", "PermissionRequest")
+RULE_RE = re.compile(r"\b(never|always|must|do not|don't|only)\b", re.I)
+IMPORT_RE = re.compile(r"(?:^|\s)@([~\w./][^\s`]*)")
+PATH_RE = re.compile(r"(?<![\w:/.-])((?:~|\$HOME|\$\{HOME\}|\.{1,2})?/[\w.@+%~/-]+)")
+PORT_RES = (re.compile(r"(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):(\d{2,5})\b"),
+            re.compile(r"--port[= ](\d{2,5})\b"), re.compile(r"\bPORT=(\d{2,5})\b"))
+BRANCH_RES = (re.compile(r"refs/heads/([\w][\w./-]*)"),
+              re.compile(r"\bgit\s+(?:checkout|switch)\s+(?:-[bBcC]\s+)?([\w][\w./-]*)"),
+              re.compile(r"\b(tf-improve/[\w.-]*)"))
+LOCK_RES = (re.compile(r"([\w./~$-]+\.lock)\b"), re.compile(r"\bflock\s+(?:-[\w-]+\s+)*([\w./~$-]+)"))
+
+
+# ---------------------------------------------------------------- helpers
+
+def _events():
+    try:
+        import importlib.machinery
+        import importlib.util
+        p = os.path.join(SELF_DIR, "tf-events")
+        ld = importlib.machinery.SourceFileLoader("tf_events_inv", p)
+        sp = importlib.util.spec_from_loader("tf_events_inv", ld)
+        m = importlib.util.module_from_spec(sp)
+        ld.exec_module(m)
+        return m
+    except Exception:  # noqa: BLE001
+        return None
+
+
+_EV = [None, False]
+
+
+def _ev():
+    if not _EV[1]:
+        _EV[0] = _events()
+        _EV[1] = True
+    return _EV[0]
+
+
+_MASK_FALLBACK = re.compile(r"(?i)([A-Za-z0-9_.-]*(?:pass|token|secret|key|auth|credential)[A-Za-z0-9_.-]*\s*[=:]\s*)\S+")
+
+
+def mask(s):
+    ev = _ev()
+    if ev is not None and hasattr(ev, "mask_secrets"):
+        try:
+            return ev.mask_secrets(s)
+        except Exception:  # noqa: BLE001
+            pass
+    return _MASK_FALLBACK.sub(r"\1***", str(s))
+
+
+def short(s, n=120):
+    s = " ".join(mask(s).split())
+    return s if len(s) <= n else s[:n]
+
+
+def sha(s, n=12):
+    return hashlib.sha256(str(s).encode("utf-8", "replace")).hexdigest()[:n]
+
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+try:
+    import tf_gate as _gate  # one gate for every test seam; missing => seams off
+except ImportError:
+    _gate = None
+
+
+def _seam(name):
+    return _gate.seam(name) if _gate else None
+
+
+def seam():
+    return bool(_gate and _gate.test_mode())
+
+
+def state_dir():
+    return os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+
+
+def inv_dir():
+    return os.path.join(state_dir(), "inventory")
+
+
+def denied(path):
+    """True for any path that may hold a secret: never opened."""
+    try:
+        paths = [str(path)]
+        try:
+            paths.append(os.path.realpath(str(path)))
+        except Exception:  # noqa: BLE001
+            pass
+        for p in paths:
+            if p == "/proc" or p.startswith("/proc/"):
+                return True
+            parts = [x for x in p.split("/") if x]
+            if any(DENY_DIR_RE.search(x) for x in parts):
+                return True
+            b = parts[-1].lower() if parts else ""
+            if (b.startswith(".env") or b.endswith(".env") or ".env." in b or b.endswith(".pem") or b.endswith(".key")
+                    or b.startswith("id_") or "credential" in b or "secret" in b):
+                return True
+        return False
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def read_text(path, limit=READ_SMALL):
+    if denied(path):
+        return None
+    try:
+        with open(path, "rb") as f:
+            data = f.read(limit)
+    except (OSError, ValueError):
+        return None
+    if b"\0" in data[:8192]:
+        return None
+    return data.decode("utf-8", "replace")
+
+
+def load_json(path, limit=READ_BIG):
+    t = read_text(path, limit)
+    if t is None:
+        return None
+    try:
+        return json.loads(t)
+    except ValueError:
+        return None
+
+
+def stat_of(path):
+    try:
+        st = os.stat(path)
+        return [st.st_size, st.st_mtime_ns]
+    except OSError:
+        return [-1, -1]
+
+
+def atomic_write(path, text, mode=0o644):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = "%s.tmp%d" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        os.write(fd, text.encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+def run_cmd(prefix, args=(), timeout=10):
+    """Run a command (list prefix + args), return stdout text or None. No shell."""
+    try:
+        import subprocess
+        p = subprocess.run(list(prefix) + list(args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=timeout)
+        if p.returncode != 0:
+            return None
+        return p.stdout[:2000000].decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def split_cmd(s):
+    import shlex
+    try:
+        return shlex.split(s)
+    except ValueError:
+        return s.split()
+
+
+def seam_cmd(name, default):
+    if _seam(name):
+        return split_cmd(_seam(name))
+    return default
+
+
+# ---------------------------------------------------------------- context
+
+class Ctx(object):
+    def __init__(self, now=None, project=None, use_cli=False):
+        self.now = int(now if now is not None else time.time())
+        self.home = os.environ.get("HOME") or os.path.expanduser("~")
+        self.proj = os.path.abspath(project or os.getcwd())
+        self.use_cli = use_cli
+        self.managed = (_seam("TF_INV_MANAGED") if _seam("TF_INV_MANAGED") else
+                        ("/Library/Application Support/ClaudeCode" if sys.platform == "darwin" else "/etc/claude-code"))
+        self.items = []
+        self.ids = set()
+        self.files = {}          # every file/dir read or stat-watched -> stat
+        self.errors = 0
+        self.skills_source = "unavailable"
+        self.skills_note = ""
+        self.plugin_roots = []   # (name, scope_label, installPath, enabled)
+        self.script_cache = {}
+
+    def tilde(self, p):
+        p = str(p)
+        if p == self.home:
+            return "~"
+        if p.startswith(self.home.rstrip("/") + "/"):
+            return "~" + p[len(self.home.rstrip("/")):]
+        return p
+
+    def watch(self, path):
+        self.files[path] = stat_of(path)
+
+    def jread(self, path, limit=READ_BIG):
+        self.watch(path)
+        return load_json(path, limit)
+
+    def tread(self, path, limit=READ_SMALL):
+        self.watch(path)
+        return read_text(path, limit)
+
+    def add(self, kind, scope, name, source, does, touches=None, triggers=None, can_deny=False, **extra):
+        name = str(name)[:200]
+        n = 1
+        base = name
+        iid = sha("%s|%s|%s" % (kind, scope, name))
+        while iid in self.ids:
+            n += 1
+            name = "%s#%d" % (base, n)
+            iid = sha("%s|%s|%s" % (kind, scope, name))
+        self.ids.add(iid)
+        t = {"files": UNKNOWN, "branches": UNKNOWN, "ports": UNKNOWN, "locks": UNKNOWN}
+        if touches:
+            t.update(touches)
+        it = {"id": iid, "kind": kind, "name": name, "scope": scope, "source": self.tilde(source), "does": short(does, 120),
+              "touches": t, "triggers": triggers or [], "can_deny": bool(can_deny)}
+        it.update(extra)
+        self.items.append(it)
+        return it
+
+    # -------- path / token extraction (no secrets: only path, port, branch, lock tokens survive)
+    def expand(self, tok, root=None):
+        t = tok
+        for pre in ("${HOME}", "$HOME"):
+            if t.startswith(pre):
+                t = self.home + t[len(pre):]
+        if t.startswith("~"):
+            t = self.home + t[1:]
+        if t.startswith("./") or t.startswith("../"):
+            t = os.path.normpath(os.path.join(self.proj, t))
+        return t.rstrip(".,")
+
+    def subst(self, cmd, root=None):
+        c = cmd
+        if root:
+            c = c.replace("${CLAUDE_PLUGIN_ROOT}", root).replace("$CLAUDE_PLUGIN_ROOT", root)
+        c = c.replace("${CLAUDE_PROJECT_DIR}", self.proj).replace("$CLAUDE_PROJECT_DIR", self.proj)
+        return c
+
+    def path_tokens(self, text):
+        out = []
+        for m in PATH_RE.finditer(text):
+            p = self.expand(m.group(1))
+            if len(p) < 3 or p in out:
+                continue
+            out.append(p)
+            if len(out) >= 60:
+                break
+        return out
+
+    def touches_from(self, text):
+        files, branches, ports, locks = [], [], [], []
+        for p in self.path_tokens(text):
+            if denied(p) or p.startswith(SYS_PREFIXES):
+                continue
+            q = self.tilde(p)
+            if q not in files:
+                files.append(q)
+        for rx in PORT_RES:
+            for m in rx.finditer(text):
+                if m.group(1) not in ports:
+                    ports.append(m.group(1))
+        for rx in BRANCH_RES:
+            for m in rx.finditer(text):
+                b = m.group(1).rstrip(".,")
+                if b and b not in branches and not b.startswith("-"):
+                    branches.append(b)
+        for rx in LOCK_RES:
+            for m in rx.finditer(text):
+                lk = m.group(1)
+                if lk.startswith(("$HOME", "~", "${HOME}")):
+                    lk = self.tilde(self.expand(lk))
+                if lk not in locks and not denied(lk):
+                    locks.append(lk)
+        return {"files": [mask(x)[:200] for x in files[:20]], "branches": [mask(x)[:120] for x in branches[:20]],
+                "ports": ports[:20], "locks": [mask(x)[:200] for x in locks[:20]]}
+
+    def script_info(self, cmd, root=None):
+        """-> (script basename, touches). Reads at most two referenced script files (64 KB, text, deny-list)."""
+        cmd = self.subst(cmd, root)
+        toks = [t for t in split_cmd(cmd) if t]
+        while toks and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[0]):
+            toks.pop(0)
+        primary = None
+        cands = []
+        for t in toks:
+            if t.startswith("-") or ("/" not in t and not re.search(r"\.(sh|py|js|rb|pl|ts|mjs)$", t)):
+                continue
+            if os.path.basename(t) in INTERPRETERS:
+                continue
+            e = self.expand(t)
+            if "/" not in e:
+                e = os.path.join(self.proj, e)
+            cands.append(e)
+        if cands:
+            primary = cands[0]
+        base = os.path.basename(primary) if primary else ""
+        if not base:
+            for t in toks:
+                if t not in INTERPRETERS and not t.startswith("-"):
+                    base = os.path.basename(t)
+                    break
+        text = cmd
+        read_any = False
+        n = 0
+        for e in cands:
+            if n >= 2:
+                break
+            if e in self.script_cache:
+                body = self.script_cache[e]
+            else:
+                body = None
+                if not denied(e) and os.path.isfile(e):
+                    body = self.tread(e, READ_SMALL)
+                self.script_cache[e] = body
+            if body is not None:
+                text += "\n" + body
+                n += 1
+                if e == primary:
+                    read_any = True
+        if primary and not read_any:
+            return base, {"files": UNKNOWN, "branches": UNKNOWN, "ports": UNKNOWN, "locks": UNKNOWN}
+        return base, self.touches_from(text)
+
+
+# ---------------------------------------------------------------- sources
+
+def is_tf(ctx_cmd, script):
+    return "tierflow" in ctx_cmd.lower() or script.startswith("tf-")
+
+
+def add_hooks(ctx, hooks, scope, source, root=None, plugin_scope=None):
+    if not isinstance(hooks, dict):
+        return
+    for event, groups in hooks.items():
+        if not isinstance(groups, list):
+            continue
+        for g in groups:
+            if not isinstance(g, dict):
+                continue
+            matcher = str(g.get("matcher") or "")
+            for h in g.get("hooks") or []:
+                if not isinstance(h, dict):
+                    continue
+                cmd = h.get("command")
+                if h.get("type", "command") != "command" or not isinstance(cmd, str):
+                    cmd = "(%s)" % h.get("type", "hook")
+                    script, touches = "(%s)" % h.get("type", "hook"), None
+                else:
+                    script, touches = ctx.script_info(cmd, root)
+                sc = "tierflow" if is_tf(cmd, script) else scope
+                trig = [{"type": "event", "value": str(event)}]
+                if matcher:
+                    trig.append({"type": "matcher", "value": matcher[:120]})
+                ctx.add("hook", sc, "%s:%s:%s" % (event, matcher or "*", script), source,
+                        "%s%s hook runs %s" % (event, "[%s]" % matcher if matcher else "", script), touches, trig,
+                        can_deny=event in DENY_EVENTS, event=str(event), matcher=matcher[:120], script=script,
+                        cmd_hash=sha(mask(cmd)))
+
+
+def add_mcp_servers(ctx, servers, scope, source):
+    if not isinstance(servers, dict):
+        return
+    for name, d in servers.items():
+        if not isinstance(d, dict):
+            continue
+        url = d.get("url") if isinstance(d.get("url"), str) else None
+        cmd = d.get("command") if isinstance(d.get("command"), str) else None
+        transport = str(d.get("type") or ("http" if url else "stdio"))
+        env = d.get("env") if isinstance(d.get("env"), dict) else {}
+        extra = {"transport": transport, "env_keys": sorted(str(k) for k in env.keys())[:30]}
+        touches = {"files": UNKNOWN, "branches": UNKNOWN, "ports": [], "locks": UNKNOWN}
+        endpoint = ""
+        if url:
+            try:
+                from urllib.parse import urlsplit
+                u = urlsplit(url)
+                host = u.hostname or ""
+                port = u.port or (443 if u.scheme == "https" else 80)
+                endpoint = "%s:%s" % (host, port)
+                if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0"):
+                    touches["ports"] = [str(port)]
+            except ValueError:
+                endpoint = UNKNOWN
+            extra["endpoint"] = endpoint
+        if cmd:
+            extra["command"] = os.path.basename(cmd)
+        does = "MCP %s server %s" % (transport, endpoint or extra.get("command", ""))
+        ctx.add("mcp", scope, name, source, does, touches, [{"type": "startup", "value": "session"}], **extra)
+
+
+def mcp_subset(obj):
+    if not isinstance(obj, dict):
+        return {}
+    sub = {"mcpServers": obj.get("mcpServers") or {}}
+    pr = obj.get("projects")
+    if isinstance(pr, dict):
+        sub["projects"] = {k: (v.get("mcpServers") or {}) for k, v in pr.items() if isinstance(v, dict) and v.get("mcpServers")}
+    return sub
+
+
+def mcp_hash(path):
+    obj = load_json(path)
+    return sha(json.dumps(mcp_subset(obj), sort_keys=True, default=str), 32)
+
+
+def src_settings(ctx):
+    files = [("managed", os.path.join(ctx.managed, "managed-settings.json")),
+             ("user", os.path.join(ctx.home, ".claude", "settings.json")),
+             ("project", os.path.join(ctx.proj, ".claude", "settings.json")),
+             ("local", os.path.join(ctx.proj, ".claude", "settings.local.json"))]
+    enabled = {}
+    for scope, p in files:
+        d = ctx.jread(p)
+        if not isinstance(d, dict):
+            continue
+        add_hooks(ctx, d.get("hooks"), scope, p)
+        sl = d.get("statusLine")
+        if isinstance(sl, dict) and isinstance(sl.get("command"), str):
+            script, touches = ctx.script_info(sl["command"])
+            ctx.add("hook", "tierflow" if is_tf(sl["command"], script) else scope, "statusLine:%s" % script, p,
+                    "status line runs %s" % script, touches, [{"type": "session", "value": "statusLine"}],
+                    event="statusLine", matcher="", script=script, cmd_hash=sha(mask(sl["command"])))
+        perms = d.get("permissions")
+        if isinstance(perms, dict):
+            for mode in ("allow", "deny", "ask"):
+                for r in perms.get(mode) or []:
+                    if isinstance(r, str):
+                        txt = short(r, 200)
+                        ctx.add("rule", scope, "perm:%s:%s" % (mode, sha(txt, 8)), p, "permission %s %s" % (mode, txt),
+                                ctx.touches_from(r), [{"type": "session", "value": "permission"}], text=txt, polarity=mode)
+        ep = d.get("enabledPlugins")
+        if isinstance(ep, dict):
+            for k, v in ep.items():
+                enabled[str(k)] = bool(v)
+    return enabled
+
+
+def src_claude_json(ctx):
+    p = os.path.join(ctx.home, ".claude.json")
+    d = ctx.jread(p)
+    if not isinstance(d, dict):
+        return
+    add_mcp_servers(ctx, d.get("mcpServers"), "user", p)
+    pr = d.get("projects")
+    if isinstance(pr, dict):
+        for k, v in pr.items():
+            if isinstance(v, dict) and os.path.realpath(str(k)) == os.path.realpath(ctx.proj):
+                add_mcp_servers(ctx, v.get("mcpServers"), "local", p)
+
+
+def src_project_mcp(ctx):
+    for scope, p in (("project", os.path.join(ctx.proj, ".mcp.json")),
+                     ("managed", os.path.join(ctx.managed, "managed-mcp.json"))):
+        d = ctx.jread(p)
+        if isinstance(d, dict):
+            add_mcp_servers(ctx, d.get("mcpServers", d), scope, p)
+
+
+def md_desc(ctx, path):
+    t = read_text(path, 4096) or ""
+    m = re.search(r"(?mi)^description:\s*(.+)$", t)
+    return m.group(1).strip() if m else ""
+
+
+def list_md(ctx, d, kind, scope, exts=(".md",)):
+    try:
+        ctx.watch(d)
+        with os.scandir(d) as it:
+            ents = sorted(e.name for e in it if e.is_file() and e.name.endswith(exts))
+    except OSError:
+        return
+    for nm in ents[:500]:
+        p = os.path.join(d, nm)
+        nm2 = nm.rsplit(".", 1)[0]
+        ctx.add(kind, scope, nm2, p, md_desc(ctx, p) or "%s %s" % (kind, nm2), None, [{"type": "manual", "value": nm2}])
+
+
+def src_plugins(ctx, enabled):
+    p = os.path.join(ctx.home, ".claude", "plugins", "installed_plugins.json")
+    d = ctx.jread(p)
+    plugs = d.get("plugins") if isinstance(d, dict) else None
+    if not isinstance(plugs, dict):
+        plugs = {}
+    for key, ents in plugs.items():
+        if isinstance(ents, dict):
+            ents = [ents]
+        for e in ents if isinstance(ents, list) else []:
+            if not isinstance(e, dict):
+                continue
+            name = str(key).split("@")[0]
+            ip = e.get("installPath") if isinstance(e.get("installPath"), str) else ""
+            en = enabled.get(str(key))
+            sc = "tierflow" if name == "tierflow" else "plugin:%s" % name
+            ctx.add("plugin", str(e.get("scope") or "user"), key, ip or p, "plugin %s %s" % (name, e.get("version", "")),
+                    None, [{"type": "session", "value": "plugin"}], enabled=en, version=str(e.get("version", ""))[:40],
+                    **({"tf": True} if name == "tierflow" else {}))
+            if ip:
+                ctx.plugin_roots.append((name, sc, ip, en))
+    for name, sc, ip, en in list(ctx.plugin_roots):
+        try:
+            plugin_components(ctx, name, sc, ip, en)
+        except Exception:  # noqa: BLE001
+            ctx.errors += 1
+
+
+def plugin_components(ctx, name, sc, ip, en):
+    pj = None
+    for rel in (".claude-plugin/plugin.json", "plugin.json"):
+        pj = ctx.jread(os.path.join(ip, rel))
+        if isinstance(pj, dict):
+            break
+    pj = pj if isinstance(pj, dict) else {}
+    hp = os.path.join(ip, "hooks", "hooks.json")
+    hd = ctx.jread(hp)
+    if isinstance(hd, dict):
+        add_hooks(ctx, hd.get("hooks", hd), sc, hp, root=ip)
+    if isinstance(pj.get("hooks"), dict):
+        add_hooks(ctx, pj["hooks"], sc, os.path.join(ip, "plugin.json"), root=ip)
+    mp = os.path.join(ip, ".mcp.json")
+    md = ctx.jread(mp)
+    if isinstance(md, dict):
+        add_mcp_servers(ctx, md.get("mcpServers", md), sc, mp)
+    if isinstance(pj.get("mcpServers"), dict):
+        add_mcp_servers(ctx, pj["mcpServers"], sc, os.path.join(ip, "plugin.json"))
+    monp = os.path.join(ip, "monitors", "monitors.json")
+    mon = ctx.jread(monp)
+    mons = mon.get("monitors") if isinstance(mon, dict) else mon
+    for m in mons if isinstance(mons, list) else []:
+        if isinstance(m, dict) and m.get("name"):
+            cmd = m.get("command") if isinstance(m.get("command"), str) else ""
+            script, touches = ctx.script_info(cmd, ip) if cmd else ("", None)
+            ctx.add("monitor", sc, m["name"], monp, "monitor %s %s" % (m["name"], script), touches,
+                    [{"type": "startup", "value": "session"}])
+    for kind, sub in (("command", "commands"), ("agent", "agents")):
+        declared = pj.get(sub)
+        for ent in (declared if isinstance(declared, list) else [declared] if isinstance(declared, str) else []):
+            if isinstance(ent, str):
+                nm = os.path.basename(ent).rsplit(".", 1)[0]
+                ctx.add(kind, sc, nm, os.path.join(ip, ent), "%s %s" % (kind, nm), None, [{"type": "manual", "value": nm}])
+        list_md(ctx, os.path.join(ip, sub), kind, sc)
+    declared = pj.get("skills")
+    for ent in (declared if isinstance(declared, list) else [declared] if isinstance(declared, str) else []):
+        if isinstance(ent, str):
+            nm = os.path.basename(ent.rstrip("/"))
+            ctx.add("skill", sc, nm, os.path.join(ip, ent), "skill %s (plugin manifest)" % nm, None,
+                    [{"type": "manual", "value": nm}])
+
+
+def src_user_dirs(ctx):
+    base = os.path.join(ctx.home, ".claude")
+    for kind, sub in (("command", "commands"), ("agent", "agents")):
+        list_md(ctx, os.path.join(base, sub), kind, "user")
+        list_md(ctx, os.path.join(ctx.proj, ".claude", sub), kind, "project")
+
+
+def claude_md_files(ctx):
+    files = [("managed", os.path.join(ctx.managed, "CLAUDE.md")), ("user", os.path.join(ctx.home, ".claude", "CLAUDE.md"))]
+    d = ctx.proj
+    chain = []
+    while True:
+        chain.append(d)
+        if d == ctx.home or d == os.path.dirname(d):
+            break
+        d = os.path.dirname(d)
+    for d in reversed(chain):
+        files.append(("project", os.path.join(d, "CLAUDE.md")))
+        files.append(("project", os.path.join(d, ".claude", "CLAUDE.md")))
+        files.append(("local", os.path.join(d, "CLAUDE.local.md")))
+    return files
+
+
+def src_rules(ctx):
+    seen = set()
+
+    def scan_file(scope, path, hop):
+        if path in seen:
+            return
+        seen.add(path)
+        ctx.watch(path)
+        text = read_text(path, READ_BIG)
+        if text is None:
+            return
+        n = 0
+        fence = False
+        base = os.path.basename(path)
+        for line in text.splitlines():
+            s = line.strip()
+            if s.startswith("```"):
+                fence = not fence
+                continue
+            if fence or not s:
+                continue
+            if hop < MAX_IMPORT_HOPS and "@" in s:
+                for m in IMPORT_RE.finditer(s):
+                    tgt = ctx.expand(m.group(1))
+                    if not os.path.isabs(tgt):
+                        tgt = os.path.normpath(os.path.join(os.path.dirname(path), tgt))
+                    if not denied(tgt) and os.path.isfile(tgt):
+                        scan_file(scope, tgt, hop + 1)
+            if n < RULE_CAP and len(s) < 600 and RULE_RE.search(s) and not s.startswith("#"):
+                txt = short(s.lstrip("-*> 0123456789.)"), 200)
+                n += 1
+                ctx.add("rule", scope, "%s#%s" % (base, sha(txt, 8)), path, txt, ctx.touches_from(s),
+                        [{"type": "session", "value": "context"}], text=txt, polarity="rule")
+
+    for scope, p in claude_md_files(ctx):
+        scan_file(scope, p, 0)
+
+
+def src_cron(ctx):
+    out = run_cmd(seam_cmd("TF_INV_CRONTAB", ["crontab"]), ["-l"], 5)
+    if not out:
+        return
+    for line in out.splitlines()[:5000]:
+        s = line.strip()
+        if not s or s.startswith("#") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", s):
+            continue
+        if s.startswith("@"):
+            parts = s.split(None, 1)
+            sched, rest = parts[0], (parts[1] if len(parts) > 1 else "")
+        else:
+            parts = s.split(None, 5)
+            if len(parts) < 6:
+                continue
+            sched, rest = " ".join(parts[:5]), parts[5]
+        script, touches = ctx.script_info(rest)
+        sc = "tierflow" if is_tf(rest, script) else "system"
+        ctx.add("cron", sc, "%s|%s" % (sched, script), "crontab", "cron %s runs %s" % (sched, script), touches,
+                [{"type": "schedule", "value": sched}], script=script)
+
+
+def src_launchd(ctx):
+    d = os.path.join(ctx.home, "Library", "LaunchAgents")
+    ctx.watch(d)
+    try:
+        with os.scandir(d) as it:
+            names = sorted(e.name for e in it if e.name.endswith(".plist"))
+    except OSError:
+        return
+    loaded = None
+    if _seam("TF_INV_LAUNCHCTL") or sys.platform == "darwin":
+        out = run_cmd(seam_cmd("TF_INV_LAUNCHCTL", ["launchctl"]), ["list"], 5)
+        if out is not None:
+            loaded = set(ln.split("\t")[-1].strip() for ln in out.splitlines()[1:])
+    import plistlib
+    for nm in names[:500]:
+        p = os.path.join(d, nm)
+        ctx.watch(p)
+        if denied(p):
+            continue
+        try:
+            with open(p, "rb") as f:
+                pl = plistlib.load(f)
+        except Exception:  # noqa: BLE001
+            ctx.errors += 1
+            continue
+        if not isinstance(pl, dict):
+            continue
+        label = str(pl.get("Label") or nm[:-6])
+        args = [str(a) for a in (pl.get("ProgramArguments") or ([pl["Program"]] if pl.get("Program") else []))]
+        cmd = " ".join(args)
+        script, touches = ctx.script_info(cmd) if cmd else ("", None)
+        trig = []
+        wp = [str(x) for x in (pl.get("WatchPaths") or []) + (pl.get("QueueDirectories") or [])]
+        for x in wp[:10]:
+            trig.append({"type": "watchpath", "value": ctx.tilde(x)[:200]})
+        if pl.get("StartInterval"):
+            trig.append({"type": "schedule", "value": "every %ss" % pl["StartInterval"]})
+        if pl.get("StartCalendarInterval"):
+            trig.append({"type": "schedule", "value": short(json.dumps(pl["StartCalendarInterval"], default=str), 120)})
+        if pl.get("KeepAlive"):
+            trig.append({"type": "keepalive", "value": "true"})
+        if pl.get("RunAtLoad"):
+            trig.append({"type": "startup", "value": "load"})
+        if touches is not None and wp:
+            fl = touches["files"] if isinstance(touches["files"], list) else []
+            touches["files"] = fl + [ctx.tilde(x) for x in wp if ctx.tilde(x) not in fl][:10]
+        env = pl.get("EnvironmentVariables")
+        keys = sorted(str(k) for k in env.keys())[:30] if isinstance(env, dict) else []
+        sc = "tierflow" if ("tierflow" in label.lower() or script.startswith("tf-")) else "system"
+        ctx.add("launchd", sc, label, p, "launchd %s runs %s" % (label, script), touches, trig, script=script,
+                env_keys=keys, loaded=(label in loaded) if loaded is not None else None)
+
+
+def src_systemd(ctx):
+    cmd = seam_cmd("TF_INV_SYSTEMCTL", ["systemctl"] if sys.platform.startswith("linux") else None)
+    if not cmd:
+        return
+    out = run_cmd(cmd, ["--user", "list-timers", "--all", "--output=json"], 8)
+    try:
+        timers = json.loads(out) if out else []
+    except ValueError:
+        return
+    for t in timers[:200] if isinstance(timers, list) else []:
+        unit = str(t.get("unit") or "")
+        act = str(t.get("activates") or "")
+        if not unit.endswith(".timer"):
+            continue
+        txt = run_cmd(cmd, ["--user", "cat", unit] + ([act] if act else []), 8) or ""
+        sched, execs = [], []
+        for ln in txt.splitlines():
+            k, _, v = ln.partition("=")
+            k = k.strip()
+            if k in ("OnCalendar", "OnBootSec", "OnUnitActiveSec", "OnStartupSec"):
+                sched.append("%s=%s" % (k, v.strip()[:60]))
+            elif k == "ExecStart":
+                execs.append(v.strip().lstrip("-@+!"))
+            # every other line (Environment=, EnvironmentFile=, ...) is dropped on purpose
+        ex = execs[0] if execs else ""
+        script, touches = ctx.script_info(ex) if ex else ("", None)
+        sc = "tierflow" if ("tierflow" in unit.lower() or script.startswith("tf-")) else "system"
+        ctx.add("systemd", sc, unit, "systemd --user", "timer %s runs %s" % (unit, script), touches,
+                [{"type": "schedule", "value": s} for s in sched[:4]], script=script)
+
+
+def mcp_hosts(servers):
+    """B4: from a plugin's mcpServers ({name: {type, url}}) keep only the server name and host:port. Never the URL path,
+    query, userinfo or any other field."""
+    out = []
+    if not isinstance(servers, dict):
+        return out
+    from urllib.parse import urlsplit
+    for nm in sorted(servers)[:50]:
+        sv = servers[nm]
+        hp = ""
+        url = sv.get("url") if isinstance(sv, dict) else None
+        if isinstance(url, str):
+            try:
+                u = urlsplit(url)
+                host = u.hostname or ""
+                hp = host + (":%d" % u.port if u.port else "")
+            except ValueError:
+                hp = ""
+        out.append({"name": str(nm)[:60], "host": hp[:80]})
+    return out
+
+
+def src_cli_plugins(ctx):
+    cmd = seam_cmd("TF_INV_CLAUDE", ["claude"])
+    out = run_cmd(cmd, ["plugin", "list", "--json"], 10)
+    try:
+        arr = json.loads(out) if out else []
+    except ValueError:
+        return
+    if isinstance(arr, dict):
+        arr = arr.get("plugins", [])
+    known = {i["name"].split("@")[0] for i in ctx.items if i["kind"] == "plugin"}
+    for e in arr[:500] if isinstance(arr, list) else []:
+        if not isinstance(e, dict):
+            continue
+        key = str(e.get("id") or e.get("name") or "")
+        nm = key.split("@")[0]
+        if not nm or nm in known:
+            continue
+        sc = str(e.get("scope") or "user")
+        extra = {}
+        if sc == "synced":  # settings-sync copy of a user plugin: not in the inventory scope enum
+            sc, extra["synced"] = "user", True
+        ms = mcp_hosts(e.get("mcpServers"))
+        if ms:
+            extra["mcp"] = ms
+        ctx.add("plugin", sc, key, "claude plugin list", "plugin %s %s" % (nm, e.get("version", "")),
+                None, [{"type": "session", "value": "plugin"}], enabled=e.get("enabled"), cli=True, **extra)
+
+
+def has_skill_guard(ctx):
+    for i in ctx.items:
+        if i["kind"] == "hook" and i["can_deny"] and i.get("event") == "PreToolUse":
+            s = i.get("script", "")
+            if GUARD_RE.search(s) and GUARD2_RE.search(s):
+                return True
+    return False
+
+
+def src_skills(ctx):
+    cfg = load_json(os.path.join(state_dir(), "inventory.json")) or {}
+    ctx.watch(os.path.join(state_dir(), "inventory.json"))
+    cmd = cfg.get("skills_cmd") if isinstance(cfg, dict) else None
+    ctx.skills_source = "manifests"
+    if isinstance(cmd, str) and cmd.strip():
+        out = run_cmd(split_cmd(cmd), (), 10)
+        if out is not None:
+            ctx.skills_source = "cmd"
+            for ln in out.splitlines()[:5000]:
+                try:
+                    r = json.loads(ln)
+                except ValueError:
+                    continue
+                if isinstance(r, dict) and r.get("name"):
+                    ctx.add("skill", str(r.get("scope") or "user"), r["name"], str(r.get("source") or "skills_cmd"),
+                            r.get("does") or "skill %s" % r["name"], None, [{"type": "manual", "value": str(r["name"])}])
+        return
+    scan_ok = not (isinstance(cfg, dict) and cfg.get("skills_scan") is False)
+    if scan_ok and not has_skill_guard(ctx):
+        ctx.skills_source = "scan"
+        roots = [("user", os.path.join(ctx.home, ".claude", "skills")), ("project", os.path.join(ctx.proj, ".claude", "skills"))]
+        roots += [(sc, os.path.join(ip, "skills")) for _n, sc, ip, _e in ctx.plugin_roots]
+        for sc, root in roots:
+            ctx.watch(root)
+            try:
+                with os.scandir(root) as it:
+                    ents = sorted(e.name for e in it)
+            except OSError:
+                continue
+            for nm in ents[:500]:
+                p = os.path.join(root, nm)
+                desc = md_desc(ctx, os.path.join(p, "SKILL.md")) if os.path.isdir(p) else ""
+                ctx.add("skill", sc, nm.rsplit(".", 1)[0] if nm.endswith(".md") else nm, p, desc or "skill %s" % nm, None,
+                        [{"type": "manual", "value": nm}])
+    else:
+        ctx.skills_note = "source unavailable, set skills_cmd"
+
+
+# ---------------------------------------------------------------- scan
+
+def _prev_items():
+    d = load_json(os.path.join(inv_dir(), "items.json"))
+    if isinstance(d, dict):
+        return {i.get("id"): i for i in d.get("items", []) if isinstance(i, dict)}
+    return {}
+
+
+def known_paths(ctx):
+    ps = [os.path.join(ctx.managed, "managed-settings.json"), os.path.join(ctx.managed, "managed-mcp.json"),
+          os.path.join(ctx.home, ".claude", "settings.json"), os.path.join(ctx.proj, ".claude", "settings.json"),
+          os.path.join(ctx.proj, ".claude", "settings.local.json"), os.path.join(ctx.home, ".claude.json"),
+          os.path.join(ctx.home, ".claude", "plugins", "installed_plugins.json"), os.path.join(ctx.proj, ".mcp.json"),
+          os.path.join(state_dir(), "inventory.json"), os.path.join(ctx.home, "Library", "LaunchAgents"),
+          os.path.join(ctx.home, ".claude", "commands"), os.path.join(ctx.home, ".claude", "agents"),
+          os.path.join(ctx.proj, ".claude", "commands"), os.path.join(ctx.proj, ".claude", "agents")]
+    ps += [p for _s, p in claude_md_files(ctx)]
+    return ps
+
+
+def scan_ctx(now=None, use_cli=False, project=None):
+    ctx = Ctx(now, project, use_cli)
+    steps = [lambda: src_claude_json(ctx), lambda: src_project_mcp(ctx), None, None, lambda: src_user_dirs(ctx),
+             lambda: src_rules(ctx), lambda: src_cron(ctx), lambda: src_launchd(ctx), lambda: src_systemd(ctx)]
+    enabled = {}
+    try:
+        enabled = src_settings(ctx)
+    except Exception:  # noqa: BLE001
+        ctx.errors += 1
+    for st in (lambda: src_plugins(ctx, enabled),) + tuple(s for s in steps if s):
+        try:
+            st()
+        except Exception:  # noqa: BLE001
+            ctx.errors += 1
+    if use_cli:
+        try:
+            src_cli_plugins(ctx)
+        except Exception:  # noqa: BLE001
+            ctx.errors += 1
+    try:
+        src_skills(ctx)
+    except Exception:  # noqa: BLE001
+        ctx.errors += 1
+    prev = _prev_items()
+    for it in ctx.items:
+        p = prev.get(it["id"])
+        it["seen_first"] = p.get("seen_first", ctx.now) if p else ctx.now
+        it["seen_last"] = ctx.now
+    ctx.items.sort(key=lambda i: (i["kind"], i["scope"], i["name"]))
+    for p in known_paths(ctx):
+        ctx.files.setdefault(p, stat_of(p))
+    return ctx
+
+
+def scan(now=None, use_cli=False, project=None):
+    return scan_ctx(now, use_cli, project).items
+
+
+def machine_hash():
+    host = _seam("TF_INV_HOST")
+    if host is None:
+        import socket
+        host = socket.gethostname()
+    return sha(host, 12)
+
+
+def counts_of(items):
+    c = {}
+    for i in items:
+        c[i["kind"]] = c.get(i["kind"], 0) + 1
+    return c
+
+
+def fingerprint(project=None, cache=None):
+    ctx = Ctx(None, project)
+    cache = cache if cache is not None else load_json(os.path.join(inv_dir(), "cache.json")) or {}
+    paths = cache.get("paths") or known_paths(ctx)
+    cj = os.path.join(ctx.home, ".claude.json")
+    st_map = {}
+    for p in paths:
+        if p != cj:
+            st_map[p] = stat_of(p)
+    cst = stat_of(cj)
+    if cache.get("claude_stat") == cst and cache.get("mcp_hash"):
+        mh = cache["mcp_hash"]
+    else:
+        mh = mcp_hash(cj) if cst[0] >= 0 else ""
+    return sha(json.dumps([st_map, mh, ctx.home, ctx.proj], sort_keys=True), 32), cst, mh
+
+
+def run_scan(now=None, use_cli=False, project=None, quiet=True):
+    ctx = scan_ctx(now, use_cli, project)
+    items = ctx.items
+    mach = machine_hash()
+    counts = counts_of(items)
+    doc = {"v": 1, "ts": ctx.now, "machine": mach, "home": "~", "counts": counts, "skills_source": ctx.skills_source,
+           "skills_note": ctx.skills_note, "errors": ctx.errors, "items": items}
+    d = inv_dir()
+    cur = os.path.join(d, "items.json")
+    try:
+        if os.path.exists(cur):
+            old = read_text(cur, READ_BIG)
+            if old and sorted(i["id"] for i in (json.loads(old).get("items") or [])) != sorted(i["id"] for i in items):
+                atomic_write(os.path.join(d, "prev.json"), old)
+    except Exception:  # noqa: BLE001
+        pass
+    body = json.dumps(doc, indent=1, sort_keys=True, default=str)
+    atomic_write(cur, body)
+    atomic_write(os.path.join(d, mach + ".json"), body)
+    cj = os.path.join(ctx.home, ".claude.json")
+    paths = sorted(ctx.files.keys())
+    cache = {"v": 1, "ts": ctx.now, "paths": paths, "claude_stat": stat_of(cj), "mcp_hash": mcp_hash(cj) if os.path.exists(cj) else ""}
+    fp, _cst, _mh = fingerprint(project, cache)
+    cache["fp"] = fp
+    atomic_write(os.path.join(d, "cache.json"), json.dumps(cache, sort_keys=True), 0o600)
+    ev = _ev()
+    if ev is not None:
+        ev.append({"event": "tf.inventory", "status": "ok", "verdict": "scan", "counts": counts, "items": len(items)})
+    if not quiet:
+        print("inventory: %d items %s" % (len(items), json.dumps(counts, sort_keys=True)))
+        if ctx.skills_note:
+            print("skills: " + ctx.skills_note)
+    return items
+
+
+def check(project=None):
+    cache = load_json(os.path.join(inv_dir(), "cache.json"))
+    if not isinstance(cache, dict) or not cache.get("fp"):
+        return CHANGED_RC
+    if time.time() - float(cache.get("ts", 0)) > MAX_AGE:
+        return CHANGED_RC
+    fp, cst, mh = fingerprint(project, cache)
+    if fp != cache["fp"]:
+        return CHANGED_RC
+    if cst != cache.get("claude_stat"):
+        cache["claude_stat"] = cst
+        try:
+            atomic_write(os.path.join(inv_dir(), "cache.json"), json.dumps(cache, sort_keys=True), 0o600)
+        except OSError:
+            pass
+    return 0
+
+
+# ---------------------------------------------------------------- CLI
+
+def _load_doc():
+    d = load_json(os.path.join(inv_dir(), "items.json"))
+    return d if isinstance(d, dict) else {"items": []}
+
+
+def main(argv):
+    if not argv:
+        print(__doc__.split("\n\n")[0])
+        return 2
+    cmd, rest = argv[0], argv[1:]
+    flags = {a for a in rest if a.startswith("--")}
+    project = None
+    kind = None
+    if "--project" in rest:
+        i = rest.index("--project")
+        project = rest[i + 1] if i + 1 < len(rest) else None
+    if "--kind" in rest:
+        i = rest.index("--kind")
+        kind = rest[i + 1] if i + 1 < len(rest) else None
+    if cmd == "scan":
+        run_scan(None, "--cli" in flags, project, "--quiet" in flags)
+        return 0
+    if cmd == "check":
+        rc = check(project)
+        print("unchanged" if rc == 0 else "changed")
+        return rc
+    if cmd == "show":
+        doc = _load_doc()
+        items = [i for i in doc.get("items", []) if not kind or i.get("kind") == kind]
+        if "--json" in flags:
+            out = dict(doc)
+            out["items"] = items
+            print(json.dumps(out, indent=1, sort_keys=True))
+        else:
+            for i in items:
+                print("%-8s %-18s %s  %s" % (i["kind"], i["scope"][:18], i["name"][:60], i["does"]))
+        return 0
+    if cmd == "diff":
+        cur = {i["id"]: i for i in _load_doc().get("items", [])}
+        pv = load_json(os.path.join(inv_dir(), "prev.json"))
+        prev = {i["id"]: i for i in (pv.get("items", []) if isinstance(pv, dict) else [])}
+        added = [cur[k] for k in cur if k not in prev]
+        removed = [prev[k] for k in prev if k not in cur]
+        if "--json" in flags:
+            print(json.dumps({"added": added, "removed": removed}, indent=1, sort_keys=True))
+        else:
+            for i in added:
+                print("+ %s %s %s" % (i["kind"], i["scope"], i["name"]))
+            for i in removed:
+                print("- %s %s %s" % (i["kind"], i["scope"], i["name"]))
+        return 0
+    print("unknown command: " + cmd)
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)

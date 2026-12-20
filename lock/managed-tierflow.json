@@ -1,0 +1,28 @@
+{
+  "env": {
+    "LD_PRELOAD": "",
+    "LD_AUDIT": "",
+    "LD_LIBRARY_PATH": "",
+    "DYLD_INSERT_LIBRARIES": "",
+    "DYLD_LIBRARY_PATH": "",
+    "PYTHONHOME": "",
+    "PYTHONPATH": "",
+    "PYTHONSTARTUP": ""
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "onFailure": "block",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "@PY@",
+            "args": ["-IS", "/usr/local/libexec/tierflow/tf_lock_hook.py"],
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,467 @@
+#!/usr/bin/env python3
+"""tf-fable: the only road to Fable. The leader asks, a worker requests. Python 3.9+, stdlib only.
+
+Usage:
+  tf-fable leader set <session_id>   the owner names the leader session (own terminal, typed word "leader"). Agents cannot.
+  tf-fable leader clear              the owner removes the leader (typed word "clear")
+  tf-fable leader show               the leader session id, or "none"
+  tf-fable ask --workflow WF --question Q|- [--repo R]
+                                     the leader session only. Sends ONE prompt on stdin to one claude call:
+                                     the context wallet (<repo>/.tierflow/wallet/WF.md) and the question, nothing else.
+                                     "-" reads the question from stdin.
+  tf-fable request --workflow WF --question Q [--repo R]
+                                     a worker's ask: queues a lead for the leader through tf-coord, makes no model call
+  tf-fable status                    calls used today
+
+A non-leader `ask` also queues that lead and exits 6. Limits: 40,000 tokens a call (characters / 4, counted on what is sent)
+and 3 calls a day (local date). Calls are counted from tf.fable events with verdict "ask", written under flock BEFORE the
+model runs, so a failed call still counts and two parallel calls cannot both take the last slot.
+The model id is models.json ($TF_STATE) "tiers": {"fable": "<id>"} (or a top-level "fable"). It must contain the word fable,
+because the hook finds Fable calls by that word. Without an id the ask is refused.
+The call runs in an empty temp folder (no repo CLAUDE.md is loaded): `claude -p --model <id> --max-turns 1
+--no-session-persistence`, prompt on stdin, 600 s timeout.
+Session id of the caller: CLAUDE_CODE_SESSION_ID, CLAUDE_SESSION_ID or TF_SESSION. The hook (hooks/tf-fable.py) is the
+check that sees the true session and agent; this is the second layer.
+Exit: 0 ok, 6 refused or bad input (also a non-leader ask, and leader show with a damaged file), 8 the model call failed,
+11 the daily limit is used.
+Test seams (read only through tf_gate.seam(): TF_TEST=1, marker file, throwaway state): TF_FABLE_CMD (command line instead of
+claude; TF_FABLE_MODEL holds the id), TF_FABLE_PROC (fake parent process names). Test mode refuses a real claude call.
+The real call is `claude -p --model <id> --max-turns 1 --output-format json --tools "" --no-session-persistence
+--setting-sources project --exclude-dynamic-system-prompt-sections` plus `tf-budget lean --args`. tiers.fable in models.json
+is set by the owner only; TierFlow never writes a model id. Env: TF_STATE, TF_COORD_DIR.
+"""
+import argparse
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+def _load_gate():
+    try:
+        ld = importlib.machinery.SourceFileLoader("tf_gate_fable", os.path.join(HERE, "tf_gate.py"))
+        sp = importlib.util.spec_from_loader("tf_gate_fable", ld)
+        m = importlib.util.module_from_spec(sp)
+        ld.exec_module(m)
+        return m
+    except BaseException:  # noqa: BLE001  no gate, no seams and no owner action
+        return None
+
+
+GATE = _load_gate()
+
+
+def _seam(name):
+    """A test seam: the value only in test mode (TF_TEST=1, marker file, throwaway state), else None."""
+    return GATE.seam(name) if GATE is not None else None
+
+
+def _owner(action, what, proc="TF_SWITCH_PROC"):
+    """The one owner gate. -> None or the plain reason."""
+    if GATE is None:
+        return "the owner gate (tf_gate.py) did not load."
+    return GATE.owner_ok(action, what, proc)
+
+SID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+WF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{2,79}$")
+MAX_TOKENS = 40000
+MAX_CALLS = 3
+MAX_Q = 2000000
+TIMEOUT = 600
+OUT_MAX = 20000
+
+
+def _load(path, name):
+    ld = importlib.machinery.SourceFileLoader(name, path)
+    sp = importlib.util.spec_from_loader(name, ld)
+    m = importlib.util.module_from_spec(sp)
+    ld.exec_module(m)
+    return m
+
+
+_HOOK = None
+
+
+def hook():
+    global _HOOK
+    if _HOOK is None:
+        _HOOK = _load(os.path.join(os.path.dirname(HERE), "hooks", "tf-fable.py"), "tf_fable_hook")
+    return _HOOK
+
+
+def say(msg, rc=0):
+    print(msg, file=sys.stderr if rc else sys.stdout)
+    return rc
+
+
+def refuse(msg, rc=6):
+    return say("tf-fable: " + msg + " Nothing changed.", rc)
+
+
+def tokens(text):
+    return -(-len(text) // 4)
+
+
+def session_id():
+    for k in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "TF_SESSION"):
+        v = os.environ.get(k)
+        if v:
+            return v
+    return ""
+
+
+def mask(s):
+    try:
+        return _load(os.path.join(HERE, "tf-events"), "tf_fable_events").mask_secrets(s)
+    except Exception:  # noqa: BLE001
+        return "***"
+
+
+# --------------------------------------------------------------------------------------------- owner
+def owner_problem():
+    if GATE is None:
+        return "the owner gate (tf_gate.py) did not load."
+    return GATE.environment_problem("TF_FABLE_PROC")
+
+
+def confirm(word, what):
+    """The one owner gate (tf_gate.owner_ok); the typed proof is the code shown or the owner passphrase."""
+    # the action name is fixed ("tf-fable leader" / "tf-fable clear") so an owner prove token can name it
+    err = _owner("tf-fable " + word, what, "TF_FABLE_PROC")
+    return ("You choose the leader, not an agent. " + err) if err else None
+
+
+# --------------------------------------------------------------------------------------------- leader
+def write_leader(sid):
+    h = hook()
+    path = h.leader_path()
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, json.dumps({"session_id": sid, "set_at": round(time.time(), 3)}).encode())
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+def cmd_leader(a):
+    h = hook()
+    if a.what == "show":
+        try:
+            sid = h.read_leader()
+        except Exception as e:  # noqa: BLE001
+            return say("tf-fable: PROBLEM: the leader file is damaged (%s). Nobody is leader." % type(e).__name__, 6)
+        print("leader: " + (sid or "none"))
+        return 0
+    if a.what == "set":
+        if not a.session or not SID_RE.match(a.session):
+            return refuse("give one session id (letters, digits, . _ -).")
+        err = confirm("leader", "make session %s the Fable leader" % a.session)
+        if err:
+            return refuse(err)
+        write_leader(a.session)
+        h.log_event({"verdict": "leader-set", "session_id": a.session})
+        print("Leader set.")
+        return 0
+    err = confirm("clear", "remove the Fable leader")
+    if err:
+        return refuse(err)
+    try:
+        os.remove(h.leader_path())
+    except FileNotFoundError:
+        pass
+    h.log_event({"verdict": "leader-clear"})
+    print("Leader removed.")
+    return 0
+
+
+# --------------------------------------------------------------------------------------------- counting
+def trail_path():
+    """The second copy of today's count, under the protected switches/ trail: $TF_STATE/switches/fable-<date>.json."""
+    h = hook()
+    day = os.path.basename(h.day_file())[:-len(".jsonl")]
+    return os.path.join(h.state_dir(), "switches", "fable-%s.json" % day)
+
+
+def today():
+    return os.path.basename(hook().day_file())[:-len(".jsonl")]
+
+
+def count_lock_log():
+    """Lock installed: calls used today from LOCK_ROOT/count.log (user-owned, append-only flag; lines `fable <date> <sid>`).
+    Truncation is blocked by the flag. 0 when the lock is not installed."""
+    try:
+        c = hook_core()
+        if c is None or not c.lock_installed():
+            return 0
+        day = today()
+        n = 0
+        for ln in c.lock_log_lines("count.log"):
+            w = ln.split()
+            if len(w) >= 2 and w[0] == "fable" and w[1] == day:
+                n += 1
+        return n
+    except Exception:  # noqa: BLE001
+        return MAX_CALLS  # a count that cannot be read counts as used (stricter only)
+
+
+def hook_core():
+    global _CORE
+    if _CORE is None:
+        _CORE = _load(os.path.join(os.path.dirname(HERE), "hooks", "tf_switch_core.py"), "tf_switch_core_fable")
+    return _CORE
+
+
+_CORE = None
+
+
+def lock_log_ask(sid):
+    """Append the count line BEFORE the model runs. -> True when the lock is not installed or the line was written."""
+    c = hook_core()
+    if not c.lock_installed():
+        return True
+    return c.lock_log_append("count.log", "fable %s %s" % (today(), re.sub(r"[^A-Za-z0-9._-]", "", sid or "")[:64] or "-"))
+
+
+def count_trail():
+    try:
+        with open(trail_path(), encoding="utf-8") as f:
+            d = json.load(f)
+        n = d.get("n") if isinstance(d, dict) else None
+        return n if isinstance(n, int) and n >= 0 else 0
+    except (OSError, ValueError):
+        return 0
+
+
+def write_trail(n):
+    p = trail_path()
+    os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
+    tmp = "%s.%d.tmp" % (p, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"n": n}, f)
+    os.replace(tmp, p)
+
+
+def count_asks():
+    """Calls used today: the larger of the trail count and the events count, so removing one file does not reset it."""
+    return max(count_trail(), count_events(), count_lock_log())
+
+
+def count_events():
+    h = hook()
+    n = 0
+    try:
+        with open(h.day_file(), encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                try:
+                    e = json.loads(ln)
+                except ValueError:
+                    continue
+                if isinstance(e, dict) and e.get("event") == "tf.fable" and e.get("verdict") == "ask":
+                    n += 1
+    except OSError:
+        pass
+    return n
+
+
+def reserve(sid, wf, tok):
+    """Take one of today's calls. -> None when taken, else (rc, message). Count, write and re-count under one flock."""
+    h = hook()
+    sd = h.state_dir()
+    os.makedirs(sd, mode=0o700, exist_ok=True)
+    with open(os.path.join(sd, "fable.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        ev0 = count_events()
+        used = max(count_trail(), ev0, count_lock_log())
+        if used >= MAX_CALLS:
+            return 11, "the %d Fable calls for today are used." % MAX_CALLS
+        try:
+            if not lock_log_ask(sid):
+                return 6, "the call could not be counted in the lock's count.log, so it was not made."
+            write_trail(used + 1)
+            h.log_event({"verdict": "ask", "session_id": sid, "workflow_id": wf, "tokens_in": tok})
+        except OSError:
+            return 6, "the call could not be counted, so it was not made."
+        if count_events() != ev0 + 1 or count_trail() != used + 1:
+            return 6, "the call could not be counted, so it was not made."
+    return None
+
+
+# --------------------------------------------------------------------------------------------- ask
+def model_id():
+    try:
+        with open(os.path.join(hook().state_dir(), "models.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(cfg, dict):
+        return None
+    t = cfg.get("tiers")
+    mid = (t.get("fable") if isinstance(t, dict) else None) or cfg.get("fable")
+    if isinstance(mid, str) and ID_RE.match(mid) and "fable" in mid.lower():
+        return mid
+    return None
+
+
+def find_repo(arg):
+    p = os.path.abspath(arg or os.getcwd())
+    while True:
+        if os.path.isdir(os.path.join(p, ".tierflow")) or os.path.exists(os.path.join(p, ".git")):
+            return p
+        up = os.path.dirname(p)
+        if up == p:
+            return os.path.abspath(arg or os.getcwd())
+        p = up
+
+
+def read_question(a):
+    q = a.question
+    if q == "-":
+        q = sys.stdin.read(MAX_Q + 1)
+    if not isinstance(q, str) or not q.strip():
+        return None
+    return None if len(q) > MAX_Q else q.strip()
+
+
+def queue_lead(repo, wf, q):
+    ctx = "A worker asks to use Fable on %s: %s" % (wf, mask(" ".join(q.split()))[:100])
+    try:
+        p = subprocess.run([sys.executable, os.path.join(HERE, "tf-coord"), "lead", "--kind", "fable", "--ctx", ctx,
+                            "--opt", "ask Fable", "--opt", "skip it", "--rec", "1", "--impact", "uses 1 of 3 daily Fable calls"],
+                           cwd=repo, capture_output=True, text=True, timeout=30)
+        return (p.stdout.strip().splitlines() or [""])[-1] if p.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def check_wf(a):
+    if not a.workflow or not WF_RE.match(a.workflow):
+        return "--workflow must be a plain name (letters, digits, . _ -)."
+    return None
+
+
+def cmd_request(a):
+    bad = check_wf(a)
+    q = read_question(a)
+    if bad or q is None:
+        return refuse(bad or "--question is empty or too long.")
+    lid = queue_lead(find_repo(a.repo), a.workflow, q)
+    if not lid:
+        return refuse("the lead could not be queued (tf-coord failed).", 1)
+    print("Queued for the leader: %s" % lid)
+    return 0
+
+
+def lean_args():
+    """tf-budget lean --args (no MCP servers, skills or slash commands in the leader call). Empty when it cannot run."""
+    try:
+        p = subprocess.run([sys.executable, os.path.join(HERE, "tf-budget"), "lean", "--args"], capture_output=True, text=True, timeout=10)
+        return shlex.split(p.stdout) if p.returncode == 0 else []
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return []
+
+
+def run_model(mid, prompt):
+    cmd = _seam("TF_FABLE_CMD")
+    if cmd is None and GATE is not None and not GATE.real_effects_allowed():
+        return None, "test mode needs TF_FABLE_CMD (no real model call)"
+    argv = shlex.split(cmd) if cmd else ["claude", "-p", "--model", mid, "--max-turns", "1", "--output-format", "json",
+                                         "--tools", "", "--no-session-persistence", "--setting-sources", "project",
+                                         "--exclude-dynamic-system-prompt-sections"] + lean_args()
+    env = dict(os.environ)
+    env["TF_FABLE_MODEL"] = mid
+    with tempfile.TemporaryDirectory(prefix="tf-fable-") as wd:
+        try:
+            p = subprocess.run(argv, input=prompt, cwd=wd, env=env, capture_output=True, text=True, timeout=TIMEOUT)
+        except (OSError, subprocess.SubprocessError) as e:
+            return None, type(e).__name__
+    if p.returncode != 0:
+        return None, "exit %d" % p.returncode
+    out = p.stdout
+    try:
+        d = json.loads(out)
+        if isinstance(d, dict) and isinstance(d.get("result"), str):
+            out = d["result"]
+    except ValueError:
+        pass
+    return out[:OUT_MAX], None
+
+
+def cmd_ask(a):
+    bad = check_wf(a)
+    q = read_question(a)
+    if bad or q is None:
+        return refuse(bad or "--question is empty or too long.")
+    h = hook()
+    sid = session_id()
+    try:
+        leader = h.read_leader()
+    except Exception:  # noqa: BLE001
+        leader = None
+    repo = find_repo(a.repo)
+    if not sid or not leader or sid != leader:
+        lid = queue_lead(repo, a.workflow, q)
+        h.log_event({"verdict": "refuse", "session_id": sid, "workflow_id": a.workflow})
+        return refuse("only the leader session may ask Fable. %s" % (
+            "Your ask is queued for the leader as %s." % lid if lid else "The lead could not be queued."))
+    mid = model_id()
+    if not mid:
+        return refuse("models.json has no Fable model id (tiers.fable, and it must contain the word fable).")
+    try:
+        with open(os.path.join(repo, ".tierflow", "wallet", a.workflow + ".md"), encoding="utf-8") as f:
+            wallet = f.read(400000)
+    except OSError:
+        return refuse("no wallet for %s. Run tf-wallet build %s first." % (a.workflow, a.workflow))
+    prompt = "WALLET\n" + wallet.rstrip() + "\n\nQUESTION\n" + q + "\n"
+    tok = tokens(prompt)
+    if tok > MAX_TOKENS:
+        return refuse("the wallet and question are about %d tokens; the limit is %d." % (tok, MAX_TOKENS))
+    held = reserve(sid, a.workflow, tok)
+    if held:
+        return refuse(held[1], held[0])
+    out, why = run_model(mid, prompt)
+    if out is None:
+        return say("tf-fable: the Fable call failed (%s). It still counts for today." % why, 8)
+    sys.stdout.write(out if out.endswith("\n") else out + "\n")
+    return 0
+
+
+def cmd_status(a):
+    print("calls today: %d of %d" % (count_asks(), MAX_CALLS))
+    return 0
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="tf-fable", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    s = sp.add_parser("leader")
+    s.add_argument("what", choices=("set", "clear", "show"))
+    s.add_argument("session", nargs="?")
+    for name in ("ask", "request"):
+        s = sp.add_parser(name)
+        s.add_argument("--workflow", required=True)
+        s.add_argument("--question", required=True)
+        s.add_argument("--repo")
+    sp.add_parser("status")
+    try:
+        a = ap.parse_args(argv)
+    except SystemExit as e:
+        return 6 if e.code else 0
+    try:
+        return {"leader": cmd_leader, "ask": cmd_ask, "request": cmd_request, "status": cmd_status}[a.cmd](a)
+    except KeyboardInterrupt:
+        return 6
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""tf-walk: a walkthrough for a person, one step per call. Python 3.9+, stdlib only.
+
+A step reaches the person as:
+  [Step X/N]
+  Action: what to do
+  Check: how they know it worked
+  Reply: what to tell us ("done", or what went wrong)
+Steps with "machine": true are never sent (a machine does them); X/N counts only the steps a person sees.
+
+CLI:
+  tf-walk start <steps.json>   steps.json = a list of {action, check, reply, machine?} (or {"steps": [...]}); prints step 1
+  tf-walk done                 prints the next step, or says all is done
+  tf-walk error "<text>"       the person reports a problem: the steps still to do (this one and later) are rewritten
+                               (haiku through tf-voice, rules fallback); earlier steps stay as they were; prints the new current step
+  tf-walk show                 prints the current step again
+Every text goes through tf-voice. State: $TF_STATE/walk/current.json. rc: 0 ok, 6 usage or no walkthrough.
+Test seam: TF_VOICE_CLAUDE (see tf-voice).
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import secrets
+import sys
+
+sys.dont_write_bytecode = True
+
+MAX_STEPS = 20
+FIELD_MAX = 400
+
+
+def here():
+    return os.path.dirname(os.path.realpath(__file__))
+
+
+def load_voice():
+    loader = importlib.machinery.SourceFileLoader("tf_voice_w", os.path.join(here(), "tf-voice"))
+    spec = importlib.util.spec_from_loader("tf_voice_w", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+V = load_voice()
+
+
+def state_path():
+    return os.path.join(V.state_dir(), "walk", "current.json")
+
+
+def load_state():
+    try:
+        with open(state_path(), encoding="utf-8") as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(st, dict) or not isinstance(st.get("steps"), list) or not isinstance(st.get("idx"), int):
+        return None
+    return st
+
+
+def save_state(st):
+    p = state_path()
+    os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
+    tmp = "%s.%d.tmp" % (p, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False)
+    os.replace(tmp, p)
+
+
+def clean_field(v):
+    if not isinstance(v, str):
+        return None
+    return V.mask(v).strip()[:FIELD_MAX]
+
+
+def parse_steps(obj):
+    """-> list of human steps {action, check, reply} or None. Machine steps are dropped here and never stored."""
+    if isinstance(obj, dict):
+        obj = obj.get("steps")
+    if not isinstance(obj, list) or not obj or len(obj) > MAX_STEPS:
+        return None
+    out = []
+    for s in obj:
+        if not isinstance(s, dict):
+            return None
+        if s.get("machine") is True:
+            continue
+        act = clean_field(s.get("action"))
+        chk = clean_field(s.get("check", "")) if s.get("check", "") != "" else ""
+        rep = clean_field(s.get("reply", "")) if s.get("reply", "") != "" else ""
+        if not act or chk is None or rep is None:
+            return None
+        out.append({"action": act, "check": chk, "reply": rep or 'Reply "done" when it works, or tell us what you see.'})
+    return out
+
+
+def render(st):
+    i = st["idx"]
+    s = st["steps"][i]
+    text = "[Step %d/%d]\nAction: %s\nCheck: %s\nReply: %s" % (i + 1, len(st["steps"]), s["action"],
+                                                                s["check"] or "Nothing to check.", s["reply"])
+    return V.voice(text, kind="step")
+
+
+def show(st):
+    if st["idx"] >= len(st["steps"]):
+        print("All steps are done. Nothing needed from you.")
+    else:
+        print(render(st))
+
+
+def rules_rewrite(steps, err):
+    """Fallback when the model is unavailable: keep the steps, lead the first one with the problem in plain words."""
+    out = [dict(s) for s in steps]
+    note = "That did not work (%s). Try this step again." % (err or "a problem was reported")
+    out[0]["action"] = (note + " " + out[0]["action"])[:FIELD_MAX]
+    return out
+
+
+def model_rewrite(steps, err):
+    nonce = secrets.token_hex(6)
+    prompt = ("TF-WALK-REWRITE\nA person hit a problem while following a walkthrough. Rewrite the steps still to do so they "
+              "fit what went wrong. Plain words, no jargon, ids, hashes or paths. Keep the same number of steps. "
+              "Reply with a JSON list of objects with keys action, check, reply, and nothing else.\n"
+              "<<DATA %s\nPROBLEM: %s\nSTEPS: %s\nDATA %s>>\n") % (nonce, err, json.dumps(steps, ensure_ascii=False), nonce)
+    out = V.ask(prompt, "haiku")
+    if out is None:
+        return None
+    a, b = out.find("["), out.rfind("]")
+    if a < 0 or b < a:
+        return None
+    try:
+        obj = json.loads(out[a:b + 1])
+    except ValueError:
+        return None
+    if not isinstance(obj, list) or len(obj) != len(steps):
+        return None
+    new = []
+    for s in obj:
+        if not isinstance(s, dict):
+            return None
+        act = clean_field(s.get("action"))
+        chk = clean_field(s.get("check", ""))
+        rep = clean_field(s.get("reply", ""))
+        if not act or chk is None or rep is None:
+            return None
+        new.append({"action": act, "check": chk, "reply": rep})
+    return new
+
+
+def main(argv):
+    if not argv:
+        print(__doc__.split("CLI:")[0].strip().splitlines()[0], file=sys.stderr)
+        return 6
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "start":
+        if len(rest) != 1:
+            print("usage: tf-walk start <steps.json>", file=sys.stderr)
+            return 6
+        try:
+            with open(rest[0], encoding="utf-8") as f:
+                steps = parse_steps(json.load(f))
+        except (OSError, ValueError):
+            steps = None
+        if steps is None:
+            print("steps file is not valid", file=sys.stderr)
+            return 6
+        st = {"steps": steps, "idx": 0}
+        save_state(st)
+        show(st)
+        return 0
+    st = load_state()
+    if st is None:
+        print("no walkthrough running", file=sys.stderr)
+        return 6
+    if cmd == "show" and not rest:
+        show(st)
+        return 0
+    if cmd == "done" and not rest:
+        st["idx"] = min(st["idx"] + 1, len(st["steps"]))
+        save_state(st)
+        show(st)
+        return 0
+    if cmd == "error" and len(rest) == 1:
+        if st["idx"] >= len(st["steps"]):
+            print("All steps are done. Nothing needed from you.")
+            return 0
+        err = V.strip_raw(V.mask(rest[0]))[:200] or "a problem was reported"
+        remaining = st["steps"][st["idx"]:]
+        new = model_rewrite(remaining, err)
+        how = "model"
+        if new is None:
+            new = rules_rewrite(remaining, err)
+            how = "rules"
+        st["steps"] = st["steps"][:st["idx"]] + new
+        save_state(st)
+        V.log("walk-error-" + how)
+        show(st)
+        return 0
+    print("usage: tf-walk start <steps.json> | done | error \"<text>\" | show", file=sys.stderr)
+    return 6
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

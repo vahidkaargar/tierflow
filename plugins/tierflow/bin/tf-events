@@ -303,6 +303,55 @@ def _short(s, n=80):
     return s if len(s) <= n else s[:n - 1] + "…"
 
 
+def _sibling(path, name):
+    """Load a tool next to this file (or the hooks folder) by path; None when absent or broken."""
+    if not os.path.isfile(path):
+        return None
+    try:
+        import importlib.machinery
+        import importlib.util
+        ld = importlib.machinery.SourceFileLoader(name, path)
+        sp = importlib.util.spec_from_loader(name, ld)
+        m = importlib.util.module_from_spec(sp)
+        ld.exec_module(m)
+        return m
+    except BaseException:  # noqa: BLE001  a broken sibling never breaks the status line
+        return None
+
+
+def _decision_needs(now):
+    """tf-decisions.needs(): switch, ladder-stop and open-decision needs, owned by tf-decisions. None when it cannot answer."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    mod = _sibling(os.path.join(here, "tf-decisions"), "tf_decisions_ev")
+    if mod is None or not hasattr(mod, "needs"):
+        return None
+    try:
+        out = mod.needs(now)
+    except BaseException:  # noqa: BLE001
+        return None
+    return [n for n in out if isinstance(n, dict) and n.get("text")] if isinstance(out, list) else None
+
+
+def _switch_problem():
+    """The switch state's own problem text (damaged ledger or state.json), else None. Reads nothing when no switches exist."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    core = _sibling(os.path.join(os.path.dirname(here), "hooks", "tf_switch_core.py"), "tf_switch_core_ev")
+    locked = False
+    try:
+        locked = bool(core is not None and core.lock_root())  # lock installed: read the root state through the lock reader
+    except BaseException:  # noqa: BLE001
+        locked = False
+    if not locked and not os.path.isdir(os.path.join(state_dir(), "switches")):
+        return None
+    if core is None:
+        return "The switch check could not be loaded."
+    try:
+        prob = core.load_state().get("problem")
+    except BaseException:  # noqa: BLE001
+        return "The switch state could not be read."
+    return str(prob)[:160] if prob else None
+
+
 def summary(now=None):
     now = time.time() if now is None else float(now)
     st = state_dir()
@@ -364,11 +413,15 @@ def summary(now=None):
         stops = sorted(os.listdir(os.path.join(st, "stop")))
     except OSError:
         stops = []
+    dec = _decision_needs(now)  # tf-decisions owns ladder stops, switch needs and open decisions
     for nm in stops:
+        if dec is not None and (_load_json(os.path.join(st, "stop", nm), {}) or {}).get("by") == "ladder":
+            continue
         why = _stop_reason(os.path.join(st, "stop", nm))
         needs.append({"text": "TierFlow is stopped%s: %s." % (" for one session" if nm != "ALL" else "", why),
                       "recommend": "Fix the cause, then resume with tf-stop --resume.",
                       "next_if": {"resume": "Workers start again.", "keep stopped": "Nothing runs."}})
+    needs.extend(dec or [])
     init = _load_json(os.path.join(st, "init.json"), {})
     if isinstance(init, dict):
         for root, v in sorted(init.items()):
@@ -385,6 +438,9 @@ def summary(now=None):
             iv = _num(hb.get("interval"), 60)
             if now - (hb.get("ts") or 0) > 3 * iv:
                 problems.append("The background watcher stopped answering.")
+    sp = _switch_problem()
+    if sp:
+        problems.append("The switches read ON because: %s." % sp.rstrip("."))
     budget = _load_json(os.path.join(st, "budget.json"), {})
     daily = _num(budget.get("daily_tokens") if isinstance(budget, dict) else None, DAILY_TOKENS)
     return {"jobs_running": len(running), "waiting": len(needs), "budget_pct": int(tokens * 100 / daily),

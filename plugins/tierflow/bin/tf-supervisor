@@ -173,6 +173,21 @@ def check():
     return 0, {"result": "restarted", "age": None if age is None else int(age), "restarts_last_hour": len(recent) + 1}
 
 
+def units_problems():
+    """After the watch check: tf-units check_all(). -> list of problem lines. A tf-units that is absent adds none; one that
+    cannot load or run adds one line. The watch result and exit code stay as they were."""
+    if not os.path.isfile(os.path.join(os.path.dirname(os.path.realpath(__file__)), "tf-units")):
+        return []
+    try:
+        mod = sibling("tf_units_sup", "tf-units")
+        if mod is None:
+            return ["tf-units could not be loaded, so unit health was not checked. Run tf-units list."]
+        _rc, res = mod.check_all()
+        return [str(x)[:200] for x in (res.get("problems") or [])]
+    except BaseException as e:  # noqa: BLE001
+        return ["tf-units failed (%s), so unit health was not checked. Run tf-units list." % type(e).__name__]
+
+
 def main():
     p = argparse.ArgumentParser(prog="tf-supervisor")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -183,6 +198,9 @@ def main():
     except SystemExit as e:
         return 6 if e.code else 0
     rc, res = check()
+    up = units_problems()
+    if up:
+        res["unit_problems"] = up
     if a.json:
         print(json.dumps(res))
     else:
@@ -190,6 +208,8 @@ def main():
                "restarted": "watch had stopped: restarted it", "restart-failed": "watch had stopped: restart failed",
                "gave-up": res.get("line", "gave up")}[res["result"]]
         print(msg)
+        for line in up:
+            print("unit problem: " + line)
     return rc
 
 

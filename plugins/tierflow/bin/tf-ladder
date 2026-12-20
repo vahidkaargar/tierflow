@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""tf-ladder: the help ladder for a looping worker. Stdlib only.
+
+Library (tf-watch-guard and tf-pulse.py load it with importlib SourceFileLoader):
+  on_loop(sid, key, line, tokens_over, now) -> "help1" | "help2" | "help3" | "help4" | "leader" | "stop"
+      Called by the guard on a loop finding. A new round starts only on a new guard key (the same key answers the
+      same as before). Round 1 -> help1, round 2 -> help2; a new key after that goes to tf-ladder-deep.on_loop (help3,
+      help4, leader, stop). Without tf-ladder-deep: "stop" (stop file + notice through tf-voice).
+      tokens_over=True stops at once (and tells tf-ladder-deep, which kills a running job). It never waits: the coach (tf-arbiter coach --sid S --round N) runs detached
+      (own session, nice 10), at most 2 at once, one per sid. When no coach can start, the rules text is used.
+  deliver(key, now=None) -> str | None
+      Ready help text (<= 600 chars) for that key, returned once; a key that belongs to tf-ladder-deep returns its hand-off
+      text (<= 1500 chars). None while the coach still runs or after delivery.
+      A coach that fails, prints nothing, or runs over 10 min is replaced by the rules text.
+
+State: $TF_STATE/help/<key>.json (one item per guard key), $TF_STATE/help/sid/<sid>.json (round counter).
+Usage:
+  tf-ladder on-loop --sid S --key K [--line L] [--over] [--now T]   print help1 | help2 | stop
+  tf-ladder deliver KEY                                             print the help text once (nothing when none)
+Env (test seams, only with TF_TEST=1): TF_ARBITER_CMD (coach command, split like a shell line), TF_WATCH_NOW (clock).
+Exit: 0 ok, 6 usage.
+"""
+import fcntl
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import time
+
+TIMEOUT_S = 600
+MAX_COACHES = 2
+MAX_TEXT = 600
+NOTICE = "The help rounds are used up, so this job was stopped."
+RULES = {1: "bug-hunter: reproduce it alone, read the error, change one thing.",
+         2: "bug-hunter: list what you tried, pick the one thing you did not check, test only that. "
+            "If the same error comes back, stop and say so."}
+WRAP = 'o="$1"; shift; "$@" >"$o.tmp" 2>/dev/null; r=$?; mv "$o.tmp" "$o" 2>/dev/null; echo $r >"$o.rc"'
+SAFE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
+
+
+def _test():
+    return os.environ.get("TF_TEST") == "1"
+
+
+def state():
+    return os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+
+
+def clock():
+    if _test() and os.environ.get("TF_WATCH_NOW"):
+        try:
+            return float(os.environ["TF_WATCH_NOW"])
+        except ValueError:
+            pass
+    return time.time()
+
+
+def safe_id(s):
+    s = str(s) if s is not None else ""
+    if SAFE.match(s) and s not in (".", ".."):
+        return s
+    return "h" + hashlib.sha256(s.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def helpdir():
+    return os.path.join(state(), "help")
+
+
+def _load(path):
+    try:
+        with open(path) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save(path, d):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(tmp, "w") as f:
+        json.dump(d, f)
+    os.replace(tmp, path)
+
+
+class Lock:
+    def __init__(self, path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        self.fd = os.open(path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+
+    def __enter__(self):
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *a):
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+        finally:
+            os.close(self.fd)
+
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+
+def _mod(fname, tag):
+    try:
+        ld = importlib.machinery.SourceFileLoader(tag, os.path.join(HERE, fname))
+        m = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld))
+        ld.exec_module(m)
+        return m
+    except Exception:  # noqa: BLE001  a missing helper never breaks the ladder
+        return None
+
+
+def notice(text):
+    """Owner-facing words go through tf-voice; on any failure the plain text is used."""
+    V = _mod("tf-voice", "tf_voice_ladder")
+    if V is not None:
+        try:
+            return str(V.voice(text))
+        except Exception:  # noqa: BLE001
+            pass
+    return text
+
+
+def key_path(key):
+    return os.path.join(helpdir(), safe_id(key) + ".json")
+
+
+def sid_path(sid):
+    return os.path.join(helpdir(), "sid", safe_id(sid) + ".json")
+
+
+def _kill(pid):
+    try:
+        os.killpg(int(pid), signal.SIGKILL)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def harvest(path, now):
+    """Move a running item to ready when its coach is done, failed, or over time. Caller holds the key lock."""
+    d = _load(path)
+    if d.get("status") != "running":
+        return d
+    out = d.get("out", "")
+    text = None
+    if out and os.path.exists(out + ".rc"):
+        try:
+            rc = int(open(out + ".rc").read().strip())
+            body = open(out).read().strip() if rc == 0 else ""
+        except (OSError, ValueError):
+            body = ""
+        text = body[:MAX_TEXT] if body else None
+        d["by"] = "coach" if text else "rules"
+    elif now - float(d.get("started", now)) > TIMEOUT_S:
+        _kill(d.get("pid"))
+        d["by"] = "rules"
+    else:
+        return d
+    d["text"] = text or RULES.get(int(d.get("round", 1)), RULES[2])
+    d["status"] = "ready"
+    _save(path, d)
+    return d
+
+
+def _items(now, skip=None):
+    """Yield every key item after a harvest pass. Each is read under its own key lock."""
+    try:
+        names = sorted(os.listdir(helpdir()))
+    except OSError:
+        return
+    for nm in names:
+        if nm.endswith(".json"):
+            p = os.path.join(helpdir(), nm)
+            if p == skip:
+                d = _load(p)
+            else:
+                with Lock(p[:-5]):
+                    d = harvest(p, now)
+            yield d
+
+
+def _busy(sid, now, skip):
+    total = 0
+    mine = False
+    for d in _items(now, skip):
+        if d.get("status") == "running":
+            total += 1
+            mine = mine or d.get("sid") == sid
+    return total, mine
+
+
+def _seam(name):
+    """tf_gate.seam(name): test mode only (TF_TEST + marker + throwaway state). tf_gate missing = seams off."""
+    try:
+        here = os.path.dirname(os.path.realpath(__file__))
+        for p in (os.path.join(here, "tf_gate.py"), os.path.join(here, "..", "bin", "tf_gate.py")):
+            if os.path.isfile(p):
+                ld = importlib.machinery.SourceFileLoader("tf_gate_seam", p)
+                m = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld))
+                ld.exec_module(m)
+                return m.seam(name)
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def coach_cmd(sid, rnd):
+    if _seam("TF_ARBITER_CMD"):
+        base = shlex.split(_seam("TF_ARBITER_CMD"))
+    else:
+        base = [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tf-arbiter")]
+    return base + ["coach", "--sid", sid, "--round", str(rnd)]
+
+
+def spawn(sid, rnd, kid):
+    out = os.path.join(helpdir(), kid + ".out")
+    for ext in ("", ".rc", ".tmp"):
+        try:
+            os.unlink(out + ext)
+        except OSError:
+            pass
+    try:
+        p = subprocess.Popen(["sh", "-c", WRAP, "sh", out] + coach_cmd(sid, rnd), stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                             preexec_fn=lambda: os.nice(10))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None, out
+    return p.pid, out
+
+
+def file_id(sid):
+    """Stop-file name: tf-events safe_id, the one the guard, pulse and tf-events read. Never a private copy of the rule."""
+    try:
+        here = os.path.dirname(os.path.realpath(__file__))
+        ld = importlib.machinery.SourceFileLoader("tf_events_ladder", os.path.join(here, "tf-events"))
+        m = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld))
+        ld.exec_module(m)
+        return m.safe_id(sid)
+    except Exception:  # noqa: BLE001
+        return safe_id(sid)
+
+
+def write_stop(sid, reason, now):
+    p = os.path.join(state(), "stop", file_id(sid))
+    if not os.path.exists(p):
+        try:
+            _save(p, {"ts": now, "reason": reason, "by": "ladder"})
+        except OSError:
+            pass
+
+
+def on_loop(sid, key, line, tokens_over, now):
+    now = float(now)
+    sid = str(sid)
+    sp = sid_path(sid)
+    with Lock(sp):
+        s = _load(sp)
+        seen = s.setdefault("keys", {})
+        if tokens_over:
+            write_stop(sid, "%s Token budget used up: stopped at once." % (line or "loop"), now)
+            D = _mod("tf-ladder-deep", "tf_ladder_deep_l")
+            if D is not None:
+                try:
+                    D.on_loop(sid, key, line, True, now)
+                except Exception:  # noqa: BLE001
+                    pass
+            return "stop"
+        if key in seen:
+            return seen[key]
+        rnd = int(s.get("round", 0)) + 1
+        s["round"] = rnd
+        if rnd >= 3:
+            D = _mod("tf-ladder-deep", "tf_ladder_deep_l")
+            res = None
+            if D is not None:
+                try:
+                    res = D.on_loop(sid, key, line, False, now)
+                except Exception:  # noqa: BLE001
+                    res = None
+            if res not in ("help3", "help4", "leader", "stop"):
+                res = "stop"
+                write_stop(sid, "%s %s" % (line or "loop", notice(NOTICE)), now)
+            seen[key] = res
+            s["round"] = rnd
+            _save(sp, s)
+            return res
+        res = "help%d" % rnd
+        seen[key] = res
+        kp = key_path(key)
+        item = {"sid": sid, "key": str(key), "round": rnd, "line": str(line or "")[:200], "started": now,
+                "status": "running", "pid": None, "out": "", "text": None, "delivered": False}
+        # the cap check and the spawn share one global lock, so two sids cannot both take the last slot
+        with Lock(os.path.join(helpdir(), "global")):
+            total, mine = _busy(sid, now, None)
+            if total >= MAX_COACHES or mine:
+                item.update(status="ready", text=RULES[rnd], by="rules")
+            else:
+                pid, out = spawn(sid, rnd, safe_id(key))
+                if pid is None:
+                    item.update(status="ready", text=RULES[rnd], by="rules")
+                else:
+                    item.update(pid=pid, out=out)
+            with Lock(kp[:-5]):
+                _save(kp, item)
+        _save(sp, s)
+        return res
+
+
+def deliver(key, now=None):
+    now = clock() if now is None else float(now)
+    kp = key_path(key)
+    with Lock(kp[:-5]):
+        d = harvest(kp, now)
+        if not d:
+            D = _mod("tf-ladder-deep", "tf_ladder_deep_l")      # no coach item for this key: it may belong to the deep rounds
+            if D is not None:
+                try:
+                    return D.deliver(key, now)
+                except Exception:  # noqa: BLE001
+                    return None
+            return None
+        if d.get("status") != "ready" or d.get("delivered") or not d.get("text"):
+            return None
+        d["delivered"] = True
+        _save(kp, d)
+        return str(d["text"])[:MAX_TEXT]
+
+
+def main(argv):
+    if len(argv) == 2 and argv[0] == "deliver":
+        t = deliver(argv[1])
+        if t:
+            print(t)
+        return 0
+    if argv and argv[0] == "on-loop":
+        o = {"--sid": None, "--key": None, "--line": "", "--now": None}
+        over = False
+        i = 1
+        while i < len(argv):
+            if argv[i] == "--over":
+                over = True
+            elif argv[i] in o and i + 1 < len(argv):
+                o[argv[i]] = argv[i + 1]
+                i += 1
+            else:
+                break
+            i += 1
+        else:
+            if o["--sid"] and o["--key"]:
+                try:
+                    now = float(o["--now"]) if o["--now"] else clock()
+                except ValueError:
+                    print("usage: bad --now", file=sys.stderr)
+                    return 6
+                print(on_loop(o["--sid"], o["--key"], o["--line"], over, now))
+                return 0
+    print("usage: tf-ladder on-loop --sid S --key K [--line L] [--over] [--now T] | tf-ladder deliver KEY", file=sys.stderr)
+    return 6
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

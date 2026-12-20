@@ -22,7 +22,7 @@ chmod +x "$FB/claude" "$FB/curl"
 
 # fake kit: stub commands, the real tf-setup and perms template, a hooks.json with both entry points
 K="$VW/kit"; KB="$K/plugins/tierflow/bin"; mkdir -p "$KB" "$K/plugins/tierflow/hooks" "$K/.claude-plugin"
-for c in tf-route tf-mission tf-launch tf-cloud tf-bridge tf-coord tf-budget tf-metrics tf-tune tf-doctor tf-jade tf-watch tf-watch-triage tf-watch-advise tf tf-stop tf-events tf-watch-guard tf-watch-flake tf-supervisor; do
+for c in tf-route tf-mission tf-launch tf-cloud tf-bridge tf-coord tf-budget tf-metrics tf-tune tf-doctor tf-jade tf-watch tf-watch-triage tf-watch-advise tf tf-stop tf-events tf-watch-guard tf-watch-flake tf-supervisor tf-switch tf-land tf-arbiter tf-arbiter-mcp tf-ladder tf-decisions tf-registry tf-shadow tf-lease tf-undo tf-voice tf-walk tf-units tf-fleet tf-collect tf-page tf-health tf-envelope tf-wallet tf-fable tf-accept tf-inventory tf-classify tf-takeover tf-improve tf-iface; do
   printf '#!/bin/sh\nexit 0\n' > "$KB/$c"
 done
 printf '#!/bin/sh\necho "$@ state=$TF_STATE" >> "$SLOG"\nexit 0\n' > "$KB/tf-watch-svc"
@@ -98,6 +98,9 @@ has "$(cat "$CLOG")" "plugin install tierflow@tierflow-kit" "plugin install call
 eq "$(printf '%s\n' "$out" | tail -n 1)" 'bash ~/.claude/tierflow/apply-perms.sh' "last line is exactly the owner command"
 eq "$(printf '%s\n' "$out" | grep -c '^bash ')" "1" "exactly one owner command line"
 has "$(cat "$SLOG")" "install --yes state=$H/.claude/tierflow" "service installed by default off battery"
+[ -f "$H/.claude/tierflow/.tf-real" ] && ok || { echo "FAIL: install did not write .tf-real"; exit 1; }
+eq "$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["role"])' "$H/.claude/tierflow/machine.json")" "worker" "machine.json role off battery"
+has "$(ls "$H/.local/bin")" "tf-switch" "new commands are linked"
 # hooks stay by default
 has "$(cat "$H/.local/share/tierflow/plugins/tierflow/hooks/hooks.json")" "tf-pulse.py" "hooks.json copied"
 # idempotent re-run
@@ -126,9 +129,13 @@ eq "$rc" "0" "no-hooks all-legacy rc"
 H="$(NH)"; : > "$SLOG"; VI_ENV=(TF_BATTERY=yes)
 out="$(INST "$K/install.sh" "$H" --yes)"
 eq "$(cat "$SLOG")" "" "battery: no service"
+eq "$(python3 -I -c 'import json,sys;print("services" in json.load(open(sys.argv[1])))' "$H/.claude/tierflow/machine.json")" "False" "no services key without --services"
+eq "$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["role"])' "$H/.claude/tierflow/machine.json")" "laptop" "machine.json role on battery"
 has "$out" "--services" "battery: opt-in hint"
 H="$(NH)"; : > "$SLOG"; out="$(INST "$K/install.sh" "$H" --yes --services)"
 has "$(cat "$SLOG")" "install --yes" "--services forces on"
+eq "$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1])).get("services"))' "$H/.claude/tierflow/machine.json")" "True" "--services writes services:true to machine.json"
+eq "$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["role"])' "$H/.claude/tierflow/machine.json")" "laptop" "--services keeps the laptop role"
 H="$(NH)"; : > "$SLOG"; VI_ENV=(TF_BATTERY=no); out="$(INST "$K/install.sh" "$H" --yes --no-services)"
 eq "$(cat "$SLOG")" "" "--no-services skips"
 
@@ -175,11 +182,15 @@ chk(){ python3 -I -c "import json,sys;d=json.load(open(sys.argv[1]));$2" "$1"; }
 eq "$(chk "$H2/.claude/settings.json" 'print(d["statusLine"]["type"], d["statusLine"]["command"])')" "command tierflow status --line" "statusLine added when absent"
 eq "$(chk "$H2/.claude/settings.json" 'print("Bash(ls)" in d["permissions"]["allow"] and "Bash(tf status:*)" in d["permissions"]["allow"])')" "True" "allow rules merged, old kept"
 eq "$(chk "$H2/.claude/settings.json" 'print(d["model"])')" "x" "other settings kept"
-eq "$(cat "$H2/.claude/settings.json.bak-tierflow-perms")" "$orig" "backup is the original"
+eq "$(cat "$(ls -1 "$H2"/.claude/settings.json.bak-tierflow-perms-* | sort | tail -n 1)")" "$orig" "backup is the original"
+case "$pr" in *"tf-lease once"*) echo "FAIL: perms allow tf-lease once (runs any command)"; exit 1;; *) ok;; esac
+case "$pr" in *"tf-lease claim"*) ok;; *) echo "FAIL: tf-lease claim should stay allowed"; exit 1;; esac
 out="$(env -i HOME="$H2" PATH="$SYSPATH" TF_STATE="$H/.claude/tierflow" bash "$AP" 2>&1)"
 has "$out" "nothing to add" "second run adds nothing"
+sleep 1
+eq "$(ls -1 "$H2"/.claude/settings.json.bak-tierflow-perms-* | wc -l | tr -d ' ')" "2" "every apply makes a new timestamped backup"
 env -i HOME="$H2" PATH="$SYSPATH" TF_STATE="$H/.claude/tierflow" bash "$AP" --restore >/dev/null 2>&1
-eq "$(cat "$H2/.claude/settings.json")" "$orig" "--restore returns the original"
+eq "$(cat "$H2/.claude/settings.json")" "$(cat "$(ls -1 "$H2"/.claude/settings.json.bak-tierflow-perms-* | sort | tail -n 1)")" "--restore uses the newest backup"
 H3="$(NH)"; mkdir -p "$H3/.claude"; printf '%s' '{"statusLine":{"type":"command","command":"my-line"}}' > "$H3/.claude/settings.json"
 env -i HOME="$H3" PATH="$SYSPATH" TF_STATE="$H/.claude/tierflow" bash "$AP" >/dev/null 2>&1
 eq "$(chk "$H3/.claude/settings.json" 'print(d["statusLine"]["command"])')" "my-line" "existing statusLine kept"

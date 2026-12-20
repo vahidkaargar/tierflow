@@ -322,6 +322,38 @@ def write_stop(sid, reason, ts):
     return True
 
 
+def load_ladder():
+    """tf-ladder next to this file, or None (then a loop writes the stop file itself, as in 1.10)."""
+    p = os.path.join(os.path.dirname(os.path.realpath(__file__)), "tf-ladder")
+    if not os.path.isfile(p):
+        return None
+    try:
+        loader = importlib.machinery.SourceFileLoader("tf_ladder_guard", p)
+        spec = importlib.util.spec_from_loader("tf_ladder_guard", loader)
+        m = importlib.util.module_from_spec(spec)
+        loader.exec_module(m)
+        return m if hasattr(m, "on_loop") else None
+    except BaseException:  # noqa: BLE001
+        return None
+
+
+def loop_response(ladder, f, now_):
+    """A loop finding goes to the help ladder; the ladder writes the stop file when its rounds are used up (or the tokens
+    are over). Returns the finding line. With no ladder, or if it fails, the loop stops as before."""
+    line = f["line"]
+    if ladder is not None:
+        try:
+            res = ladder.on_loop(f["sid"], f["key"], line.replace(" It was stopped. Look at it before it continues.", ""),
+                                 f["key"] == "tokens", now_)
+            if res in ("help1", "help2", "help3", "help4"):
+                return line.replace("It was stopped. Look at it before it continues.", "Help round %s started." % res[-1])
+            return line
+        except BaseException:  # noqa: BLE001  fall back to the 1.10 stop
+            pass
+    write_stop(f["sid"], line, now_)
+    return line
+
+
 def heartbeats():
     d = os.path.join(state(), "heartbeats")
     try:
@@ -356,13 +388,14 @@ def step(core, now_):
     seen_p = os.path.join(state(), "guard", "state.json")
     seen = load_json(seen_p, {})
     new = []
+    ladder = load_ladder()
     for f in scan(now_, c):
         mark = seen.setdefault(f["sid"], {})
         if mark.get(f["rule"]) == f["key"]:
             continue
         mark[f["rule"]] = f["key"]
         if f["rule"] == "loop":
-            write_stop(f["sid"], f["line"], now_)
+            f["line"] = loop_response(ladder, f, now_)
         core.append_finding("guard", f["sid"], f["pattern"], f["sev"], f["line"], now_)
         emit(now_, f["sid"], f["project"], f["pattern"], f["sev"])
         new.append(f)

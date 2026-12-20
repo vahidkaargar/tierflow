@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+"""tf-switch: read and change the seven hard-stop switches. Python 3.9+, stdlib only.
+
+Usage:
+  tf-switch show [--json]             the seven switches, the preset, the spend cap, problems
+  tf-switch log [--json]              every change, oldest first (the hash-chained ledger)
+  tf-switch pending [--json]          calls the hook stopped, waiting for an owner answer
+  tf-switch <name> on|off             change one switch (owner only)
+  tf-switch preset careful|normal|autopilot   set all switches by preset (owner only)
+  tf-switch allow-once <pending-id>   one permit for one exact call, 1 hour, single use (owner only)
+  tf-switch cap spend <n>             set the spend cap (owner only; spend itself can only be on)
+  tf-switch check-owner               say whether this terminal counts as the owner, and why not
+  tf-switch repair                    owner only: rebuild a damaged state (chain intact) or restart the ledger (chain broken)
+  tf-switch passphrase set|clear|status   owner only: optional owner passphrase (scrypt hash; asked by every owner gate)
+
+Switches: merge-main, merge-integration, deploy, delete, force-push, wipe-logs, spend.
+Presets: careful = all on, normal = all on, autopilot = merge-integration off. A preset writes one ledger line per
+switch that really changes, and preset.json for `tierflow init`.
+
+Owner rules: a changing command needs stdin and stdout on a real terminal, no CLAUDECODE in the environment, no
+ancestor process named claude, and the owner typing the word shown. An agent cannot do that. Show, log and pending
+are open to agents. The floor (money, production data deletes, secrets, TierFlow's own rules and audit trail) is not a
+switch and can never be switched off. `spend off` is refused: spend has no safe off yet.
+Exit codes: 0 ok, 6 refused or bad usage. Env: TF_STATE. Test seams (read only through tf_gate.seam(), so only with TF_TEST=1,
+a marker file in a throwaway state and no .tf-real): TF_SWITCH_PROC (ancestor names), TF_OWNER_NONCE (fixed one-time code).
+The ledger, state and hash helpers come from hooks/tf-switch.py (not copied).
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True
+PRESETS = {
+    "careful": {},
+    "normal": {},
+    "autopilot": {"merge-integration": "off"},
+}
+FLOOR_WORDS = ("floor", "money", "payments", "secrets", "secret", "audit", "trail", "events", "ledger", "prod-data", "rules")
+PERMIT_TTL = 3600
+ID_RE = re.compile(r"^[0-9a-f]{12}$")
+
+
+def load_hook():
+    here = os.path.dirname(os.path.abspath(__file__))
+    p = os.path.normpath(os.path.join(here, "..", "hooks", "tf-switch.py"))
+    ld = importlib.machinery.SourceFileLoader("tf_switch_cli", p)
+    sp = importlib.util.spec_from_loader("tf_switch_cli", ld)
+    m = importlib.util.module_from_spec(sp)
+    ld.exec_module(m)
+    return m
+
+
+SUDO_BIN = "/usr/bin/sudo"  # absolute: a user-owned dir earlier on PATH cannot plant a fake sudo (Linux and macOS both ship /usr/bin/sudo)
+NOT_LOCKED = "(not locked: advisory only. For the real lock the owner runs: sudo bash lock/install-lock.sh --dry-run, then --apply)"
+
+
+def say(msg, rc=0, err=False):
+    print(msg, file=sys.stderr if err else sys.stdout)
+    return rc
+
+
+def lockctl_cmd(h):
+    """-> argv prefix that runs the root writer. Real: `sudo <libexec>/tf-lockctl`. Test mode (a valid TF_LOCK_ROOT): TF_LOCKCTL
+    (a stand-in program, no sudo)."""
+    t = os.environ.get("TF_LOCKCTL")
+    if t and os.environ.get("TF_LOCK_ROOT") and h.lock_root():
+        return [t]
+    return [SUDO_BIN, os.path.join(h.LOCK_LIBEXEC, "tf-lockctl")]
+
+
+def lock_do(h, verb, args, what):
+    """Owner verb with the lock installed: `sudo -k` (forget any cached ticket), then `sudo tf-lockctl <verb> ...`. The root
+    writer asks the password, shows the change on the terminal and wants the word typed. Its exit code is ours."""
+    cmd = lockctl_cmd(h)
+    try:
+        if cmd[0] == SUDO_BIN:
+            subprocess.call([SUDO_BIN, "-k"])
+        rc = subprocess.call(cmd + [verb] + list(args))
+    except OSError as e:
+        return refuse("Could not run the lock writer (%s)." % type(e).__name__)
+    if rc != 0:
+        return say("The lock writer refused or failed (exit %d). Nothing changed." % rc, 6, True)
+    log_event(verb, what)
+    return say("Done: %s (changed by the lock writer; check with: tf-switch show)." % what)
+
+
+def refuse(msg):
+    return say(msg + " Nothing changed.", 6, True)
+
+
+# --------------------------------------------------------------------------------------------- owner
+def load_gate():
+    here = os.path.dirname(os.path.abspath(__file__))
+    ld = importlib.machinery.SourceFileLoader("tf_gate_sw", os.path.join(here, "tf_gate.py"))
+    sp = importlib.util.spec_from_loader("tf_gate_sw", ld)
+    m = importlib.util.module_from_spec(sp)
+    ld.exec_module(m)
+    return m
+
+
+try:
+    GATE = load_gate()
+except BaseException:  # noqa: BLE001  no gate, no owner action
+    GATE = None
+
+
+def owner_problem():
+    """-> None when this terminal may change switches, else the plain reason."""
+    if GATE is None:
+        return "the owner gate (tf_gate.py) did not load."
+    return GATE.environment_problem("TF_SWITCH_PROC")
+
+
+def confirm(word, what):
+    """The one owner gate (tf_gate.owner_ok): terminal checks, then the owner passphrase or a one-time code. `word` is kept
+    for callers; the typed proof is the code shown or the passphrase."""
+    if GATE is None:
+        return "The owner gate (tf_gate.py) did not load. Nothing changed."
+    return GATE.owner_ok("tf-switch " + what, what, "TF_SWITCH_PROC")
+
+
+# --------------------------------------------------------------------------------------------- reads
+def read_preset(h):
+    try:
+        with open(os.path.join(h.lock_root() or h.state_dir(), "preset.json"), encoding="utf-8") as f:
+            v = json.load(f).get("preset")
+        return v if v in PRESETS else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def pending_dirs(h):
+    """Pending items are written by the hook into the user state; with the lock installed also look in the lock root."""
+    ds = [os.path.join(h.sw_dir(), "pending")]
+    if h.lock_root():
+        ds.append(os.path.join(h.lock_root(), "pending"))
+    return ds
+
+
+def read_pending(h):
+    out, seen = [], set()
+    for d in pending_dirs(h):
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for nm in names:
+            if not nm.endswith(".json") or not ID_RE.match(nm[:-5]) or nm in seen:
+                continue
+            try:
+                with open(os.path.join(d, nm), encoding="utf-8") as f:
+                    rec = json.load(f)
+            except (OSError, ValueError):
+                continue
+            if isinstance(rec, dict):
+                seen.add(nm)
+                rec["permitted"] = h.permit_ok(rec)
+                out.append(rec)
+    return out
+
+
+def cmd_show(h, as_json):
+    st = h.load_state()
+    info = {"switches": st["switches"], "locked": h.lock_installed(), "preset": read_preset(h), "spend_cap": st.get("spend_cap", 0), "seq": st.get("seq", 0),
+            "by": st.get("by", ""), "problem": st.get("problem")}
+    if as_json:
+        print(json.dumps(info, sort_keys=True))
+        return 0
+    for k in h.SW:
+        print("%-18s %s" % (k, st["switches"][k]))
+    print("lock: %s" % ("installed (state read from the root-owned copy)" if h.lock_installed() else "NOT LOCKED (advisory only; owner: sudo bash lock/install-lock.sh --dry-run)"))
+    print("preset: %s" % (info["preset"] or "none"))
+    print("spend cap: %s (spend stays on in 1.11)" % info["spend_cap"])
+    if info["problem"]:
+        print("PROBLEM: %s. Every switch reads ON until the owner fixes it." % info["problem"])
+    return 0
+
+
+def cmd_log(h, as_json):
+    recs, prob = h.read_ledger()
+    if as_json:
+        print(json.dumps({"records": recs, "problem": prob}, sort_keys=True))
+        return 0
+    for r in recs:
+        print("%s #%s %s %s -> %s by %s" % (time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(r.get("ts", 0))), r.get("seq"),
+                                           r.get("switch"), r.get("from"), r.get("to"), r.get("by")))
+    if not recs:
+        print("No changes yet.")
+    if prob:
+        print("PROBLEM: %s" % prob)
+    return 0
+
+
+def cmd_pending(h, as_json):
+    items = read_pending(h)
+    if as_json:
+        print(json.dumps(items, sort_keys=True))
+        return 0
+    if not items:
+        print("Nothing is waiting.")
+    for it in items:
+        print("%s  %s  %s %s  %s" % (it.get("id"), it.get("switch"), it.get("ref", ""), (it.get("sha") or "")[:12],
+                                      "PERMITTED" if it["permitted"] else "waiting"))
+        print("    %s" % it.get("why", ""))
+        print("    to allow once: tf-switch allow-once %s" % it.get("id"))
+    return 0
+
+
+# --------------------------------------------------------------------------------------------- writes
+def log_event(verdict, what, status="ok"):
+    try:
+        import importlib.util as iu
+        here = os.path.dirname(os.path.abspath(__file__))
+        ld = importlib.machinery.SourceFileLoader("tf_events_cli", os.path.join(here, "tf-events"))
+        sp = iu.spec_from_loader("tf_events_cli", ld)
+        m = iu.module_from_spec(sp)
+        ld.exec_module(m)
+        m.append({"event": "tf.switch", "session_id": None, "verdict": verdict, "status": what, "by": "owner"})
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def need_clean_state(h):
+    st = h.load_state()
+    if st.get("problem"):
+        return None, "The switch state has a problem (%s). Fix or remove the switches folder first." % st["problem"]
+    return st, None
+
+
+def cmd_set(h, name, to):
+    if name in FLOOR_WORDS or name not in h.SW:
+        if name in FLOOR_WORDS:
+            return refuse("%s is on the floor: money, production data, secrets and TierFlow's own audit trail can never be switched off." % name)
+        return refuse("Unknown switch %s. Known: %s." % (name, ", ".join(h.SW)))
+    if to not in ("on", "off"):
+        return refuse("Say on or off.")
+    if name == "spend" and to == "off":
+        return refuse("spend has no safe off yet.")
+    st, bad = need_clean_state(h)
+    if bad:
+        return refuse(bad)
+    if st["switches"][name] == to:
+        return say("%s is already %s." % (name, to))
+    if h.lock_installed():
+        return lock_do(h, "set", [name, to], "turn %s %s" % (name, to))
+    err = confirm(to, "turn %s %s" % (name, to))
+    if err:
+        return refuse(err)
+    try:
+        h.set_switch(name, to, "owner")
+    except Exception as e:  # noqa: BLE001
+        return refuse("Could not write the change (%s)." % e)
+    log_event("set", "%s %s" % (name, to))
+    return say("%s is now %s. %s" % (name, to, NOT_LOCKED))
+
+
+def cmd_preset(h, name):
+    if name not in PRESETS:
+        return refuse("Pick one of: careful, normal, autopilot.")
+    st, bad = need_clean_state(h)
+    if bad:
+        return refuse(bad)
+    want = {k: "on" for k in h.SW}
+    want.update(PRESETS[name])
+    if h.lock_installed():
+        return lock_do(h, "preset", [name], "set the preset to %s" % name)
+    err = confirm(name, "set the preset to %s" % name)
+    if err:
+        return refuse(err)
+    changed = []
+    try:
+        for k in h.SW:
+            if st["switches"][k] != want[k]:
+                h.set_switch(k, want[k], "owner")
+                changed.append(k)
+        tmp = os.path.join(h.state_dir(), ".preset.%d.tmp" % os.getpid())
+        os.makedirs(h.state_dir(), mode=0o700, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"preset": name, "ts": round(time.time(), 3)}, f)
+        os.replace(tmp, os.path.join(h.state_dir(), "preset.json"))
+    except Exception as e:  # noqa: BLE001
+        return refuse("Could not write the change (%s)." % e)
+    log_event("preset", "%s changed=%s" % (name, ",".join(changed)))
+    return say("Preset %s set. Changed: %s. %s" % (name, ", ".join(changed) if changed else "nothing, the switches already matched", NOT_LOCKED))
+
+
+def cmd_cap(h, args):
+    if len(args) != 2 or args[0] != "spend" or not re.match(r"^[0-9]{1,9}$", args[1]):
+        return refuse("Usage: tf-switch cap spend <whole number>.")
+    n = int(args[1])
+    st, bad = need_clean_state(h)
+    if bad:
+        return refuse(bad)
+    if h.lock_installed():
+        return lock_do(h, "cap", [str(n)], "set the spend cap to %d" % n)
+    err = confirm("cap", "set the spend cap to %d" % n)
+    if err:
+        return refuse(err)
+    try:
+        h.commit_change("spend-cap", str(st.get("spend_cap", 0)), str(n), "owner", lambda s: s.__setitem__("spend_cap", n))
+    except Exception as e:  # noqa: BLE001
+        return refuse("Could not write the change (%s)." % e)
+    log_event("cap", "spend cap %d" % n)
+    return say("Spend cap is %d. Spend itself stays on in 1.11. %s" % (n, NOT_LOCKED))
+
+
+def cmd_allow(h, pid):
+    if not ID_RE.match(pid or ""):
+        return refuse("Give a pending id (12 hex characters). See: tf-switch pending.")
+    it, pend_path = None, ""
+    for d in pending_dirs(h):
+        try:
+            with open(os.path.join(d, pid + ".json"), encoding="utf-8") as f:
+                it = json.load(f)
+            pend_path = os.path.join(d, pid + ".json")
+            break
+        except (OSError, ValueError):
+            continue
+    if it is None:
+        return refuse("No pending item %s." % pid)
+    if not isinstance(it, dict) or it.get("switch") not in tuple(h.SW) + tuple(h.PERMIT_ONLY) or h.item_key(it) != pid:
+        return refuse("Pending item %s is damaged." % pid)
+    if it["switch"] == "spend":
+        return refuse("spend has no safe off yet, so it cannot be allowed once.")
+    if h.unpinned(it):
+        return refuse("This item names no exact branch and commit, so a permit would fit too much.")
+    if h.lock_installed():
+        return lock_do(h, "allow-once", [pid, pend_path], "allow %s once for %s" % (it["switch"], pid))
+    err = confirm(pid, "allow %s once for %s" % (it["switch"], pid))
+    if err:
+        return refuse(err)
+    d = os.path.join(h.sw_dir(), "permits")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    rec = {k: it.get(k, "") for k in ("switch", "repo", "remote_url", "ref", "sha")}
+    rec.update({"expires": round(time.time() + PERMIT_TTL, 3), "used": False, "by": "owner", "ts": round(time.time(), 3)})
+    tmp = os.path.join(d, ".%s.%d.tmp" % (pid, os.getpid()))
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(rec, f)
+    os.replace(tmp, os.path.join(d, pid + ".json"))
+    log_event("permit", "%s %s" % (it["switch"], pid))
+    return say("Allowed once: %s for 1 hour. Run the step with: tf-land -- <command> %s" % (pid, NOT_LOCKED))
+
+
+def cmd_repair(h):
+    if h.lock_installed():
+        return lock_do(h, "repair", [], "repair the switch state")
+    err = confirm("repair", "repair the switch state (broken state turns every switch on again)")
+    if err:
+        return refuse(err)
+    try:
+        kind, detail = h.repair_state("owner")
+    except Exception as e:  # noqa: BLE001
+        return refuse("Could not repair (%s)." % type(e).__name__)
+    log_event("repair", kind)
+    return say("Repair done (%s): %s" % (kind, detail))
+
+
+def cmd_passphrase(h, args):
+    if len(args) != 1 or args[0] not in ("set", "clear", "status"):
+        return refuse("Usage: tf-switch passphrase set|clear|status.")
+    if h.lock_installed():
+        if args[0] == "status":
+            return say("owner passphrase: %s" % ("set" if os.path.exists(os.path.join(h.lock_root(), "secret", "pass")) else "unknown from here (the secret folder is root-only); the lock writer asks for it when set"))
+        return lock_do(h, "passphrase", [args[0]], "%s the owner passphrase" % args[0])
+    if GATE is None:
+        return refuse("Usage: tf-switch passphrase set|clear|status.")
+    if args[0] == "status":
+        return say("owner passphrase: %s" % ("set" if GATE.has_passphrase() else "not set (a one-time code is used)"))
+    err = confirm("passphrase", "%s the owner passphrase" % args[0])
+    if err:
+        return refuse(err)
+    if args[0] == "clear":
+        GATE.clear_passphrase()
+        return say("Owner passphrase removed. The one-time code is used again.")
+    import getpass
+    try:
+        a = getpass.getpass("New passphrase (at least 8 characters): ")
+        b = getpass.getpass("Again: ")
+    except (EOFError, KeyboardInterrupt):
+        return refuse("No passphrase typed.")
+    if a != b:
+        return refuse("The two passphrases differ.")
+    try:
+        GATE.set_passphrase(a)
+    except ValueError as e:
+        return refuse(str(e) + ".")
+    return say("Owner passphrase set. It is stored only as a salted scrypt hash.")
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        return say(__doc__.split("\n\n")[0] + "\nTry: tf-switch show", 0 if argv else 6, bool(not argv))
+    try:
+        h = load_hook()
+    except BaseException as e:  # noqa: BLE001
+        return refuse("The switch library did not load (%s)." % type(e).__name__)
+    cmd, rest = argv[0], argv[1:]
+    as_json = "--json" in rest
+    rest = [a for a in rest if a != "--json"]
+    if cmd in ("show", "log", "pending") and not rest:
+        return {"show": cmd_show, "log": cmd_log, "pending": cmd_pending}[cmd](h, as_json)
+    if cmd == "check-owner" and not rest:
+        why = owner_problem()
+        return say("owner: yes, this is a real terminal with no agent above it.") if not why else say("owner: no, " + why, 6, True)
+    if as_json:
+        return refuse("--json only works with show, log and pending.")
+    if cmd == "preset" and len(rest) == 1:
+        return cmd_preset(h, rest[0])
+    if cmd == "allow-once" and len(rest) == 1:
+        return cmd_allow(h, rest[0])
+    if cmd == "cap":
+        return cmd_cap(h, rest)
+    if cmd == "repair" and not rest:
+        return cmd_repair(h)
+    if cmd == "passphrase":
+        return cmd_passphrase(h, rest)
+    if len(rest) == 1 and cmd not in ("show", "log", "pending", "preset", "allow-once", "check-owner", "repair", "passphrase"):
+        return cmd_set(h, cmd, rest[0])
+    return refuse("Usage: tf-switch show|log|pending | <name> on|off | preset <name> | allow-once <id> | cap spend <n> | check-owner.")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(6)

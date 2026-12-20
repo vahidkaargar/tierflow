@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.demo.watch</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/sh</string><string>@HOME@/.claude/hooks/watch-tests.sh</string></array>
+  <key>WatchPaths</key><array><string>@HOME@/work</string></array>
+  <key>KeepAlive</key><true/>
+  <key>EnvironmentVariables</key>
+  <dict><key>DEMO_TOKEN</key><string>CNRY_PLIST_95e</string></dict>
+</dict>
+</plist>

@@ -1,0 +1,14 @@
+{
+  "name": "tf-wallet",
+  "version": "1.13.0",
+  "description": "Context wallet: one short file per workflow with goal, step states, last decisions, open questions and file:line pointers.",
+  "capabilities": ["wallet.build", "wallet.show", "wallet.tick"],
+  "needs": {"units": [], "secrets": []},
+  "budget": {"tokens_day": 0, "per_call": 0},
+  "health": {"kind": "cmd", "cmd": "tf-units probe-files tf-wallet", "max_age_s": 600},
+  "human_facing": false,
+  "mindsets": ["system-design"],
+  "owner_machine": "any",
+  "files": ["bin/tf-wallet"],
+  "service": null
+}

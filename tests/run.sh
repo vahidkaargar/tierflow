@@ -2,8 +2,8 @@
 # tierflow tests. No network, no claude CLI. Everything runs in a temp folder.
 # Run: /bin/bash tests/run.sh
 set -euo pipefail
-D="$(cd "$(dirname "$0")/.." && pwd)"; export TF_STATE="$(mktemp -d)"; H="$D/plugins/tierflow/hooks/tf-hook.py"; n=0
-export CLAUDE_CODE_SESSION_ID=s1 CLAUDE_PID=$$ PYTHONDONTWRITEBYTECODE=1 TF_TUNE_CMD=true  # no detached tuner during tests
+D="$(cd "$(dirname "$0")/.." && pwd)"; export TF_STATE="$(mktemp -d)"; : > "$TF_STATE/.tf-test-marker"; H="$D/plugins/tierflow/hooks/tf-hook.py"; n=0
+export CLAUDE_CODE_SESSION_ID=s1 CLAUDE_PID=$$ PYTHONDONTWRITEBYTECODE=1 TF_TUNE_CMD=true TF_TEST=1  # no detached tuner during tests; TF_TEST=1 plus the marker above opens the gated seams (TF_FAKE, TF_TUNE_CMD)
 ok(){ n=$((n+1)); }
 eq(){ [ "$1" = "$2" ] || { echo "FAIL: $3: got [$1] want [$2]"; exit 1; }; ok; }
 has(){ [ "$#" = 3 ] && [ -n "$2" ] || { echo "FAIL: has() called wrong: $*"; exit 1; }; case "$1" in *"$2"*) ok;; *) echo "FAIL: $3: [$1] lacks [$2]"; exit 1;; esac; }
@@ -286,7 +286,10 @@ for groups in json.load(open(sys.argv[1]))["hooks"].values():
         for h in g["hooks"]: print(h["command"])' "$D/plugins/tierflow/hooks/hooks.json" > "$TF_STATE/cmds"
 while IFS= read -r c; do
   rc=0; printf '' | CLAUDE_PLUGIN_ROOT=/nonexistent /bin/sh -c "$c" >/dev/null 2>&1 || rc=$?
-  eq "$rc" "0" "missing hook file is not a block"
+  case "$c" in
+    *tf-switch.py*) eq "$rc" "2" "missing tf-switch.py hook file blocks (fail closed)";;
+    *) eq "$rc" "0" "missing hook file is not a block";;
+  esac
 done < "$TF_STATE/cmds"
 
 # workers: no Opus by default, all read your rules, graph and docs tools present
@@ -814,9 +817,18 @@ unset GIT_CONFIG_GLOBAL TF_COORD_DIR TF_PROJECT TF_LOAD TF_CORES TF_AVAIL_MB TF_
 . "$D/tests/v18.sh"
 . "$D/tests/v19.sh"
 . "$D/tests/v110.sh"
+# 1.11-1.15 files read a command status with `out="$(cmd)"; eq "$?" N` (no -e); a FAIL line and exit 1 still stop the run
+set +e
+. "$D/tests/v111.sh"
+. "$D/tests/v112.sh"
+. "$D/tests/v113.sh"
+. "$D/tests/v114.sh"
+. "$D/tests/v115.sh"
+. "$D/tests/v11x.sh"
+set -e
 
-eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$D/plugins/tierflow/.claude-plugin/plugin.json")" "1.10.0" "plugin version"
-eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"][0]["version"])' "$D/.claude-plugin/marketplace.json")" "1.10.0" "marketplace version"
+eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$D/plugins/tierflow/.claude-plugin/plugin.json")" "1.15.0" "plugin version"
+eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"][0]["version"])' "$D/.claude-plugin/marketplace.json")" "1.15.0" "marketplace version"
 has "$(grep '^CMDS=' "$D/install.sh")" "tf-bridge" "installer links tf-bridge"
-for _c in tf tierflow tf-stop tf-events tf-watch-guard tf-watch-flake tf-supervisor; do has "$(grep '^CMDS=' "$D/install.sh")" " $_c" "installer links $_c"; done
+for _c in tf tierflow tf-stop tf-events tf-watch-guard tf-watch-flake tf-supervisor tf-switch tf-land tf-arbiter tf-arbiter-mcp tf-ladder tf-decisions tf-registry tf-shadow tf-lease tf-undo tf-voice tf-walk tf-units tf-fleet tf-collect tf-page tf-health tf-envelope tf-wallet tf-fable tf-accept tf-inventory tf-classify tf-takeover tf-improve tf-iface; do has "$(sed -n '/^CMDS=(/,/)$/p' "$D/install.sh")" " $_c" "installer links $_c"; done
 echo "all $n checks passed"

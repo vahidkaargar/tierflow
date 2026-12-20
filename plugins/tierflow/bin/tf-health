@@ -1,0 +1,451 @@
+#!/usr/bin/env python3
+"""tf-health: the both-down report. Python 3.9+, stdlib only. Opens no ports, uses no network.
+
+tf-watch has a supervisor that restarts it. This tool covers the case where the watcher AND the supervisor are both
+dead (the supervisor gave up), on this machine or on a collected peer, and where this tool's own timer died.
+It has its own timer, independent of the watch and supervisor timers.
+
+Usage:
+  tf-health check [--json]      read only. rc 0 ok, 12 both down (here or a collected peer), 13 own timer stale (> 2 h)
+  tf-health report [--json]     without --json: send one plain line per incident, at most one per hour per incident
+                                (to the tf-coord outbox); prints the lines sent. With --json: print the incidents, the
+                                lines and the "needs you" items, send nothing (for an external hourly routine).
+                                rc as check.
+  tf-health tick                what the timer runs: stamp "I ran", then report. rc 0 unless it could not run.
+  tf-health svc install [--yes] [--force] | uninstall [--yes] | status
+                                own timer every 15 min (systemd user timer, or a LaunchAgent on macOS). Without --yes
+                                install only shows the plan. A laptop gets no timer unless --force.
+Both down here = the watch service is installed, its heartbeat is older than 3 x its interval, and the supervisor wrote
+a "supervisor-gave-up" row in the last hour (watch/incidents.jsonl).
+A peer is judged from collected files $TF_STATE/fleet/<machine-hash>/{machine.json, watch/heartbeat, watch/incidents.jsonl}
+(machine.json: alias, may_sleep, role). A peer that may sleep and has a stale heartbeat is "asleep": never reported.
+Library: incidents(t) -> [{key, machine, line, need}], timer(t) -> dict, check(t) -> (rc, dict), report(t, send) -> dict.
+State: $TF_STATE/health/{last.json (last tick), reported.json (key -> last send), installed (timer marker)}.
+Env: TF_STATE (default ~/.claude/tierflow), TF_COORD_DIR (outbox folder; else <repo>/.tierflow when it exists, else
+$TF_STATE/health). Test seams (only with TF_TEST=1): TF_NOW (clock), TF_MACHINE_ROLE (laptop|hub|worker|cloud),
+TF_WATCH_SVC_OS, TF_WATCH_SVC_ROOT, TF_WATCH_SVC_RUN (as in tf-watch-svc: commands are recorded, nothing is run).
+Exit: 0 ok, 3 svc status: not installed, 4 service command failed, 6 usage or refused, 12 both down, 13 own timer stale.
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+HOUR = 3600
+STALE_TIMER = 2 * HOUR
+SVC_SECS = 900
+UNIT = "tf-health"
+LABEL = "com.tierflow.health"
+RC_BOTH, RC_WIRING = 12, 13
+
+
+sys.path.insert(0, HERE)
+try:
+    import tf_gate as _gate  # one gate for every test seam; missing => seams off
+except ImportError:
+    _gate = None
+
+
+def test_mode():
+    return bool(_gate and _gate.test_mode())
+
+
+def seam(name):
+    return _gate.seam(name) if _gate else None
+
+
+def state():
+    return os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+
+
+def hdir(*p):
+    return os.path.join(state(), "health", *p)
+
+
+def now():
+    if seam("TF_NOW"):
+        try:
+            return float(seam("TF_NOW"))
+        except ValueError:
+            pass
+    return time.time()
+
+
+def sibling(name, fname):
+    p = os.path.join(HERE, fname)
+    if not os.path.isfile(p):
+        return None
+    try:
+        ld = importlib.machinery.SourceFileLoader(name, p)
+        spec = importlib.util.spec_from_loader(name, ld)
+        m = importlib.util.module_from_spec(spec)
+        ld.exec_module(m)
+        return m
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def rjson(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, type(default)) else default
+    except (OSError, ValueError):
+        return default
+
+
+def rows(path):
+    out = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for ln in f:
+                try:
+                    r = json.loads(ln)
+                except ValueError:
+                    continue
+                if isinstance(r, dict):
+                    out.append(r)
+    except OSError:
+        pass
+    return out
+
+
+def num(v, default=0.0):
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else default
+
+
+def atomic_write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp%d" % os.getpid()
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+# ---- detection -----------------------------------------------------------------------------------------------
+
+def watch_down(base, t, need_installed):
+    """(down, gave_up) for a watch folder (<state>/watch or a collected copy)."""
+    if need_installed and not os.path.isfile(os.path.join(base, "installed")):
+        return False, False
+    hb = rjson(os.path.join(base, "heartbeat"), {})
+    iv = num(hb.get("interval"), 60.0)
+    iv = iv if iv > 0 else 60.0
+    ts = hb.get("ts")
+    stale = not isinstance(ts, (int, float)) or isinstance(ts, bool) or t - float(ts) > 3 * iv
+    gave = any(r.get("kind") == "supervisor-gave-up" and 0 <= t - num(r.get("ts")) < HOUR + 1
+               for r in rows(os.path.join(base, "incidents.jsonl")))
+    return stale, gave
+
+
+def line_for(machine):
+    who = "This computer's" if machine is None else "The background watcher on %s" % machine
+    if machine is None:
+        return ("%s background watcher has stopped and restarting it did not help, so nothing is watching your jobs. "
+                "Restart it by hand with tf-watch-svc install --yes." % who)
+    return ("%s has stopped and restarting it did not help, so nothing is watching jobs there. "
+            "Restart it on that machine with tf-watch-svc install --yes." % who)
+
+
+def incidents(t):
+    out = []
+    down, gave = watch_down(os.path.join(state(), "watch"), t, True)
+    if down and gave:
+        out.append({"key": "local", "machine": "this machine", "line": line_for(None)})
+    fdir = os.path.join(state(), "fleet")
+    try:
+        names = sorted(os.listdir(fdir))
+    except OSError:
+        names = []
+    for nm in names:
+        base = os.path.join(fdir, nm)
+        if not os.path.isdir(base):
+            continue
+        meta = rjson(os.path.join(base, "machine.json"), {})
+        alias = str(meta.get("alias") or nm)[:40]
+        pd, pg = watch_down(os.path.join(base, "watch"), t, False)
+        if not (pd and pg):
+            continue
+        if meta.get("may_sleep") is True:  # a machine that sleeps is asleep, not down
+            continue
+        out.append({"key": "peer:" + nm, "machine": alias, "line": line_for(alias)})
+    for i in out:
+        i["need"] = {"text": i["line"], "recommend": "Restart the watcher by hand, then run tf-health check.",
+                     "next_if": {"restart it": "Jobs are watched again.", "leave it": "Nothing watches jobs there."}}
+    return out
+
+
+def timer(t):
+    marker = hdir("installed")
+    if not os.path.isfile(marker):
+        return {"installed": False, "stale": False, "age": None}
+    last = rjson(hdir("last.json"), {}).get("ts")
+    if not isinstance(last, (int, float)) or isinstance(last, bool):
+        try:
+            last = os.path.getmtime(marker)
+        except OSError:
+            last = t
+    age = t - float(last)
+    return {"installed": True, "stale": age > STALE_TIMER, "age": int(age)}
+
+
+def check(t=None):
+    t = now() if t is None else float(t)
+    inc = incidents(t)
+    tm = timer(t)
+    if inc:
+        rc, res = RC_BOTH, "both-down"
+    elif tm["stale"]:
+        rc, res = RC_WIRING, "wiring-dead"
+    else:
+        rc, res = 0, "ok"
+    return rc, {"result": res, "rc": rc, "incidents": inc, "timer": tm}
+
+
+# ---- report --------------------------------------------------------------------------------------------------
+
+def plain(text):
+    v = sibling("tf_voice_health", "tf-voice")
+    if v is None:
+        return text
+    try:
+        return v.voice(text)
+    except Exception:  # noqa: BLE001
+        return text
+
+
+def coord_dir():
+    d = os.environ.get("TF_COORD_DIR")
+    if d:
+        return d
+    try:
+        r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=10)
+        top = r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else os.getcwd()
+    except (OSError, subprocess.SubprocessError):
+        top = os.getcwd()
+    cand = os.path.join(top, ".tierflow")
+    return cand if os.path.isdir(cand) else hdir()
+
+
+def send_line(text, t):
+    d = coord_dir()
+    os.makedirs(d, exist_ok=True)
+    fd = os.open(os.path.join(d, "outbox.md"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.write(fd, ("HEALTH %s | %s\n" % (time.strftime("%H:%M", time.localtime(t)), text)).encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+def report(t=None, send=True):
+    t = now() if t is None else float(t)
+    rc, res = check(t)
+    lines = [plain(i["line"]) for i in res["incidents"]]
+    out = {"rc": rc, "result": res["result"], "incidents": [i["key"] for i in res["incidents"]], "lines": lines,
+           "needs": [dict(i["need"], text=ln) for i, ln in zip(res["incidents"], lines)], "sent": []}
+    if res["result"] == "wiring-dead":
+        w = plain("The health timer has not run for over two hours, so a failure could go unseen. Reinstall it with tf-health svc install --yes.")
+        out["lines"].append(w)
+        out["needs"].append({"text": w, "recommend": "Reinstall the timer with tf-health svc install --yes.",
+                             "next_if": {"reinstall": "Checks run again every 15 minutes.", "leave it": "Failures may go unseen."}})
+    if not send:
+        return out
+    path = hdir("reported.json")
+    seen = rjson(path, {})
+    for i, ln in zip(res["incidents"], lines):
+        last = seen.get(i["key"])
+        if isinstance(last, (int, float)) and 0 <= t - last < HOUR:
+            continue
+        send_line(ln, t)
+        seen[i["key"]] = t
+        out["sent"].append(ln)
+    for k in [k for k, v in seen.items() if not isinstance(v, (int, float)) or t - v > 2 * HOUR]:
+        del seen[k]  # forget old rows; a returning incident reports again
+    atomic_write(path, json.dumps(seen))
+    return out
+
+
+def tick():
+    t = now()
+    try:
+        atomic_write(hdir("last.json"), json.dumps({"ts": t}))
+        report(t, True)
+    except OSError as e:
+        print("tf-health: tick failed: %s" % e, file=sys.stderr)
+        return 1
+    return 0
+
+
+# ---- service -------------------------------------------------------------------------------------------------
+
+def svcmod():
+    w = sibling("tf_watch_svc_health", "tf-watch-svc")
+    if w is None:
+        print("tf-health: tf-watch-svc is missing next to tf-health; cannot manage the timer", file=sys.stderr)
+        sys.exit(6)
+    return w
+
+
+def self_role():
+    if seam("TF_MACHINE_ROLE"):
+        return seam("TF_MACHINE_ROLE")
+    role = rjson(os.path.join(state(), "machine.json"), {}).get("role")  # written by install.sh from on_battery
+    if isinstance(role, str) and role:
+        return role
+    col = sibling("tf_collect_health", "tf-collect")
+    if col is not None:
+        try:
+            sr = col.fleet_summary().get("self_role")
+            if isinstance(sr, str) and sr:
+                return sr
+        except Exception:  # noqa: BLE001
+            pass
+    fl = rjson(os.path.join(state(), "fleet.json"), {})
+    me = fl.get("self")
+    for m in fl.get("machines") or []:
+        if isinstance(m, dict) and me and m.get("alias") == me:
+            return str(m.get("role") or "")
+    return ""
+
+
+def svc_files(w):
+    me = os.path.realpath(__file__)
+    argv_ = [sys.executable, "-I", me, "tick"]
+    r = w.root()
+    if w.platform() == "darwin":
+        import plistlib
+        log = hdir("health.log")
+        d = {"Label": LABEL, "ProgramArguments": argv_, "StartInterval": SVC_SECS, "RunAtLoad": True,
+             "StandardOutPath": log, "StandardErrorPath": log}
+        if os.environ.get("TF_STATE"):
+            d["EnvironmentVariables"] = {"TF_STATE": os.environ["TF_STATE"]}
+        return [(os.path.join(r, "Library", "LaunchAgents", LABEL + ".plist"), plistlib.dumps(d).decode())]
+    svc = ["[Unit]", "Description=tierflow health: report when the watcher and its supervisor are both down", "",
+           "[Service]", "Type=oneshot", "ExecStart=" + " ".join(w.sd_quote(a) for a in argv_)]
+    if os.environ.get("TF_STATE"):
+        svc.append("Environment=" + w.sd_quote("TF_STATE=" + os.environ["TF_STATE"]))
+    svc += ["Nice=10", "NoNewPrivileges=yes", "StandardError=journal", ""]
+    tmr = ["[Unit]", "Description=run the tierflow health check every 15 minutes", "", "[Timer]", "OnBootSec=3min",
+           "OnUnitActiveSec=15min", "", "[Install]", "WantedBy=timers.target", ""]
+    d = os.path.join(r, ".config", "systemd", "user")
+    return [(os.path.join(d, UNIT + ".service"), "\n".join(svc)), (os.path.join(d, UNIT + ".timer"), "\n".join(tmr))]
+
+
+def svc(args):
+    if not args or args[0] not in ("install", "uninstall", "status") or any(
+            a not in ("--yes", "--force") for a in args[1:]):
+        print("tf-health: use svc install [--yes] [--force] | uninstall [--yes] | status", file=sys.stderr)
+        return 6
+    sub, yes, force = args[0], "--yes" in args, "--force" in args
+    w = svcmod()
+    files = svc_files(w)
+    mac = w.platform() == "darwin"
+    uid = os.getuid()
+    if sub == "status":
+        have = all(os.path.isfile(p) for p, _ in files)
+        mk = os.path.isfile(hdir("installed"))
+        if not have and not mk:
+            print("not installed")
+            return 3
+        print("installed: unit=%s marker=%s" % ("yes" if have else "MISSING", "yes" if mk else "MISSING"))
+        return 0 if (have and mk) else 4
+    if sub == "install":
+        if self_role() == "laptop" and not force:
+            print("tf-health: this machine is a laptop: no health timer by default. Pass --force to install it.", file=sys.stderr)
+            return 6
+        wt = w.in_worktree(os.path.realpath(__file__))
+        if wt and not force:
+            print("tf-health: refusing: %s is inside a git worktree (%s). Install from the main checkout or pass --force." % (
+                os.path.realpath(__file__), wt), file=sys.stderr)
+            return 6
+        if not yes:
+            for p, _ in files:
+                print("would write " + p)
+            print("would write marker " + hdir("installed"))
+            print("would run: " + ("launchctl bootstrap gui/%d %s" % (uid, files[0][0]) if mac else
+                                   "systemctl --user daemon-reload; systemctl --user enable --now %s.timer" % UNIT))
+            print("nothing changed; add --yes to install")
+            return 0
+        for p, body in files:
+            atomic_write(p, body)
+        atomic_write(hdir("installed"), "installed\n")
+        if mac:
+            w.run(["launchctl", "bootout", "gui/%d/%s" % (uid, LABEL)])
+            rc = w.run(["launchctl", "bootstrap", "gui/%d" % uid, files[0][0]])
+        else:
+            rc = w.run(["systemctl", "--user", "daemon-reload"])
+            if rc == 0:
+                rc = w.run(["systemctl", "--user", "enable", "--now", UNIT + ".timer"])
+        print("installed " + files[0][0])
+        if rc != 0:
+            print("tf-health: service command failed (rc %d); files are written" % rc, file=sys.stderr)
+            return 4
+        return 0
+    if not yes:
+        print("would stop the timer and remove its files and marker (state kept)\nnothing changed; add --yes to uninstall")
+        return 0
+    if mac:
+        w.run(["launchctl", "bootout", "gui/%d/%s" % (uid, LABEL)])
+    else:
+        w.run(["systemctl", "--user", "disable", "--now", UNIT + ".timer"])
+    for p in [p for p, _ in files] + [hdir("installed")]:
+        try:
+            os.remove(p)
+        except FileNotFoundError:
+            pass
+    if not mac:
+        w.run(["systemctl", "--user", "daemon-reload"])
+    print("removed the health timer (state kept)")
+    return 0
+
+
+# ---- cli -----------------------------------------------------------------------------------------------------
+
+USAGE = "Use: tf-health check [--json] | report [--json] | tick | svc install|uninstall|status"
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(USAGE, file=sys.stderr if not argv else sys.stdout)
+        return 6 if not argv else 0
+    c, rest = argv[0], argv[1:]
+    js = rest == ["--json"]
+    if c == "svc":
+        return svc(rest)
+    if c == "tick" and not rest:
+        return tick()
+    if c in ("check", "report") and (not rest or js):
+        if c == "check":
+            rc, res = check()
+            if js:
+                print(json.dumps(res, indent=1))
+            elif rc == 0:
+                print("ok")
+            elif rc == RC_BOTH:
+                for i in res["incidents"]:
+                    print("both down: " + i["line"])
+            else:
+                print("wiring dead: the health timer has not run for %s s" % res["timer"]["age"])
+            return rc
+        out = report(send=not js)
+        if js:
+            print(json.dumps(out, indent=1))
+        else:
+            for ln in out["sent"]:
+                print(ln)
+        return out["rc"]
+    print(USAGE, file=sys.stderr)
+    return 6
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except BrokenPipeError:
+        sys.exit(0)

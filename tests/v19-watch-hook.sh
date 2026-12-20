@@ -12,6 +12,7 @@ W3="$(mktemp -d)"
 W3_OLD_STATE="${TF_STATE-}"; W3_OLD_TEST="${TF_TEST-}"
 export TF_TEST=1
 export TF_STATE="$W3/state"; mkdir -p "$TF_STATE/watch"
+: > "$TF_STATE/.tf-test-marker"  # the TF_TUNE_CMD seam is gated on this marker
 WK="$TF_STATE/watch"
 HK="$D/plugins/tierflow/hooks/tf-hook.py"
 # W3H <event> <json>: run the hook, print stdout

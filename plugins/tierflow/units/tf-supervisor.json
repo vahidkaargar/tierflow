@@ -1,0 +1,14 @@
+{
+  "name": "tf-supervisor",
+  "version": "1.13.0",
+  "description": "Oneshot every 5 minutes: restarts the watcher and, through tf-units, every other unit that stops working.",
+  "capabilities": ["supervise.watchd", "supervise.units", "supervise.rollback"],
+  "needs": {"units": ["tf-watchd"], "secrets": []},
+  "budget": {"tokens_day": 0, "per_call": 0},
+  "health": {"kind": "cmd", "cmd": "tf-units probe-files tf-supervisor", "max_age_s": 600},
+  "human_facing": false,
+  "mindsets": ["system-design"],
+  "owner_machine": "any",
+  "files": ["bin/tf-supervisor", "bin/tf-units"],
+  "service": null
+}

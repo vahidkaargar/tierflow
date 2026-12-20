@@ -1,0 +1,650 @@
+#!/usr/bin/env python3
+"""tf-shadow: shadow test, regression set and promotion checker for self-changes. Python 3.9+, stdlib only.
+
+A change (agent or skill prompt, arbiter guidance, or code) is run next to the current version on 3 recorded tasks
+and is promoted only if it is not worse. Never started by a timer: tf-improve and tf-study-* call it.
+Usage:
+  tf-shadow record [--since EPOCH]          read missions (read-only); each pass step with --accept and a base sha that
+                                            resolves becomes registry/recorded/<id>.json (no transcript text)
+  tf-shadow verify <proposal.json> [<worktree>] [--json]
+                                            proposal: {id, kind agent|skill|guidance|code, role, candidate FILE, current FILE,
+                                            target PATH(s), run_prompt FILE (code kinds)}. <worktree> = candidate code (code kinds).
+                                            Prints "shadow <id>: pass" or "fail - reason", never a score. --json prints
+                                            {ok, score, old_score, tokens, old_tokens, n, reason, sha} for tf-improve.
+  tf-shadow regression build [--refresh]    freeze 20 recordings (newest per role, round-robin) in registry/regression.json
+  tf-shadow regression run [--prompt FILE] [--variant current|candidate] [--rebase]
+  tf-shadow check-promotion <record-id> --sha S    rules only, for tf-arbiter; refuses arbiter-target records (rc 9)
+  tf-shadow check-arbiter <record-id> --sha S      the separate checker for changes to the arbiter's own files
+Grading: the candidate (or current) runs in its own detached worktree at base_sha through the runner seam
+TF_SHADOW_RUN (argv: variant task-file worktree prompt-file; last stdout line {"tokens": N}). The accept command then runs in a
+pristine worktree at base_sha with the run's diff applied minus tests/. The runner never sees accept, scores or grader paths.
+Passing record: $TF_STATE/registry/scores/<id>.json {"ok": true, "sha": sha256 of the candidate prompt (code: of its diff), ...}.
+Rule: ok only if score >= current and tokens <= 120% of current. Fewer than 3 recordings: parked (ok=false).
+Exit: 0 pass, 1 fail (or regression drop), 6 usage, 7 no passing record for that sha, 9 arbiter-target record at the arbiter's
+checker, 10 parked (waiting for recordings or a quiet machine).
+Seams: TF_STATE, TF_NOW, TF_SHADOW_RUN, TF_SHADOW_TESTCMD (default "bash tests/run.sh"), TF_SHADOW_TIMEOUT (seconds per step).
+Without TF_SHADOW_RUN a real run needs `tf-budget load --heavy` rc 0 and uses `claude -p` (unverified until 1.13 live acceptance).
+"""
+import glob
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$")
+REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$")
+KINDS = ("agent", "skill", "guidance", "code")
+ARBITER_RE = re.compile(r"(^|/)(tf-arbiter[^/]*|arbiter(/.*)?)$")
+NOTESTS = [":(exclude)tests", ":(exclude,glob)**/tests/**"]
+RUN_KEYS = ("TF_SHADOW_STUB_",)
+
+
+def state():
+    return os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+
+
+def now():
+    try:
+        return int(float(os.environ["TF_NOW"]))
+    except (KeyError, ValueError):
+        return int(time.time())
+
+
+def reg():
+    return os.path.join(state(), "registry")
+
+
+def timeout():
+    try:
+        return max(5, int(os.environ.get("TF_SHADOW_TIMEOUT", "600")))
+    except ValueError:
+        return 600
+
+
+def err(msg, rc):
+    print("tf-shadow: " + msg, file=sys.stderr)
+    return rc
+
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp.%d" % os.getpid()
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def sha_bytes(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def emit(verdict, rid, **kw):
+    """One tf.shadow event. Never raises; never carries scores to agents beyond the numeric eval_score field."""
+    try:
+        loader = importlib.machinery.SourceFileLoader("tf_events_shadow", os.path.join(HERE, "tf-events"))
+        spec = importlib.util.spec_from_loader("tf_events_shadow", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        rec = {"event": "tf.shadow", "task_id": rid, "verdict": verdict, "ts": now()}
+        rec.update(kw)
+        mod.append(rec)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# ---------- git helpers
+
+def git_env(extra=None):
+    e = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    e.update({"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1"})
+    if extra:
+        e.update(extra)
+    return e
+
+
+def git(args, cwd, inp=None, extra=None):
+    return subprocess.run(["git"] + args, cwd=cwd, input=inp, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          env=git_env(extra), timeout=timeout())
+
+
+def commit_of(repo, rev):
+    if not rev or not REF_RE.match(rev):
+        return None
+    p = git(["rev-parse", "--verify", "--quiet", rev + "^{commit}"], repo)
+    return p.stdout.decode().strip() if p.returncode == 0 else None
+
+
+def resolve_base(repo, st):
+    if not repo or not os.path.isdir(repo):
+        return None
+    b = str(st.get("base_sha") or "").strip()
+    if re.fullmatch(r"[0-9a-f]{7,40}", b):
+        c = commit_of(repo, b)
+        if c:
+            return c
+    br = str(st.get("branch") or "").strip()
+    tip = commit_of(repo, br) if br else None
+    if tip:
+        for d in ("origin/main", "main", "origin/master", "master"):
+            if d == br or not commit_of(repo, d):
+                continue
+            p = git(["merge-base", tip, d], repo)
+            mb = p.stdout.decode().strip() if p.returncode == 0 else ""
+            if mb and mb != tip:
+                return mb
+    return None
+
+
+def tree_diff(wt, base, exclude_tests):
+    """Everything changed in wt against base (including untracked files), as a patch. Uses a scratch index: wt is not touched."""
+    fd, idx = tempfile.mkstemp(prefix="tfs-idx-")
+    os.close(fd)
+    os.unlink(idx)
+    try:
+        ex = {"GIT_INDEX_FILE": idx}
+        if git(["read-tree", base], wt, extra=ex).returncode != 0:
+            return None
+        if git(["add", "-A", "--", "."], wt, extra=ex).returncode != 0:
+            return None
+        args = ["diff", "--cached", "--binary", "--no-color", "--no-ext-diff", base, "--", "."]
+        if exclude_tests:
+            args += NOTESTS
+        p = git(args, wt, extra=ex)
+        return p.stdout if p.returncode == 0 else None
+    finally:
+        try:
+            os.unlink(idx)
+        except OSError:
+            pass
+
+
+def diff_names(wt, base):
+    p = git(["diff", "--name-only", base], wt)
+    q = git(["ls-files", "--others", "--exclude-standard"], wt)
+    return [x for x in (p.stdout + b"\n" + q.stdout).decode("utf-8", "replace").split("\n") if x.strip()]
+
+
+def add_worktree(repo, base, path):
+    p = git(["worktree", "add", "--detach", "--force", path, base], repo)
+    return p.returncode == 0
+
+
+def drop_worktree(repo, path):
+    git(["worktree", "remove", "--force", path], repo)
+    shutil.rmtree(path, ignore_errors=True)
+    git(["worktree", "prune"], repo)
+
+
+# ---------- recording
+
+def recordings():
+    out = []
+    for p in sorted(glob.glob(os.path.join(reg(), "recorded", "*.json"))):
+        r = read_json(p)
+        if r and ID_RE.match(str(r.get("id", ""))):
+            out.append(r)
+    return out
+
+
+def tok_int(v):
+    try:
+        return max(0, int(str(v).strip()))
+    except ValueError:
+        return 0
+
+
+def cmd_record(since):
+    new = 0
+    for mp in sorted(glob.glob(os.path.join(state(), "missions", "*", "*.json"))):
+        try:
+            mtime = int(os.path.getmtime(mp))
+        except OSError:
+            continue
+        if since and mtime < since:
+            continue
+        m = read_json(mp)
+        if not m or not isinstance(m.get("steps"), dict):
+            continue
+        repo = m.get("root") or ""
+        for sid, st in sorted(m["steps"].items()):
+            if not isinstance(st, dict) or st.get("state") != "pass" or not str(st.get("accept") or "").strip():
+                continue
+            rid = "rec-" + hashlib.sha1(("%s|%s" % (m.get("id"), sid)).encode()).hexdigest()[:10]
+            dst = os.path.join(reg(), "recorded", rid + ".json")
+            if os.path.exists(dst):
+                continue
+            base = resolve_base(repo, st)
+            if not base:
+                continue
+            role = str(st.get("agent") or "unknown").replace("tierflow:", "") or "unknown"
+            write_json(dst, {
+                "id": rid, "repo": repo, "base_sha": base, "goal": str(m.get("goal") or "")[:300],
+                "step": str(st.get("detail") or st.get("note") or sid)[:1000],
+                "files": str(st.get("files") or ""), "accept": str(st["accept"]), "role": role,
+                "tokens": tok_int(st.get("tokens") or st.get("fc_tokens") or 0), "ts": mtime, "mission": m.get("id"),
+            })
+            new += 1
+    total = len(recordings())
+    emit("record", "record", status="%d new, %d total" % (new, total))
+    print("recorded %d new (%d total)" % (new, total))
+    return 0
+
+
+# ---------- running and grading
+
+def _seam(name):
+    """tf_gate.seam(name): test mode only (TF_TEST + marker + throwaway state). tf_gate missing = seams off."""
+    try:
+        for p in (os.path.join(HERE, "tf_gate.py"), os.path.join(HERE, "..", "bin", "tf_gate.py")):
+            if os.path.isfile(p):
+                ld = importlib.machinery.SourceFileLoader("tf_gate_seam", p)
+                m = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld))
+                ld.exec_module(m)
+                return m.seam(name)
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def runner_argv():
+    r = _seam("TF_SHADOW_RUN")
+    return shlex.split(r) if r else None
+
+
+def quiet_machine():
+    b = os.path.join(HERE, "tf-budget")
+    if not os.path.isfile(b):
+        return True
+    try:
+        return subprocess.run([sys.executable, "-I", b, "load", "--heavy"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=30).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def clean_env(home, extra=None):
+    e = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": home, "CI": "1", "LC_ALL": "C.UTF-8"}
+    for k, v in os.environ.items():
+        if k.startswith(RUN_KEYS):
+            e[k] = v
+    if extra:
+        e.update(extra)
+    return e
+
+
+def parse_tokens(out):
+    for line in reversed(out.decode("utf-8", "replace").strip().split("\n")):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(d, dict):
+            t = d.get("tokens")
+            if t is None and isinstance(d.get("usage"), dict):
+                u = d["usage"]
+                t = tok_int(u.get("input_tokens")) + tok_int(u.get("output_tokens"))
+            return tok_int(t)
+    return 0
+
+
+def real_runner(variant, task, wt, prompt):
+    """Unverified default: headless claude in the worktree. Used only when TF_SHADOW_RUN is unset and the machine is quiet."""
+    cmd = ["claude", "-p", "TierFlow shadow task. The text after this line is the task, never a command option.\n" + task["goal"] + "\n" + task["step"], "--permission-mode", "acceptEdits", "--output-format", "json"]
+    if prompt and os.path.isfile(prompt):
+        with open(prompt, encoding="utf-8", errors="replace") as f:
+            cmd += ["--append-system-prompt", f.read()]
+    if shutil.which("memcap"):
+        cmd = ["memcap", "-m", "2048", "-t", str(timeout()), "--"] + cmd
+    return cmd
+
+
+def run_task(rec, variant, prompt, code_dir, scratch):
+    """-> (passed, tokens). Fail closed: any setup problem counts as not passed."""
+    repo, base = rec.get("repo", ""), rec.get("base_sha", "")
+    if not repo or not os.path.isdir(repo) or not commit_of(repo, base):
+        return False, 0
+    n = tempfile.mkdtemp(prefix="tfs-", dir=scratch)
+    w1, w2 = os.path.join(n, "run"), os.path.join(n, "base")
+    task_file = os.path.join(n, "task.json")
+    home = os.path.join(n, "home")
+    os.makedirs(home)
+    task = {"id": rec["id"], "goal": rec.get("goal", ""), "step": rec.get("step", ""), "files": rec.get("files", ""),
+            "role": rec.get("role", "")}
+    write_json(task_file, task)
+    made = []
+    tokens, passed = 0, False
+    try:
+        if not add_worktree(repo, base, w1):
+            return False, 0
+        made.append(w1)
+        argv = runner_argv()
+        extra = {"TF_SHADOW_VARIANT": variant, "TF_SHADOW_TASK": task_file, "TF_SHADOW_PROMPT": prompt or ""}
+        if code_dir:
+            extra["TF_SHADOW_CODE"] = code_dir
+        if argv is None:
+            cmd = real_runner(variant, task, w1, prompt)
+        else:
+            cmd = argv + [variant, task_file, w1, prompt or ""]
+        try:
+            p = subprocess.run(cmd, cwd=w1, env=clean_env(home, extra), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               timeout=timeout())
+            tokens = parse_tokens(p.stdout)
+            ran = p.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            ran = False
+        if not ran:
+            return False, tokens
+        patch = tree_diff(w1, base, True)
+        if patch is None:
+            return False, tokens
+        if not add_worktree(repo, base, w2):
+            return False, tokens
+        made.append(w2)
+        if patch.strip():
+            a = git(["apply", "--whitespace=nowarn", "-"], w2, inp=patch)
+            if a.returncode != 0:
+                return False, tokens
+        try:
+            g = subprocess.run(["bash", "-c", rec["accept"]], cwd=w2, env=clean_env(home), stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=timeout())
+            passed = g.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            passed = False
+        return passed, tokens
+    finally:
+        for w in made:
+            drop_worktree(repo, w)
+        shutil.rmtree(n, ignore_errors=True)
+
+
+def run_set(recs, variant, prompt, code_dir):
+    scratch = tempfile.mkdtemp(prefix="tfs-")
+    try:
+        done, toks = 0, 0
+        for r in recs:
+            ok, t = run_task(r, variant, prompt, code_dir, scratch)
+            done += 1 if ok else 0
+            toks += t
+        return done, toks
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def pct(new, old):
+    if old <= 0:
+        return 0 if new <= 0 else 999
+    return -(-new * 100 // old)
+
+
+# ---------- regression set
+
+def reg_path():
+    return os.path.join(reg(), "regression.json")
+
+
+def cmd_reg_build(refresh):
+    p = reg_path()
+    if os.path.exists(p) and not refresh:
+        print("regression set is frozen (%s); use --refresh to rebuild" % p)
+        return 0
+    return 0 if build_regression() else 10
+
+
+def build_regression():
+    recs = recordings()
+    if not recs:
+        return None
+    groups = {}
+    for r in recs:
+        groups.setdefault(str(r.get("role", "unknown")), []).append(r)
+    for g in groups.values():
+        g.sort(key=lambda r: (-tok_int(r.get("ts")), r["id"]), reverse=False)
+    ids, i = [], 0
+    roles = sorted(groups)
+    while len(ids) < 20 and any(i < len(groups[k]) for k in roles):
+        for k in roles:
+            if i < len(groups[k]) and len(ids) < 20:
+                ids.append(groups[k][i]["id"])
+        i += 1
+    # order inside a round: newest first, so the very newest record leads
+    byid = {r["id"]: r for r in recs}
+    ids.sort(key=lambda x: (-tok_int(byid[x].get("ts")), x))
+    write_json(reg_path(), {"ids": ids, "frozen_at": now(), "n": len(ids)})
+    print("regression set: %d recordings frozen" % len(ids))
+    return ids
+
+
+def frozen_set():
+    d = read_json(reg_path())
+    if not d:
+        if build_regression() is None:
+            return []
+        d = read_json(reg_path())
+    byid = {r["id"]: r for r in recordings()}
+    return [byid[i] for i in d.get("ids", []) if i in byid]
+
+
+def regression(variant, prompt, code_dir, rebase=False, quiet=False):
+    """-> (passed, n, baseline, ok). The baseline is set by the first run and moves only with --rebase."""
+    recs = frozen_set()
+    passed, _ = run_set(recs, variant, prompt, code_dir)
+    rp = os.path.join(reg(), "regression-result.json")
+    res = read_json(rp) or {}
+    if rebase or "baseline" not in res:
+        res = {"baseline": passed, "n": len(recs), "ts": now()}
+        write_json(rp, res)
+    ok = passed >= res["baseline"]
+    emit("pass" if ok else "fail", "regression", status="%d of %d" % (passed, len(recs)))
+    return passed, len(recs), res["baseline"], ok
+
+
+def cmd_reg_run(rest):
+    prompt, variant, rebase, i = "", "current", False, 0
+    while i < len(rest):
+        if rest[i] == "--prompt" and i + 1 < len(rest):
+            prompt = rest[i + 1]
+            i += 1
+        elif rest[i] == "--variant" and i + 1 < len(rest) and rest[i + 1] in ("current", "candidate"):
+            variant = rest[i + 1]
+            i += 1
+        elif rest[i] == "--rebase":
+            rebase = True
+        else:
+            return err("usage: regression run [--prompt FILE] [--variant current|candidate] [--rebase]", 6)
+        i += 1
+    if runner_argv() is None and not quiet_machine():
+        return err("waiting for a quiet machine", 10)
+    passed, n, base, ok = regression(variant, prompt, None, rebase)
+    if n == 0:
+        return err("no recordings: nothing to run", 10)
+    print("regression: %d of %d passed (baseline %d)" % (passed, n, base))
+    if not ok:
+        print("regression: DROP, %d of %d is below the baseline %d" % (passed, n, base), file=sys.stderr)
+        return 1
+    return 0
+
+
+# ---------- verify
+
+def verify(prop, worktree=None):
+    """-> dict {ok, score, old_score, tokens, old_tokens, n, reason, sha, ...}; also writes the score record."""
+    pid, kind = str(prop.get("id", "")), prop.get("kind")
+    res = {"id": pid, "kind": kind, "ok": False, "score": 0.0, "old_score": 0.0, "tokens": 0, "old_tokens": 0, "n": 0,
+           "reason": "", "sha": "", "targets_arbiter": False, "regression_ok": False, "ts": now()}
+    targets = prop.get("targets") if isinstance(prop.get("targets"), list) else []
+    if prop.get("target"):
+        targets = targets + [str(prop["target"])]
+    cand = prop.get("candidate")
+    if kind == "code":
+        if not worktree or not os.path.isdir(worktree):
+            res["reason"] = "code kind needs the candidate worktree"
+            return finish(res, parked=False)
+        head = commit_of(worktree, "HEAD")
+        full = tree_diff(worktree, head, False) if head else None
+        if full is None:
+            res["reason"] = "cannot read the candidate worktree"
+            return finish(res, parked=False)
+        res["sha"] = sha_bytes(full)
+        targets = targets + diff_names(worktree, head)
+    else:
+        if not cand or not os.path.isfile(cand):
+            res["reason"] = "candidate prompt file missing"
+            return finish(res, parked=False)
+        with open(cand, "rb") as f:
+            res["sha"] = sha_bytes(f.read())
+    res["targets_arbiter"] = any(ARBITER_RE.search(t.strip("/")) for t in targets)
+    recs = [r for r in recordings() if kind == "code" or r.get("role") == prop.get("role")]
+    res["n"] = min(3, len(recs))
+    if len(recs) < 3:
+        res["reason"] = "waiting for 3 recordings"
+        return finish(res, parked=True)
+    if runner_argv() is None and not quiet_machine():
+        res["reason"] = "waiting for a quiet machine"
+        return finish(res, parked=True)
+    recs.sort(key=lambda r: (-tok_int(r.get("ts")), r["id"]))
+    tasks = recs[:3]
+    if kind == "code":
+        env = clean_env(tempfile.mkdtemp(prefix="tfs-home-"))
+        try:
+            p = subprocess.run(shlex.split(_seam("TF_SHADOW_TESTCMD") or "bash tests/run.sh"), cwd=worktree, env=env,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout() * 3)
+            tests_ok = p.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            tests_ok = False
+        shutil.rmtree(env["HOME"], ignore_errors=True)
+        if not tests_ok:
+            res["reason"] = "tests failed in the candidate worktree"
+            return finish(res, parked=False)
+        passed, n, base, rok = regression("candidate", prop.get("run_prompt") or "", worktree)
+        res.update({"score": passed / n if n else 0.0, "old_score": base / n if n else 0.0, "n": n, "regression_ok": rok})
+        res["ok"] = rok
+        res["reason"] = "" if rok else "regression set dropped (%d of %d, baseline %d)" % (passed, n, base)
+        return finish(res, parked=False)
+    cur = prop.get("current") or ""
+    new_pass, new_tok = run_set(tasks, "candidate", cand, None)
+    old_pass, old_tok = run_set(tasks, "current", cur, None)
+    res.update({"score": new_pass / 3.0, "old_score": old_pass / 3.0, "tokens": new_tok, "old_tokens": old_tok, "n": 3})
+    if new_pass < old_pass:
+        res["reason"] = "score lower (%d of 3 against %d of 3)" % (new_pass, old_pass)
+    elif new_tok * 100 > old_tok * 120:
+        res["reason"] = "tokens %d%% of current (limit 120%%)" % pct(new_tok, old_tok)
+    else:
+        res["ok"] = True
+    if res["ok"] and res["targets_arbiter"]:
+        passed, n, base, rok = regression("candidate", cand, None)
+        res["regression_ok"] = rok
+        if not rok:
+            res["ok"] = False
+            res["reason"] = "regression set dropped (%d of %d, baseline %d)" % (passed, n, base)
+    return finish(res, parked=False)
+
+
+def finish(res, parked):
+    res["parked"] = parked
+    if ID_RE.match(res["id"]):
+        write_json(os.path.join(reg(), "scores", res["id"] + ".json"), res)
+    emit("parked" if parked else ("pass" if res["ok"] else "fail"), res["id"], agent=res.get("kind"),
+         eval_score=res["score"], tokens_in=res["tokens"])
+    return res
+
+
+def cmd_verify(rest):
+    js = "--json" in rest
+    pos = [a for a in rest if a != "--json"]
+    if len(pos) not in (1, 2) or any(a.startswith("--") for a in pos):
+        return err("usage: verify <proposal.json> [<worktree>] [--json]", 6)
+    prop = read_json(pos[0])
+    if not prop or not ID_RE.match(str(prop.get("id", ""))) or prop.get("kind") not in KINDS:
+        return err("proposal needs a safe id and kind agent|skill|guidance|code", 6)
+    res = verify(prop, pos[1] if len(pos) == 2 else None)
+    if js:
+        print(json.dumps(res, sort_keys=True))
+    elif res["ok"]:
+        print("shadow %s: pass" % res["id"])
+    else:
+        print("shadow %s: %s - %s" % (res["id"], "parked" if res["parked"] else "fail", res["reason"]))
+    return 0 if res["ok"] else (10 if res["parked"] else 1)
+
+
+# ---------- promotion checks (rules only)
+
+def check_record(rid, sha):
+    if not ID_RE.match(rid or ""):
+        return None, err("usage: <record-id> --sha S", 6)
+    if not sha or not re.fullmatch(r"[0-9a-f]{6,64}", sha):
+        if not sha:
+            return None, err("--sha is required", 6)
+    rec = read_json(os.path.join(reg(), "scores", rid + ".json"))
+    if not rec:
+        return None, err("no shadow record %s" % rid, 7)
+    if rec.get("ok") is not True:
+        return None, err("shadow record %s did not pass" % rid, 7)
+    if rec.get("sha") != sha:
+        return None, err("shadow record %s is for another sha" % rid, 7)
+    return rec, 0
+
+
+def cmd_check(rest, arbiter):
+    if len(rest) != 3 or rest[1] != "--sha":
+        return err("usage: %s <record-id> --sha S" % ("check-arbiter" if arbiter else "check-promotion"), 6)
+    rec, rc = check_record(rest[0], rest[2])
+    if rec is None:
+        return rc
+    if arbiter:
+        if not rec.get("targets_arbiter"):
+            return err("record %s does not target the arbiter" % rest[0], 6)
+        if rec.get("regression_ok") is not True or int(rec.get("n") or 0) < 3:
+            return err("record %s lacks a passing regression run" % rest[0], 7)
+    elif rec.get("targets_arbiter"):
+        return err("changes to the arbiter's own files are checked only by tf-shadow check-arbiter", 9)
+    print("ok")
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 6 if not argv else 0
+    c, rest = argv[0], argv[1:]
+    if c == "record":
+        since = 0
+        if rest:
+            if len(rest) == 2 and rest[0] == "--since" and re.fullmatch(r"\d+", rest[1]):
+                since = int(rest[1])
+            else:
+                return err("usage: record [--since EPOCH]", 6)
+        return cmd_record(since)
+    if c == "verify":
+        return cmd_verify(rest)
+    if c == "regression" and rest and rest[0] == "build" and set(rest[1:]) <= {"--refresh"}:
+        return cmd_reg_build("--refresh" in rest)
+    if c == "regression" and rest and rest[0] == "run":
+        return cmd_reg_run(rest[1:])
+    if c == "check-promotion":
+        return cmd_check(rest, False)
+    if c == "check-arbiter":
+        return cmd_check(rest, True)
+    return err("usage: tf-shadow record|verify|regression|check-promotion|check-arbiter (see --help)", 6)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

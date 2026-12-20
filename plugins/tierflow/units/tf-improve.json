@@ -1,0 +1,15 @@
+{
+  "name": "tf-improve",
+  "version": "1.14.0",
+  "description": "Always-on improvement loop. Finds weak spots in TierFlow's own work and proposes fixes on its own branch. Never merges.",
+  "capabilities": ["improve.tick", "improve.metrics", "improve.proposals", "improve.build", "improve.undo"],
+  "needs": {"units": ["tf-watchd"], "secrets": []},
+  "budget": {"tokens_day": 300000, "per_call": 150000},
+  "health": {"kind": "cmd", "cmd": "tf-improve status", "max_age_s": 3600},
+  "human_facing": true,
+  "mindsets": ["self-improvement", "builder-mindset", "decisions"],
+  "owner_machine": "any",
+  "files": ["bin/tf-improve", "bin/tf-iface"],
+  "service": null,
+  "may_sleep": true
+}

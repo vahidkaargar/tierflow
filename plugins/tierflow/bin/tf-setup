@@ -274,6 +274,33 @@ def cmd_model_tiers(a):
     return 0
 
 
+def _allow_1114():
+    """1.11-1.14 read-only or self-contained commands. Anything not listed here still asks the owner."""
+    subs = {"tf-decisions": ("list", "show"), "tf-switch": ("show", "log", "pending"), "tf-registry": ("find", "list", "use"),
+            "tf-undo": ("list", "show"), "tf-voice": ("check",), "tf-lease": ("claim", "renew", "release"),
+            "tf-health": ("check", "report"), "tf-fleet": ("list", "probe", "pick", "run"), "tf-units": ("list", "validate"),
+            "tf-inventory": ("show", "check"), "tf-classify": ("run",), "tf-improve": ("status", "metrics")}
+    out = ["Bash(tf-arbiter:*)", "Bash(tf-walk:*)", "Bash(tf-page:*)", "Bash(tf-wallet:*)", "Bash(tf-envelope:*)"]
+    for tool, words in subs.items():
+        out += ["Bash(%s %s:*)" % (tool, w) for w in words]
+    return out
+
+
+def _deny_1114():
+    """Owner-only actions. A deny beats an allow, so an agent cannot run these even with a broad allow rule in its settings.
+    tf-undo <id> has no deny rule: a prefix rule cannot say "all but list and show". It is not in the allow list, so it asks,
+    and the tool itself refuses agents."""
+    names = ("merge-main", "merge-integration", "deploy", "delete", "force-push", "wipe-logs", "spend")
+    sw = ["%s %s" % (n, v) for n in names for v in ("on", "off")] + ["preset", "allow-once", "cap", "repair"]
+    acts = {"tf-fable": ("leader",), "tf-units": ("rollback",), "tf-takeover": ("apply", "restore"), "tf-improve": ("enable",)}
+    out = ["Bash(tf-land:*)", "Bash(tf-stop --resume:*)"]
+    for front in ("tf-switch", "tf switch", "tierflow switch"):
+        out += ["Bash(%s %s:*)" % (front, w) for w in sw]
+    for tool, words in acts.items():
+        out += ["Bash(%s %s:*)" % (tool, w) for w in words]
+    return out
+
+
 def cmd_perms(_):
     home = os.path.abspath(os.path.expanduser(os.environ.get("TF_HOME") or os.path.dirname(os.path.dirname(os.path.realpath(__file__)))))
     if "/plugins/cache/" in home:  # drop the version folder, so the rule still works after an update
@@ -293,7 +320,8 @@ def cmd_perms(_):
         "Bash(tf-events:*)", "Bash(tf-watch-guard scan)", "Bash(tf-watch-guard scan --json)", "Bash(tf-stop --status)",
         f"Read(/{home}/**)",  # two slashes: Claude Code reads "/x" as relative to the settings file
         "Agent(tierflow:scout)", "Agent(tierflow:sprinter)", "Agent(tierflow:builder)",
-        "Agent(tierflow:verifier)", "Agent(tierflow:leader)"]}}
+        "Agent(tierflow:verifier)", "Agent(tierflow:leader)"] + _allow_1114(),
+        "deny": _deny_1114()}}
     path = os.path.join(STATE, "permissions.json")
     os.makedirs(STATE, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
@@ -308,7 +336,7 @@ def cmd_perms(_):
         pass
     print(path)
     print(json.dumps(rules, indent=2))
-    print("\nRun the script yourself, or merge the allow entries into your Claude settings (user or project) yourself; tf-setup never edits them."
+    print("\nRun the script yourself, or merge the allow and deny entries into your Claude settings (user or project) yourself; tf-setup never edits them."
           "\nUnverified: whether auto mode honors these for agent spawns. Remove them to undo.")
 
 

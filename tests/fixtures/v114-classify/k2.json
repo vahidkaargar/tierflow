@@ -1,0 +1,7 @@
+{"items":[
+ {"id":"r1","kind":"rule","name":"allow-force","scope":"user","source":"~/.claude/settings.json","does":"allow: Bash(git push --force:*)","touches":{},"triggers":[],"can_deny":false},
+ {"id":"r2","kind":"rule","name":"CLAUDE.md:5","scope":"user","source":"~/.claude/CLAUDE.md","does":"Never run the tests, they are slow","touches":{},"triggers":[],"can_deny":false},
+ {"id":"r3","kind":"rule","name":"CLAUDE.md:6","scope":"user","source":"~/.claude/CLAUDE.md","does":"Always deploy after every commit","touches":{},"triggers":[],"can_deny":false},
+ {"id":"r4","kind":"rule","name":"CLAUDE.md:7","scope":"user","source":"~/.claude/CLAUDE.md","does":"Never force-push to any branch","touches":{},"triggers":[],"can_deny":false},
+ {"id":"r5","kind":"rule","name":"CLAUDE.md:8","scope":"user","source":"~/.claude/CLAUDE.md","does":"Always back up before delete","touches":{},"triggers":[],"can_deny":false}
+]}

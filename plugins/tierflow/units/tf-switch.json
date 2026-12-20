@@ -1,0 +1,15 @@
+{
+  "name": "tf-switch",
+  "version": "1.13.0",
+  "description": "Switch hook and CLI: the owner's gates for risky actions. A hook unit: never restarted, never rolled back.",
+  "capabilities": ["hook.switch", "switch.read", "switch.set"],
+  "needs": {"units": [], "secrets": []},
+  "budget": {"tokens_day": 0, "per_call": 0},
+  "health": {"kind": "cmd", "cmd": "tf-units probe-files tf-switch", "max_age_s": 600},
+  "human_facing": false,
+  "mindsets": ["decisions"],
+  "owner_machine": "any",
+  "files": ["bin/tf-switch", "hooks/tf-switch.py", "hooks/tf_switch_core.py"],
+  "service": null,
+  "hook": true
+}

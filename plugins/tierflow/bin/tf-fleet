@@ -1,0 +1,648 @@
+#!/usr/bin/env python3
+"""tf-fleet: which machine runs a job, and the hand-off to it. Python 3.9+, stdlib only.
+
+State: $TF_STATE/fleet.json {self: <alias of this machine>, machines:[{alias, role hub|worker|laptop|cloud, slots, may_sleep, needs,
+state}]}, plus $TF_STATE/fleet/{probes,runs,fails,research-done}.json (changed under one flock). Aliases and host
+names live only in that state, never in the repo. All remote work is `ssh <alias> ...` with BatchMode (no password
+prompt, no port opened by us). Jobs are held with tf-lease; steps are put back with tf-mission.
+
+Usage:
+  tf-fleet self <alias>                          which listed machine this one is (the collector pulls only when its role is hub)
+  tf-fleet add <alias> [--role R] [--slots N] [--may-sleep] [--needs a,b] [--state REMOTE_STATE_DIR]
+  tf-fleet add --from-tailscale [--yes]          list peers from `tailscale status --json`; --yes adds new ones
+  tf-fleet remove <alias>
+  tf-fleet list [--json]
+  tf-fleet probe [alias]                         ssh <alias> echo; rc 0 only when every probe passes
+  tf-fleet pick [--needs a,b] [--role R] [--owner ALIAS]
+        order: the owner machine first, then the rest; each must pass a live probe and have a free slot
+  tf-fleet run <alias> --job KEY [--mission ID --step S --project P] [--repo DIR] [--model M] -- <envelope file>
+        probe (a failed probe = no dispatch, no lease), then tf-lease claim, then a detached
+        `ssh <alias> tf-fleet accept` that runs `claude -p` in the repo checkout
+  tf-fleet accept --job KEY [--repo DIR] [--model M]     remote side: reads the envelope on stdin, starts the worker
+  tf-fleet tick [--now N]                        a run silent for 15 minutes: release the lease, put the step back once
+  tf-fleet checkfail JOB                         one more failed check for JOB; prints the count
+  tf-fleet route JOB "task"                      tf-route "task" --fails <count of JOB> (one model tier up per failure)
+  tf-fleet research-tick [--file F]              each research.jsonl line becomes one tf-mission backlog item, once
+Exit: 0 ok, 3 nothing found / not allowed here / busy, 4 probe, dispatch or sub-tool failed, 6 usage.
+Seams (honoured only with TF_TEST=1): TF_FLEET_SSH, TF_FLEET_TAILSCALE, TF_FLEET_CLAUDE (commands, may carry
+arguments), TF_FLEET_TIMEOUT (seconds per remote call). Config: TF_STATE. Test seams (tf_gate.seam: TF_TEST + marker + throwaway state): TF_NOW, TF_MISSION_BIN, TF_LEASE_BIN.
+"""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+ROLES = ("hub", "worker", "laptop", "cloud")
+ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+JOB_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
+NEED_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,30}$")
+REMOTE_STATE_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9._/-]{1,100}$")
+DEFAULT_REMOTE_STATE = ".claude/tierflow"
+SILENT = 900          # a run with no event from its machine for this long is silent
+LEASE_TTL = 3600      # backstop only: tick() releases a silent run first, so tf-lease never re-queues it twice
+PROBE_WORD = "tf-fleet-ok"
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
+
+
+sys.path.insert(0, HERE)
+try:
+    import tf_gate as _gate  # one gate for every test seam; missing => seams off
+except ImportError:
+    _gate = None
+
+
+def _test():
+    return bool(_gate and _gate.test_mode())
+
+
+def _seam(name):
+    return _gate.seam(name) if _gate else None
+
+
+def state():
+    return os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+
+
+def fdir():
+    d = os.path.join(state(), "fleet")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def now():
+    v = _seam("TF_NOW")
+    try:
+        return float(v) if v else time.time()
+    except ValueError:
+        return time.time()
+
+
+def die(msg, rc=6):
+    print("tf-fleet: " + msg, file=sys.stderr)
+    return rc
+
+
+def seam(name, default):
+    v = _seam(name)
+    return shlex.split(v) if v else [default]
+
+
+def timeout():
+    try:
+        return float(_seam("TF_FLEET_TIMEOUT")) if _seam("TF_FLEET_TIMEOUT") else 25.0
+    except ValueError:
+        return 25.0
+
+
+def mhash(alias):
+    return hashlib.sha256(alias.encode("utf-8")).hexdigest()[:12]
+
+
+def _bin(env, name):
+    return _seam(env) or os.path.join(HERE, name)
+
+
+def run_cmd(argv, input=None, tmo=None):
+    """(rc, text). A timeout is rc 124, a missing program rc 127. Never raises."""
+    try:
+        r = subprocess.run(argv, input=input, capture_output=True, text=True, timeout=tmo or timeout())
+        return r.returncode, (r.stdout or "") + (r.stderr or "")
+    except subprocess.TimeoutExpired:
+        return 124, "timeout"
+    except (OSError, subprocess.SubprocessError) as e:
+        return 127, str(e)
+
+
+def ssh_argv(alias, remote_cmd):
+    """The one place that builds an ssh call. remote_cmd is one string, already quoted."""
+    return seam("TF_FLEET_SSH", "ssh") + SSH_OPTS + ["--", alias, remote_cmd]
+
+
+@contextlib.contextmanager
+def locked():
+    fd = os.open(os.path.join(fdir(), ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def rjson(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, type(default)) else default
+    except (OSError, ValueError):
+        return default
+
+
+def wjson(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def fleet_path():
+    return os.path.join(state(), "fleet.json")
+
+
+def load_fleet():
+    d = rjson(fleet_path(), {})
+    ms = d.get("machines")
+    d["machines"] = [m for m in ms if isinstance(m, dict) and ALIAS_RE.match(str(m.get("alias", "")))] \
+        if isinstance(ms, list) else []
+    if not isinstance(d.get("self"), str):
+        d["self"] = ""
+    return d
+
+
+def self_role(fl):
+    """Role of this machine: the machine that fleet.json "self" names. Empty when unset or not listed."""
+    for m in fl["machines"]:
+        if fl["self"] and m["alias"] == fl["self"]:
+            return str(m.get("role") or "")
+    return ""
+
+
+def find(fl, alias):
+    for m in fl["machines"]:
+        if m["alias"] == alias:
+            return m
+    return None
+
+
+def ev(rec):
+    """One event through tf-events when it loads; never raises."""
+    try:
+        p = os.path.join(HERE, "tf-events")
+        ld = importlib.machinery.SourceFileLoader("tf_events_lib", p)
+        sp = importlib.util.spec_from_loader("tf_events_lib", ld)
+        mod = importlib.util.module_from_spec(sp)
+        ld.exec_module(mod)
+        mod.append(rec)
+    except Exception:  # noqa: BLE001  an event must never break dispatch
+        pass
+
+
+def probe(alias):
+    """Live probe. Returns {ok, rc, ts}; recorded in probes.json. A hang or rc != 0 is a failure."""
+    rc, out = run_cmd(ssh_argv(alias, "echo " + PROBE_WORD))
+    ok = rc == 0 and PROBE_WORD in out
+    rec = {"ok": ok, "rc": rc, "ts": now()}
+    with locked():
+        p = os.path.join(fdir(), "probes.json")
+        db = rjson(p, {})
+        db[alias] = rec
+        wjson(p, db)
+    return rec
+
+
+def lease_status():
+    """{key: expires} for the leases tf-lease lists as held."""
+    rc, out = run_cmd([_bin("TF_LEASE_BIN", "tf-lease"), "status"], tmo=30)
+    res = {}
+    for ln in out.splitlines():
+        m = re.match(r"^lease (\S+) owner=\S+ expires=(\d+)", ln)
+        if m:
+            res[m.group(1)] = int(m.group(2))
+    return res
+
+
+def lease_key(alias, job):
+    return "fleet/%s/%s" % (alias, job)
+
+
+def free_slots(m, leases):
+    pre = "fleet/%s/" % m["alias"]
+    t = now()
+    used = sum(1 for k, exp in leases.items() if k.startswith(pre) and exp > t)
+    return max(int(m.get("slots") or 1), 0) - used
+
+
+# ---- commands
+
+def cmd_self(a):
+    with locked():
+        fl = load_fleet()
+        if not find(fl, a.alias):
+            return die("add it to the fleet first: " + a.alias, 3)
+        fl["self"] = a.alias
+        wjson(fleet_path(), fl)
+    print("this machine: %s (role %s)" % (mhash(a.alias), self_role(fl)))
+    return 0
+
+
+def _needs(s):
+    out = []
+    for x in (s or "").split(","):
+        x = x.strip().lower()
+        if x:
+            if not NEED_RE.match(x):
+                return None
+            out.append(x)
+    return sorted(set(out))
+
+
+def cmd_add(a):
+    if a.from_tailscale:
+        rc, out = run_cmd(seam("TF_FLEET_TAILSCALE", "tailscale") + ["status", "--json"], tmo=20)
+        try:
+            peers = json.loads(out).get("Peer") or {}
+        except (ValueError, AttributeError):
+            return die("tailscale status --json failed or gave no JSON", 4)
+        found = []
+        for p in peers.values():
+            nm = str(p.get("HostName") or "")
+            if ALIAS_RE.match(nm) and str(p.get("OS") or "").lower() not in ("ios", "android"):
+                found.append(nm)
+        found.sort()
+        with locked():
+            fl = load_fleet()
+            new = [n for n in found if not find(fl, n)]
+            for n in new:
+                if a.yes:
+                    fl["machines"].append({"alias": n, "role": "worker", "slots": 1, "may_sleep": False, "needs": []})
+            if a.yes and new:
+                wjson(fleet_path(), fl)
+        for n in new:
+            print(("added " if a.yes else "would add ") + n + " (role worker; change it with remove + add)")
+        if not new:
+            print("no new peers")
+        if new and not a.yes:
+            print("nothing changed; add --yes to confirm")
+        return 0
+    if not a.alias or not ALIAS_RE.match(a.alias):
+        return die("alias: 1-63 chars of letters, digits and . _ - (no leading dash)")
+    if a.role not in ROLES:
+        return die("--role: one of " + ", ".join(ROLES))
+    needs = _needs(a.needs)
+    if needs is None:
+        return die("--needs: comma list of short lowercase words")
+    if a.slots < 1 or a.slots > 64:
+        return die("--slots: 1 to 64")
+    if a.state and not REMOTE_STATE_RE.match(a.state):
+        return die("--state: a relative path of letters, digits and . _ - /")
+    rec = {"alias": a.alias, "role": a.role, "slots": a.slots, "may_sleep": bool(a.may_sleep or a.role == "laptop"),
+           "needs": needs}
+    if a.state:
+        rec["state"] = a.state
+    with locked():
+        fl = load_fleet()
+        old = find(fl, a.alias)
+        if old:
+            old.clear()
+            old.update(rec)
+        else:
+            fl["machines"].append(rec)
+        wjson(fleet_path(), fl)
+    print("%s %s role=%s" % ("updated" if old else "added", mhash(a.alias), a.role))
+    return 0
+
+
+def cmd_remove(a):
+    with locked():
+        fl = load_fleet()
+        m = find(fl, a.alias)
+        if not m:
+            return die("not in the fleet: " + a.alias, 3)
+        fl["machines"].remove(m)
+        wjson(fleet_path(), fl)
+    print("removed " + a.alias)
+    return 0
+
+
+def cmd_list(a):
+    fl = load_fleet()
+    if a.json:
+        print(json.dumps(fl, indent=1, sort_keys=True))
+        return 0
+    print("this machine: %s (role %s)" % (fl["self"] or "unset", self_role(fl) or "-"))
+    for m in fl["machines"]:
+        print("%s role=%s slots=%s may_sleep=%s needs=%s" % (m["alias"], m.get("role"), m.get("slots", 1),
+                                                           "yes" if m.get("may_sleep") else "no",
+                                                           ",".join(m.get("needs") or []) or "-"))
+    if not fl["machines"]:
+        print("no machines")
+    return 0
+
+
+def cmd_probe(a):
+    fl = load_fleet()
+    ms = [find(fl, a.alias)] if a.alias else fl["machines"]
+    if not ms or ms[0] is None:
+        return die("not in the fleet: " + str(a.alias), 3)
+    bad = 0
+    for m in ms:
+        r = probe(m["alias"])
+        print("%s %s" % (m["alias"], "ok" if r["ok"] else ("asleep" if m.get("may_sleep") else "fail") + " rc=%d" % r["rc"]))
+        bad += 0 if r["ok"] else 1
+    return 0 if not bad else 4
+
+
+def cmd_pick(a):
+    fl = load_fleet()
+    need = _needs(a.needs)
+    if need is None:
+        return die("--needs: comma list of short lowercase words")
+    if a.role and a.role not in ROLES:
+        return die("--role: one of " + ", ".join(ROLES))
+    cands = [m for m in fl["machines"] if (not a.role or m.get("role") == a.role) and set(need) <= set(m.get("needs") or [])]
+    if a.owner:
+        cands.sort(key=lambda m: 0 if m["alias"] == a.owner else 1)  # stable: the rest keep fleet order
+    leases = lease_status()
+    for m in cands:
+        if free_slots(m, leases) < 1:
+            continue
+        if probe(m["alias"])["ok"]:
+            print(m["alias"])
+            return 0
+    return die("no machine fits (role, needs, live probe, free slot)", 3)
+
+
+def cmd_run(a, rest):
+    if not rest or len(rest) != 1:
+        return die("run <alias> --job KEY [...] -- <envelope file>")
+    if not JOB_RE.match(a.job or ""):
+        return die("--job: 1-80 chars of letters, digits and . _ -")
+    fl = load_fleet()
+    m = find(fl, a.alias)
+    if not m:
+        return die("not in the fleet: " + a.alias, 3)
+    env_path = rest[0]
+    rc, out = run_cmd([sys.executable, "-I", _bin("TF_ENVELOPE_BIN", "tf-envelope"), "check", env_path], tmo=30)
+    if rc != 0:
+        return die("envelope invalid: " + out.strip()[:200], 6)
+    try:
+        with open(env_path, encoding="utf-8") as f:
+            body = f.read()
+    except OSError as e:
+        return die("cannot read envelope: %s" % e)
+    key = lease_key(a.alias, a.job)
+    held = lease_status()
+    if held.get(key, 0) > now():
+        return die("job %s is already running on %s" % (a.job, a.alias), 3)
+    if free_slots(m, held) < 1:
+        return die("no free slot on " + a.alias, 3)
+    if not probe(a.alias)["ok"]:
+        print("no dispatch: probe failed for " + a.alias)
+        ev({"event": "tf.fleet", "task_id": a.job, "status": "no-dispatch"})
+        return 4
+    claim = [_bin("TF_LEASE_BIN", "tf-lease"), "claim", key, "--owner", "fleet:" + a.alias, "--ttl", str(LEASE_TTL)]
+    for opt, v in (("--mission", a.mission), ("--step", a.step), ("--project", a.project)):
+        if v:
+            claim += [opt, v]
+    rc, out = run_cmd(claim, tmo=30)
+    if rc != 0:
+        return die("lease not taken: " + out.strip()[:200], 3)
+    remote = "tf-fleet accept --job " + shlex.quote(a.job)
+    if a.repo:
+        remote += " --repo " + shlex.quote(a.repo)
+    if a.model:
+        remote += " --model " + shlex.quote(a.model)
+    rc, out = run_cmd(ssh_argv(a.alias, remote), input=body)
+    if rc != 0:
+        run_cmd([_bin("TF_LEASE_BIN", "tf-lease"), "release", key, "--owner", "fleet:" + a.alias], tmo=30)
+        return die("dispatch failed rc=%d: %s" % (rc, out.strip()[:200]), 4)
+    with locked():
+        p = os.path.join(fdir(), "runs.json")
+        db = rjson(p, {})
+        db[key] = {"alias": a.alias, "job": a.job, "claimed": now(), "mission": a.mission, "step": a.step,
+                   "project": a.project, "released": False}
+        wjson(p, db)
+    ev({"event": "tf.fleet", "task_id": a.job, "status": "dispatched"})
+    print("dispatched %s to %s" % (a.job, mhash(a.alias)))
+    return 0
+
+
+def cmd_accept(a):
+    """Remote side. The envelope arrives on stdin; the worker starts detached and this call returns at once."""
+    if not JOB_RE.match(a.job or ""):
+        return die("--job: 1-80 chars of letters, digits and . _ -")
+    body = sys.stdin.read(20000)
+    d = os.path.join(fdir(), "accepted")
+    os.makedirs(d, exist_ok=True)
+    ep = os.path.join(d, a.job + ".envelope.json")
+    with open(ep, "w", encoding="utf-8") as f:
+        f.write(body)
+    rc, out = run_cmd([sys.executable, "-I", _bin("TF_ENVELOPE_BIN", "tf-envelope"), "check", ep], tmo=30)
+    if rc != 0:
+        return die("envelope invalid: " + out.strip()[:200], 4)
+    repo = os.path.abspath(a.repo) if a.repo else os.getcwd()
+    if not os.path.isdir(repo):
+        return die("repo checkout not found", 4)
+    env = json.loads(body)
+    prompt = ("Do this task and stay lean. Intent: %s. Read only these pointers first: %s. Budget %s tokens. "
+              "Finish with a draft pull request or a short report." % (env.get("intent"), " ".join(env.get("context_refs") or []),
+                                                                       env.get("budget")))
+    argv = seam("TF_FLEET_CLAUDE", "claude") + ["-p", prompt]
+    if a.model:
+        argv += ["--model", a.model]
+    log = open(os.path.join(d, a.job + ".log"), "ab")
+    try:
+        p = subprocess.Popen(argv, cwd=repo, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                             start_new_session=True)
+    except OSError as e:
+        return die("cannot start the worker: %s" % e, 4)
+    finally:
+        log.close()
+    ev({"event": "tf.fleet", "task_id": a.job, "status": "accepted"})
+    print("accepted %s pid %d" % (a.job, p.pid))
+    return 0
+
+
+def _newest_event_ts(alias):
+    """Newest collected event time for this machine (0 when none)."""
+    d = os.path.join(fdir(), mhash(alias), "events")
+    best = 0.0
+    try:
+        names = sorted(os.listdir(d))[-3:]  # the newest day files are enough
+    except OSError:
+        return 0.0
+    for nm in names:
+        try:
+            with open(os.path.join(d, nm), encoding="utf-8") as f:
+                for ln in f:
+                    try:
+                        t = json.loads(ln).get("ts")
+                    except (ValueError, AttributeError):
+                        continue
+                    if isinstance(t, (int, float)) and not isinstance(t, bool):
+                        best = max(best, float(t))
+        except OSError:
+            continue
+    return best
+
+
+def tick(now_ts=None):
+    """Daemon seam. A run silent for SILENT seconds: release its lease, re-queue its step once. Returns action strings."""
+    t = now() if now_ts is None else float(now_ts)
+    acts = []
+    with locked():
+        p = os.path.join(fdir(), "runs.json")
+        db = rjson(p, {})
+        for key, r in sorted(db.items()):
+            if t - max(float(r.get("claimed") or 0), _newest_event_ts(r["alias"])) < SILENT:
+                continue
+            if not r.get("released"):
+                rc, _ = run_cmd([_bin("TF_LEASE_BIN", "tf-lease"), "release", key, "--owner", "fleet:" + r["alias"]], tmo=30)
+                if rc != 0:
+                    acts.append("release failed " + key + " (will retry)")
+                    continue
+                r["released"] = True
+                acts.append("released " + key)
+            if r.get("step"):
+                args = ["step", r["step"], "todo", "--note", "silent 15 min on %s; released" % mhash(r["alias"])]
+                if r.get("project"):
+                    args += ["--project", r["project"]]
+                rc, _ = run_cmd([_bin("TF_MISSION_BIN", "tf-mission")] + args, tmo=60)
+                if rc != 0:
+                    acts.append("requeue failed " + key + " (will retry)")
+                    continue
+                acts.append("requeued " + key)
+            del db[key]  # gone: it cannot be released or re-queued twice
+            ev({"event": "tf.fleet", "task_id": r.get("job"), "status": "silent-released"})
+        wjson(p, db)
+    return acts
+
+
+def cmd_checkfail(a):
+    if not JOB_RE.match(a.job):
+        return die("job: 1-80 chars of letters, digits and . _ -")
+    with locked():
+        p = os.path.join(fdir(), "fails.json")
+        db = rjson(p, {})
+        db[a.job] = min(int(db.get(a.job, 0)) + 1, 9)
+        wjson(p, db)
+    print(db[a.job])
+    return 0
+
+
+def cmd_route(a):
+    if not JOB_RE.match(a.job):
+        return die("job: 1-80 chars of letters, digits and . _ -")
+    n = int(rjson(os.path.join(fdir(), "fails.json"), {}).get(a.job, 0))
+    rc, out = run_cmd([sys.executable, "-I", _bin("TF_ROUTE_BIN", "tf-route"), "--fails", str(n), a.task], tmo=60)
+    sys.stdout.write(out)
+    return 0 if rc == 0 else 4
+
+
+def cmd_research(a):
+    path = a.file or os.path.join(state(), "research.jsonl")
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = [ln.strip() for ln in f if ln.strip()]
+    except OSError:
+        print("no research file")
+        return 0
+    made = 0
+    with locked():
+        p = os.path.join(fdir(), "research-done.json")
+        done = rjson(p, {})
+        for ln in lines:
+            h = hashlib.sha256(ln.encode("utf-8")).hexdigest()[:16]
+            try:
+                r = json.loads(ln)
+            except ValueError:
+                continue
+            if not isinstance(r, dict) or h in done:
+                continue
+            what = str(r.get("what") or r.get("title") or r.get("topic") or "").strip()[:200]
+            if not what:
+                continue
+            nxt = str(r.get("next") or "read the finding and decide").strip()[:200]
+            rc, out = run_cmd([_bin("TF_MISSION_BIN", "tf-mission"), "backlog", what, "--owner", "research", "--prio",
+                               "P3", "--next", nxt], tmo=60)
+            if rc != 0:
+                print("backlog failed for a line; will retry", file=sys.stderr)
+                continue
+            done[h] = now()
+            wjson(p, done)  # saved per line: a crash later cannot repeat an item
+            made += 1
+    print("backlog items added: %d" % made)
+    return 0
+
+
+class P(argparse.ArgumentParser):
+    def error(self, m):
+        raise ValueError(m)
+
+
+def main(argv):
+    rest = []
+    if "--" in argv:
+        i = argv.index("--")
+        argv, rest = argv[:i], argv[i + 1:]
+    p = P(prog="tf-fleet")
+    sp = p.add_subparsers(dest="cmd", required=True)
+    s = sp.add_parser("self")
+    s.add_argument("alias")
+    s = sp.add_parser("add")
+    s.add_argument("alias", nargs="?")
+    s.add_argument("--role", default="worker")
+    s.add_argument("--slots", type=int, default=1)
+    s.add_argument("--may-sleep", action="store_true")
+    s.add_argument("--needs", default="")
+    s.add_argument("--state")
+    s.add_argument("--from-tailscale", action="store_true")
+    s.add_argument("--yes", action="store_true")
+    s = sp.add_parser("remove")
+    s.add_argument("alias")
+    s = sp.add_parser("list")
+    s.add_argument("--json", action="store_true")
+    s = sp.add_parser("probe")
+    s.add_argument("alias", nargs="?")
+    s = sp.add_parser("pick")
+    s.add_argument("--needs", default="")
+    s.add_argument("--role")
+    s.add_argument("--owner")
+    s = sp.add_parser("run")
+    s.add_argument("alias")
+    for o in ("--job", "--mission", "--step", "--project", "--repo", "--model"):
+        s.add_argument(o)
+    s = sp.add_parser("accept")
+    for o in ("--job", "--repo", "--model"):
+        s.add_argument(o)
+    s = sp.add_parser("tick")
+    s.add_argument("--now", type=float)
+    s = sp.add_parser("checkfail")
+    s.add_argument("job")
+    s = sp.add_parser("route")
+    s.add_argument("job")
+    s.add_argument("task")
+    s = sp.add_parser("research-tick")
+    s.add_argument("--file")
+    try:
+        a = p.parse_args(argv)
+    except SystemExit as e:
+        return 0 if e.code in (0, None) else 6
+    except ValueError as e:
+        return die(str(e))
+    if a.cmd == "run":
+        return cmd_run(a, rest)
+    if rest and a.cmd != "run":
+        return die("unexpected arguments after --")
+    if a.cmd == "tick":
+        for line in tick(a.now):
+            print(line)
+        return 0
+    fn = {"self": cmd_self, "add": cmd_add, "remove": cmd_remove, "list": cmd_list, "probe": cmd_probe,
+          "pick": cmd_pick, "accept": cmd_accept, "checkfail": cmd_checkfail, "route": cmd_route,
+          "research-tick": cmd_research}[a.cmd]
+    return fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -10,7 +10,8 @@ if ! command -v ok >/dev/null 2>&1; then
 fi
 TFX="$(mktemp -d)"
 TFX_OLD_STATE="${TF_STATE-}"; TFX_OLD_HOME="${HOME-}"; TFX_OLD_TEST="${TF_TEST-}"
-export TF_STATE="$TFX/state" HOME="$TFX/home" TF_TEST=1; mkdir -p "$TF_STATE" "$HOME"
+TFX_OLD_COORD="${TF_COORD_DIR-}"
+export TF_STATE="$TFX/state" HOME="$TFX/home" TF_TEST=1 TF_COORD_DIR="$TFX/coord"; mkdir -p "$TF_STATE" "$HOME" "$TF_COORD_DIR"; : > "$TF_STATE/.tf-test-marker"
 BIN="$D/plugins/tierflow/bin"
 TF="$BIN/tf"; TS="$BIN/tf-stop"; EVL="$BIN/tf-events"; MIS="$BIN/tf-mission"
 TFC(){ python3 "$TF" "$@"; }
@@ -122,11 +123,12 @@ has "$(cat "$TFX/open.log" 2>/dev/null)" "now.html" "tf open launches the opener
 rm -rf "$TF_STATE/missions" "$TF_STATE/stop" "$TF_STATE/now.html"
 
 # --- switch / undo
-for c in switch undo; do
-  rc=0; out="$(TFC $c 2>&1)" || rc=$?
-  eq "$rc" "3" "tf $c rc"
-  eq "$out" "Switches come in 1.11, undo in 1.12. Nothing changed." "tf $c text"
-done
+# 1.11+: tf switch and tf undo hand over to tf-switch and tf-undo
+out="$(TFC switch show 2>&1)"; has "$out" "merge-main" "tf switch show lists the switches"
+rc=0; out="$(TFC undo list 2>&1)" || rc=$?
+case "$rc" in 0|3) ok;; *) echo "FAIL: tf undo list rc $rc: $out"; exit 1;; esac
+rc=0; out="$(TFC switch deploy off </dev/null 2>&1)" || rc=$?
+eq "$rc" "6" "tf switch change refused without a terminal"
 
 # --- tf init: one step per call, exact format
 mkdir -p "$TFX/repoA/sub" "$TFX/repoB"
@@ -161,7 +163,7 @@ eq "$rc" "3" "init: step 3 done without a preset waits"
 has "$out" "[Step 3/5]" "init: still on step 3"
 rc=0; out="$(INIT preset careful </dev/null)" || rc=$?
 eq "$rc" "6" "init: preset refused without a TTY"
-has "$out" "tierflow init preset careful" "init: prints the owner-run line"
+has "$out" "terminal" "init: preset says it needs a real terminal (tf-switch gate)"
 [ ! -e "$TF_STATE/preset.json" ] && ok || { echo "FAIL: preset written without TTY"; exit 1; }
 cat > "$TFX/ptyrun.py" <<'PYEOF'
 import os, pty, subprocess, sys, time
@@ -188,7 +190,7 @@ PYEOF
 rc=0; python3 "$TFX/ptyrun.py" wrong "$TFX/repoA/sub" python3 "$TF" init preset careful >/dev/null || rc=$?
 eq "$rc" "6" "init: wrong typed word refused on a TTY"
 [ ! -e "$TF_STATE/preset.json" ] && ok || { echo "FAIL: preset written on wrong word"; exit 1; }
-rc=0; python3 "$TFX/ptyrun.py" careful "$TFX/repoA/sub" python3 "$TF" init preset careful >/dev/null || rc=$?
+rc=0; : > "$TF_STATE/.tf-test-marker"; TF_TEST=1 TF_SWITCH_PROC=bash TF_OWNER_NONCE=careful python3 "$TFX/ptyrun.py" careful "$TFX/repoA/sub" python3 "$TF" init preset careful >/dev/null || rc=$?
 eq "$rc" "0" "init: preset accepted on a TTY with the typed word"
 eq "$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["preset"])' "$TF_STATE/preset.json")" "careful" "init: preset.json written"
 out="$(INIT done)"; has "$out" "[Step 4/5]" "init: step 4"
@@ -254,7 +256,7 @@ eq "$rc" "6" "tf stop --resume without a TTY rc 6 too"
 rc=0; python3 "$TFX/ptyrun.py" nope "$TFX" python3 "$TS" --resume >/dev/null || rc=$?
 eq "$rc" "6" "resume with the wrong word rc 6"
 [ -e "$TF_STATE/stop/ALL" ] && ok || { echo "FAIL: wrong word cleared the stop"; exit 1; }
-rc=0; python3 "$TFX/ptyrun.py" resume "$TFX" python3 "$TS" --resume >/dev/null || rc=$?
+rc=0; TF_TEST=1 TF_SWITCH_PROC=bash TF_OWNER_NONCE=resume python3 "$TFX/ptyrun.py" resume "$TFX" python3 "$TS" --resume >/dev/null || rc=$?
 eq "$rc" "0" "resume with a TTY and the typed word rc 0"
 [ ! -e "$TF_STATE/stop/ALL" ] && ok || { echo "FAIL: resume left the stop file"; exit 1; }
 # one session; a hostile id never becomes a path
@@ -302,5 +304,6 @@ rm -rf "$TFX"
 if [ -n "$TFX_OLD_STATE" ]; then export TF_STATE="$TFX_OLD_STATE"; else unset TF_STATE; fi
 if [ -n "$TFX_OLD_HOME" ]; then export HOME="$TFX_OLD_HOME"; else unset HOME; fi
 if [ -n "$TFX_OLD_TEST" ]; then export TF_TEST="$TFX_OLD_TEST"; else unset TF_TEST; fi
+if [ -n "$TFX_OLD_COORD" ]; then export TF_COORD_DIR="$TFX_OLD_COORD"; else unset TF_COORD_DIR; fi
 unset TFX_BIN TF_INIT_DOCTOR TF_INIT_TAILSCALE_JSON
 if [ -n "${TFX_STANDALONE-}" ]; then echo "v110-tf: $n checks passed"; fi

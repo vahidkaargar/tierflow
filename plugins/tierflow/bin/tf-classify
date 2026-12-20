@@ -1,0 +1,520 @@
+#!/usr/bin/env python3
+"""tf-classify: sorts overlaps between workspace items and TierFlow into 4 kinds. Python 3.9+, stdlib only.
+
+CLI:
+  tf-classify run [--json]   read $TF_STATE/inventory/items.json, classify, write inventory/clashes.json,
+                             add one tf.clash event per NEW clash (kind and exactness only, no paths, no names).
+                             rc 0 ok, 3 no inventory yet (run tf-inventory scan first), 6 usage
+
+Library (load with importlib SourceFileLoader):
+  classify(items, tierflow_items=None, events=None, bursts=None) -> list[clash]
+    items          inventory items (T1 format). Items with scope "tierflow" are skipped.
+    tierflow_items TierFlow job records; None = units/jobs.json next to this tool.
+    events         tf-events records; bursts = [{"watcher": name, "ts": t}] from file mtime bursts.
+  clash = {id, kind 1-4, kind_name, a (item), b (TierFlow job or rule), evidence [{source, line_or_value}],
+           exact bool, confidence, rule}
+
+The kinds:
+  1 same job twice      job tags overlap. Exact only when the trigger is also the same: event + overlapping matcher,
+                        same schedule/watchpath/startup/keepalive value, or the same statusLine slot.
+  2 opposite rules      one topic (force-push, deploy, tests ...) with opposite polarity. Always advice.
+  3 same file or lock   equal realpath, lock file, port, launchd label, or overlapping branch prefix. Exact.
+  4 watcher loop        A writes what B watches and back (cycle of 2-4 watchers, one of them TierFlow). Exact only
+                        when events or mtime bursts alternate across the cycle within 10 minutes.
+Never exact: planned TierFlow jobs, jobs that are disabled or failing. "unknown", empty and relative paths never match.
+"""
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+try:
+    import tf_gate as _gate  # one gate for every test seam; missing => seams off
+except ImportError:
+    _gate = None
+KIND_NAMES = {1: "same-job", 2: "opposite-rules", 3: "same-file", 4: "watcher-loop"}
+WINDOW = 600
+
+TAG_WORDS = {
+    "test-watch": r"test[- _]?watch|watch(?:es|ing)?\s+(?:the\s+)?tests?|autotest|auto-test|pytest-watch|\bptw\b|(?:jest|vitest|karma)\b.*--watch|tests?\s+on\s+(?:file\s+)?(?:change|save)",
+    "kill-switch": r"kill[- ]?switch|emergency[- ]stop|panic[- ]button|stop[- ]all\b|halt[- ]all",
+    "event-log": r"event[- ]?log|audit[- ]?log|telemetry|session[- ]?log|tool[- ]?call[s]?\s+(?:log|trace)",
+    "status-line": r"status[- ]?line",
+    "flake-rerun": r"flak(?:e|y)|rerun\s+failed|retry\s+(?:failed|flaky)\s+tests?",
+    "stall-guard": r"\bstall|\bhung\b|\bhang(?:s|ing)?\b|\bstuck\b|watchdog|loop[- ]?(?:guard|detect)|idle[- ]timeout",
+    "budget": r"budget|token[- ](?:limit|cap)|spend(?:ing)?[- ](?:limit|cap)|cost[- ](?:cap|limit)|usage[- ](?:cap|limit)",
+    "perms": r"permissions?\s+(?:rules?|allow|prompts?|settings)|allow[- ]?list|auto[- ]?approve|\bperms\b",
+    "code-index": r"graphify|codebase[- ]memory|code[- ]?(?:index|graph|intelligence)|ctags|symbol index",
+    "self-improve": r"self[- ]?improv|self[- ]?learn|auto[- ]?improv|task[- ]observer|learns?\s+from\s+(?:its\s+)?(?:mistakes|failures)",
+    "tuning": r"auto[- ]?tun|\btuning\b|\btunes?\b|hyper-?param",
+    "decision-log": r"decision[- ]?log|\badr\b|architecture decision",
+    "worktree-run": r"worktree",
+}
+TAG_RE = {k: re.compile(v, re.I) for k, v in TAG_WORDS.items()}
+
+TOPICS = [
+    ("force-push", r"force[- ]?push|push\s+(?:-f\b|--force)|--force-with-lease"),
+    ("merge-main", r"merg\w*\b.*\b(?:main|master|default branch)\b|push\w*\s+(?:\w+\s+)?(?:to\s+)?(?:main|master)\b"),
+    ("deploy", r"\bdeploy"),
+    ("wipe-logs", r"wipe[- ]logs?|(?:clear|truncate|delete|purge)\s+(?:the\s+)?logs?\b"),
+    ("delete", r"\brm\s+-rf?\b|\bdelet|git clean"),
+    ("spend", r"\bspend|paid\s+(?:api|calls?)|billing"),
+    ("tests", r"run\s+(?:the\s+)?tests?|test\s+suite|tests?\s+before"),
+    ("backup", r"back\s?up"),
+]
+TOPIC_RE = [(k, re.compile(v, re.I)) for k, v in TOPICS]
+NEVER_RE = re.compile(r"\b(?:never|do not|don'?t|must not|mustn'?t|forbidden|prohibit\w*|deny|denied|blocks?|blocked)\b", re.I)
+ALLOW_RE = re.compile(r"\b(?:always|must|allow(?:ed|s)?|permit(?:ted)?|auto[- ]?(?:approve|merge|deploy|accept|push)|without (?:asking|confirm\w*|approval)|ok to)\b", re.I)
+
+
+def state_dir():
+    return os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+
+
+def jobs_path():
+    if _gate and _gate.seam("TF_CLASSIFY_JOBS"):
+        return _gate.seam("TF_CLASSIFY_JOBS")
+    return os.path.join(os.path.dirname(HERE), "units", "jobs.json")
+
+
+def load_jobs():
+    try:
+        with open(jobs_path(), encoding="utf-8") as f:
+            d = json.load(f)
+        return d.get("jobs") or [], d.get("rules") or []
+    except (OSError, ValueError):
+        return [], []
+
+
+def _lst(v):
+    if v is None:
+        return []
+    if isinstance(v, (list, tuple)):
+        return list(v)
+    return [v]
+
+
+def _real(p):
+    """Absolute realpath, or None for unknown, empty and relative values. Never matches then."""
+    if not isinstance(p, str):
+        return None
+    p = p.strip()
+    if not p or p.lower() == "unknown":
+        return None
+    p = os.path.expanduser(p.replace("$TF_STATE", state_dir()))
+    if not os.path.isabs(p):
+        return None
+    if any(ch in p for ch in "*?["):
+        d, b = os.path.split(p)
+        return os.path.join(os.path.realpath(d), b)
+    return os.path.realpath(p)
+
+
+def _reals(v):
+    return [r for r in (_real(x) for x in _lst(v)) if r]
+
+
+def _ports(v):
+    out = []
+    for x in _lst(v):
+        s = str(x).strip()
+        if s.isdigit():
+            out.append(s)
+    return out
+
+
+def _plain(v):
+    return [s.strip() for s in (str(x) for x in _lst(v)) if s.strip() and s.strip().lower() != "unknown"]
+
+
+def _norm(s):
+    return re.sub(r"[.\s_]+", "-", str(s).strip().lower())
+
+
+def _sha(*parts):
+    return hashlib.sha256("|".join(str(p) for p in parts).encode("utf-8", "replace")).hexdigest()[:12]
+
+
+def _branch_match(x, y):
+    if x == y:
+        return True
+    for p, q in ((x, y), (y, x)):
+        if p.endswith("*") and len(p) > 3 and q.startswith(p[:-1]):
+            return True
+    return False
+
+
+# ---- normalised views
+
+def _view_item(it):
+    t = it.get("touches") if isinstance(it.get("touches"), dict) else {}
+    trig = [x for x in _lst(it.get("triggers")) if isinstance(x, dict)]
+    text = (str(it.get("name") or "") + " " + str(it.get("does") or ""))
+    tags = set(k for k, rx in TAG_RE.items() if rx.search(text))
+    if str(it.get("name")) == "statusLine":
+        tags.add("status-line")
+    writes = _reals(t.get("files"))
+    return {"key": "i:" + str(it.get("id") or it.get("name")), "id": str(it.get("id") or ""), "name": str(it.get("name") or ""),
+            "kind": it.get("kind"), "scope": it.get("scope"), "is_tf": False, "tags": tags, "triggers": trig,
+            "files": writes, "locks": _reals(t.get("locks")), "ports": _ports(t.get("ports")),
+            "branches": _plain(t.get("branches")),
+            "label": str(it.get("name")) if it.get("kind") == "launchd" else None,
+            "writes": writes, "watches": _watches(trig), "bad": None, "raw": it}
+
+
+def _watches(trig):
+    return [r for r in (_real(x.get("value")) for x in trig if x.get("type") == "watchpath") if r]
+
+
+def _view_job(j):
+    t = j.get("touches") if isinstance(j.get("touches"), dict) else {}
+    trig = [x for x in _lst(j.get("triggers")) if isinstance(x, dict)]
+    files = _reals(t.get("files"))
+    bad = None
+    if j.get("planned"):
+        bad = "planned"
+    elif j.get("enabled") is False:
+        bad = "disabled"
+    elif str(j.get("status") or "").lower() in ("disabled", "failing", "off", "broken"):
+        bad = str(j.get("status")).lower()
+    return {"key": "j:" + str(j.get("name")), "id": "tf:" + str(j.get("name")), "name": str(j.get("name") or ""),
+            "kind": "tierflow", "scope": "tierflow", "is_tf": True, "tags": set(j.get("tags") or []), "triggers": trig,
+            "files": files, "locks": _reals(t.get("locks")), "ports": _ports(t.get("ports")),
+            "branches": _plain(t.get("branches")), "label": j.get("label"),
+            "writes": _reals(j.get("writes")) + files, "watches": _reals(j.get("watches")) + _watches(trig),
+            "bad": bad, "raw": j}
+
+
+def _ref(v):
+    return {"id": v["id"], "name": v["name"], "kind": v["kind"], "scope": v["scope"]}
+
+
+def _clash(kind, a, b, evidence, exact, conf, rule, extra=""):
+    if b.get("bad") and b["is_tf"]:
+        exact = False
+        conf = min(conf, 0.2)
+        evidence = evidence + [{"source": "tierflow:%s.status" % b["name"], "line_or_value": b["bad"]}]
+    return {"id": _sha(kind, a["key"], b["key"], extra), "kind": kind, "kind_name": KIND_NAMES[kind], "a": _ref(a),
+            "b": _ref(b), "evidence": evidence, "exact": bool(exact), "confidence": conf, "rule": rule}
+
+
+# ---- kind 1
+
+def _trig_parts(trig):
+    ev, mt, other = set(), set(), set()
+    for x in trig:
+        ty, val = str(x.get("type")), str(x.get("value") or "").strip()
+        if not val or val.lower() == "unknown":
+            continue
+        if ty == "event":
+            ev.add(val)
+        elif ty == "matcher":
+            mt.update(p.strip() for p in val.split("|") if p.strip())
+        elif ty in ("schedule", "startup", "keepalive", "session"):
+            other.add((ty, re.sub(r"\s+", " ", val)))
+        elif ty == "watchpath":
+            r = _real(val)
+            if r:
+                other.add((ty, r))
+    return ev, mt, other
+
+
+def _same_trigger(a, b):
+    ea, ma, oa = _trig_parts(a["triggers"])
+    eb, mb, ob = _trig_parts(b["triggers"])
+    both_ev = ea & eb
+    if both_ev:
+        ma2, mb2 = ma or {"*"}, mb or {"*"}
+        if "*" in ma2 or "*" in mb2 or ma2 & mb2:
+            m = sorted((ma2 & mb2) or ma2)
+            return "same event and matcher overlap (%s / %s)" % ("|".join(sorted(both_ev)), "|".join(m))
+    if ("session", "statusLine") in oa and ("session", "statusLine") in ob:
+        return "same statusLine slot"
+    for ty, val in sorted(oa & ob):
+        if ty == "session":
+            continue
+        return "same %s trigger (%s)" % (ty, val)
+    return None
+
+
+def _kind1(items, jobs):
+    out = []
+    for it in items:
+        if not it["tags"]:
+            continue
+        for j in jobs:
+            shared = sorted(it["tags"] & j["tags"])
+            if not shared:
+                continue
+            same = _same_trigger(it, j)
+            ev = [{"source": "job-tag", "line_or_value": ",".join(shared)},
+                  {"source": "item:%s" % it["name"], "line_or_value": str(it["raw"].get("does") or it["name"])[:200]},
+                  {"source": "tierflow:%s" % j["name"], "line_or_value": ",".join(sorted(j["tags"]))}]
+            if same:
+                ev.append({"source": "trigger", "line_or_value": same})
+                rule = "same job (%s) + %s" % (",".join(shared), same)
+            else:
+                rule = "same job (%s) but the trigger differs or is unknown: advice only" % ",".join(shared)
+            out.append(_clash(1, it, j, ev, bool(same), 0.9 if same else 0.4, rule))
+    return out
+
+
+# ---- kind 2
+
+def _topic_of(text):
+    best = None
+    for name, rx in TOPIC_RE:
+        m = rx.search(text)
+        if m and (best is None or m.start() < best[0]):
+            best = (m.start(), name)
+    return best[1] if best else None
+
+
+def _polarity(text):
+    if NEVER_RE.search(text):
+        return "never"
+    if ALLOW_RE.search(text):
+        return "always"
+    return None
+
+
+def _kind2(items, rules):
+    out = []
+    by_topic = {r.get("topic"): r for r in rules}
+    for it in items:
+        line = str(it["raw"].get("does") or "")
+        topic, pol = _topic_of(line), _polarity(line)
+        r = by_topic.get(topic) if topic else None
+        if not r or not pol or pol == r.get("polarity"):
+            continue
+        b = {"key": "r:" + topic, "id": "tf:rule:" + topic, "name": "tf-rule-" + topic, "kind": "rule", "scope": "tierflow",
+             "is_tf": True, "bad": None}
+        ev = [{"source": "item:%s" % it["name"], "line_or_value": line[:200]},
+              {"source": "tierflow:rule", "line_or_value": str(r.get("text"))[:200]}]
+        out.append(_clash(2, it, b, ev, False, 0.4,
+                          "opposite rules on '%s': item says %s, TierFlow says %s (advice only)" % (topic, pol, r.get("polarity"))))
+    return out
+
+
+# ---- kind 3
+
+def _kind3(items, jobs):
+    out = []
+    for it in items:
+        for j in jobs:
+            hits = []  # (rule, a value, b value)
+            for x in it["files"]:
+                if x in j["files"]:
+                    hits.append(("equal realpath", x, x))
+            for x in it["locks"]:
+                if x in j["locks"]:
+                    hits.append(("equal lock file", x, x))
+            for x in it["ports"]:
+                if x in j["ports"]:
+                    hits.append(("equal port", x, x))
+            if it["label"] and j.get("label") and it["label"] == j["label"]:
+                hits.append(("equal launchd label", it["label"], j["label"]))
+            for x in it["branches"]:
+                for y in j["branches"]:
+                    if _branch_match(x, y):
+                        hits.append(("branch prefix overlap", x, y))
+            if not hits:
+                continue
+            ev = []
+            for rule, x, y in hits:
+                ev.append({"source": "item:%s" % it["name"], "line_or_value": x})
+                ev.append({"source": "tierflow:%s" % j["name"], "line_or_value": y})
+            rules = sorted(set(h[0] for h in hits))
+            out.append(_clash(3, it, j, ev, True, 0.95, "; ".join(rules)))
+    return out
+
+
+# ---- kind 4
+
+def _under(w, p):
+    return w == p or w.startswith(p.rstrip("/") + "/") or (any(c in p for c in "*?[") and __import__("fnmatch").fnmatch(w, p))
+
+
+def _cycles(nodes, adj):
+    found = {}
+    for t in nodes:
+        if not t["is_tf"]:
+            continue
+        stack = [(t["key"], [t["key"]])]
+        while stack:
+            cur, path = stack.pop()
+            for nxt in adj.get(cur, ()):
+                if nxt == t["key"] and len(path) >= 2:
+                    found.setdefault(frozenset(path), list(path))
+                elif nxt not in path and len(path) < 4:
+                    stack.append((nxt, path + [nxt]))
+    return list(found.values())
+
+
+def _timeline(events, bursts, nodes):
+    names = {}
+    for n in nodes:
+        names.setdefault(_norm(n["name"]), n["key"])
+    tl = []
+    for rec in list(events or []):
+        if not isinstance(rec, dict) or not isinstance(rec.get("ts"), (int, float)):
+            continue
+        for f in ("watcher", "actor", "agent", "tool", "event"):
+            v = rec.get(f)
+            if isinstance(v, str) and _norm(v) in names:
+                tl.append((float(rec["ts"]), names[_norm(v)]))
+                break
+    for rec in list(bursts or []):
+        if isinstance(rec, dict) and isinstance(rec.get("ts"), (int, float)) and _norm(rec.get("watcher", "")) in names:
+            tl.append((float(rec["ts"]), names[_norm(rec["watcher"])]))
+    tl.sort()
+    return tl
+
+
+def _confirm(cyc, edges, tl):
+    seq = [(ts, k) for ts, k in tl if k in cyc]
+    for i in range(len(seq)):
+        col = []
+        for ts, k in seq[i:]:
+            if ts - seq[i][0] > WINDOW:
+                break
+            if not col or col[-1] != k:
+                col.append(k)
+        for j in range(len(col) - 2):
+            if (col[j], col[j + 1]) in edges and (col[j + 1], col[j + 2]) in edges:
+                return col[j:j + 3]
+    return None
+
+
+def _kind4(items, jobs, events, bursts):
+    nodes = [n for n in items + jobs if n["writes"] or n["watches"]]
+    adj, edges = {}, set()
+    for a in nodes:
+        for b in nodes:
+            if a is b:
+                continue
+            if any(_under(w, p) for w in a["writes"] for p in b["watches"]):
+                adj.setdefault(a["key"], []).append(b["key"])
+                edges.add((a["key"], b["key"]))
+    cycles = _cycles(nodes, adj)
+    if not cycles:
+        return []
+    bykey = dict((n["key"], n) for n in nodes)
+    tl = _timeline(events, bursts, nodes)
+    out = []
+    for cyc in cycles:
+        members = [bykey[k] for k in cyc]
+        third = sorted((m for m in members if not m["is_tf"]), key=lambda m: m["key"])
+        tfs = sorted((m for m in members if m["is_tf"]), key=lambda m: m["key"])
+        if not third or not tfs:
+            continue
+        ev = []
+        for x, y in zip(cyc, cyc[1:] + cyc[:1]):
+            ev.append({"source": "graph", "line_or_value": "%s writes what %s watches" % (bykey[x]["name"], bykey[y]["name"])})
+        got = _confirm(set(cyc), edges, tl)
+        if got:
+            ev.append({"source": "events", "line_or_value": "alternating: " + ", ".join(bykey[k]["name"] for k in got)})
+            rule = "watcher loop confirmed by alternating events within 10 min"
+        else:
+            rule = "watcher loop (each writes what the next watches), no confirming events: advice only"
+        out.append(_clash(4, third[0], tfs[0], ev, bool(got), 0.85 if got else 0.35, rule, extra="|".join(sorted(cyc))))
+    return out
+
+
+# ---- entry
+
+def classify(items, tierflow_items=None, events=None, bursts=None):
+    jl, rules = load_jobs()
+    if tierflow_items is None:
+        tierflow_items = jl
+    jobs = [_view_job(j) for j in tierflow_items if isinstance(j, dict)]
+    its = [_view_item(i) for i in (items or []) if isinstance(i, dict) and i.get("scope") != "tierflow"]
+    out = _kind1(its, jobs) + _kind2(its, rules) + _kind3(its, jobs) + _kind4(its, jobs, events, bursts)
+    seen, res = set(), []
+    for c in out:
+        if c["id"] not in seen:
+            seen.add(c["id"])
+            res.append(c)
+    res.sort(key=lambda c: (c["kind"], c["a"]["name"], c["b"]["name"]))
+    return res
+
+
+def _tf_events():
+    p = os.path.join(HERE, "tf-events")
+    if not os.path.isfile(p):
+        return None
+    try:
+        ld = importlib.machinery.SourceFileLoader("tf_events_ro", p)
+        sp = importlib.util.spec_from_loader("tf_events_ro", ld)
+        m = importlib.util.module_from_spec(sp)
+        ld.exec_module(m)
+        return m
+    except Exception:  # noqa: BLE001  the log is optional
+        return None
+
+
+def _write_json(path, obj):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = path + ".tmp%d" % os.getpid()
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(obj, f, indent=1)
+    os.replace(tmp, path)
+
+
+def run(as_json):
+    inv = os.path.join(state_dir(), "inventory")
+    try:
+        with open(os.path.join(inv, "items.json"), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        print("tf-classify: no inventory yet; run tf-inventory scan first", file=sys.stderr)
+        return 3
+    items = data.get("items") if isinstance(data, dict) else data
+    ev, te = [], _tf_events()
+    if te:
+        try:
+            ev = list(te.read(since=time.time() - 3600))
+        except Exception:  # noqa: BLE001
+            ev = []
+    cl = classify(items or [], None, events=ev)
+    prev = set()
+    try:
+        with open(os.path.join(inv, "clashes.json"), encoding="utf-8") as f:
+            prev = set(c.get("id") for c in json.load(f).get("clashes", []))
+    except (OSError, ValueError, AttributeError):
+        pass
+    counts = {"total": len(cl), "exact": sum(1 for c in cl if c["exact"])}
+    for k in KIND_NAMES:
+        counts[KIND_NAMES[k]] = sum(1 for c in cl if c["kind"] == k)
+    doc = {"v": 1, "ts": round(time.time(), 3), "counts": counts, "clashes": cl}
+    _write_json(os.path.join(inv, "clashes.json"), doc)
+    if te:
+        for c in cl:
+            if c["id"] not in prev:
+                te.append({"event": "tf.clash", "verdict": "exact" if c["exact"] else "advice",
+                           "clash_kind": c["kind"], "status": c["kind_name"], "repeat_hash": c["id"]})
+    if as_json:
+        print(json.dumps(doc))
+    else:
+        print("clashes: %d (exact %d)" % (counts["total"], counts["exact"]))
+        for c in cl:
+            print("  %s %s: %s <-> %s" % (c["kind_name"], "exact" if c["exact"] else "advice", c["a"]["name"], c["b"]["name"]))
+    return 0
+
+
+def main(argv):
+    if len(argv) >= 2 and argv[1] == "run" and all(a == "--json" for a in argv[2:]):
+        return run("--json" in argv[2:])
+    print(__doc__.split("\n\n")[0] + "\nusage: tf-classify run [--json]", file=sys.stderr)
+    return 6
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

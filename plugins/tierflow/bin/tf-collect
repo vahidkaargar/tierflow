@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+"""tf-collect: the hub pulls every machine's events, heartbeats and inventory. Python 3.9+, stdlib only.
+
+Pull only: the hub runs `ssh` and `rsync` towards the aliases in $TF_STATE/fleet.json. A remote machine never
+pushes and nothing here opens a port. Copies live in $TF_STATE/fleet/<machine-hash>/ (hash of the alias):
+  events/<day>.jsonl, heartbeats/*.json, inventory/*.json   merged by line hash, append-only, never rewritten
+  machine.json {alias, may_sleep, role}; watch/heartbeat (latest valid copy); watch/incidents.jsonl (merged)
+  meta.json                                                 {alias, state ok|asleep|down, last_ok, last_try, ...}
+A machine that fails its probe is "asleep" when it may sleep (a laptop), else "down". A partial rsync is fine:
+only whole, valid lines are merged, so a later full pull adds the rest and nothing twice.
+On Linux every pull sends the new lines to journald with ONE `systemd-cat -t tierflow` call (none when no new lines).
+
+Usage:
+  tf-collect pull [--now N]        hub only (run it every 60 s from the timer); rc 3 on a non-hub, 4 when a machine is down
+  tf-collect summary [--json]      per machine: state, age of last good pull, remote heartbeat age
+  tf-collect svc install|uninstall|status [--yes] [--force]   the 60 s timer (systemd user timer or LaunchAgent)
+Library (load with importlib SourceFileLoader): fleet_summary(now=None) -> dict, pull(now=None) -> (rc, dict).
+Seams (honoured only with TF_TEST=1): TF_FLEET_SSH, TF_FLEET_RSYNC, TF_FLEET_JOURNAL (commands, may carry arguments),
+TF_FLEET_TIMEOUT, plus the tf-watch-svc seams TF_WATCH_SVC_OS, TF_WATCH_SVC_ROOT, TF_WATCH_SVC_RUN. Always: TF_NOW, TF_STATE.
+Exit: 0 ok, 3 not a hub / not installed / nothing to do, 4 a machine is down or a service call failed, 6 usage.
+"""
+import argparse
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import plistlib
+import re
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+SECS = 60
+STALE = 5 * SECS
+SUB_EVENTS = ("events", "heartbeats", "inventory")
+JSONL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}\.jsonl$")
+JSON_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}\.json$")
+LABEL = "com.tierflow.collect"
+UNIT = "tf-collect"
+
+
+def _load(name, fname):
+    ld = importlib.machinery.SourceFileLoader(name, os.path.join(HERE, fname))
+    sp = importlib.util.spec_from_loader(name, ld)
+    mod = importlib.util.module_from_spec(sp)
+    ld.exec_module(mod)
+    return mod
+
+
+FL = _load("tf_fleet_lib", "tf-fleet")
+WSV = None  # tf-watch-svc, loaded read-only on first use of svc
+
+
+def die(msg, rc=6):
+    print("tf-collect: " + msg, file=sys.stderr)
+    return rc
+
+
+def mdir(alias):
+    return os.path.join(FL.fdir(), FL.mhash(alias))
+
+
+def remote_state(m):
+    s = m.get("state") or FL.DEFAULT_REMOTE_STATE
+    return s if FL.REMOTE_STATE_RE.match(s) else FL.DEFAULT_REMOTE_STATE
+
+
+_MASKER = [None]
+_FALLBACK = re.compile(r"(?i)([A-Za-z0-9_.-]*(?:pass|token|secret|key|auth|credential|bearer)[A-Za-z0-9_.-]*\s*[=:]?\s+|[A-Za-z0-9_.-]*(?:pass|token|secret|key|auth|credential)[A-Za-z0-9_.-]*\s*[=:]\s*)[^\s\"',;}]+")
+
+
+def _mask_str(t):
+    if _MASKER[0] is None:
+        try:
+            _MASKER[0] = _load("tf_events_collect", "tf-events").mask_secrets
+        except Exception:  # noqa: BLE001
+            _MASKER[0] = lambda x: _FALLBACK.sub(r"\1***", x)
+    return _MASKER[0](t)
+
+
+def _mask_obj(o):
+    if isinstance(o, str):
+        return _mask_str(o)
+    if isinstance(o, list):
+        return [_mask_obj(x) for x in o]
+    if isinstance(o, dict):
+        return {k: _mask_obj(v) for k, v in o.items()}
+    return o
+
+
+def mask_line(ln):
+    """A peer line is masked on ingest (peers mask at the source, the hub does not trust that). Unchanged lines stay byte-identical."""
+    try:
+        d = json.loads(ln)
+    except ValueError:
+        return ln
+    m = _mask_obj(d)
+    return ln if m == d else json.dumps(m, separators=(",", ":"), ensure_ascii=False)
+
+
+def lhash(line):
+    return hashlib.sha256(line.encode("utf-8")).hexdigest()
+
+
+def whole_lines(path):
+    """Complete valid JSON-object lines of a file: a last line without newline (cut by a partial copy) is dropped."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return []
+    parts = text.split("\n")
+    parts = parts[:-1]  # the piece after the last newline is empty (complete file) or cut (partial copy)
+    out = []
+    for ln in parts:
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            if isinstance(json.loads(ln), dict):
+                out.append(ln)
+        except ValueError:
+            continue
+    return out
+
+
+def _last_byte(path):
+    with open(path, "rb") as f:
+        f.seek(-1, os.SEEK_END)
+        return f.read(1)
+
+
+def merge_jsonl(src, dest):
+    """Append the lines of src that dest lacks (by line hash). Returns the new lines."""
+    have = set()
+    try:
+        with open(dest, encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                if ln.strip():
+                    have.add(lhash(ln.strip()))
+    except OSError:
+        pass
+    new = []
+    for ln in whole_lines(src):
+        ln = mask_line(ln)
+        h = lhash(ln)
+        if h not in have:
+            have.add(h)
+            new.append(ln)
+    if new:
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, "ab") as f:
+            # a dest cut short by an earlier crash must not glue two lines together
+            if f.tell() and _last_byte(dest) != b"\n":
+                f.write(b"\n")
+            f.write(("\n".join(new) + "\n").encode("utf-8"))
+            f.flush()
+            os.fsync(f.fileno())
+    return new
+
+
+def copy_json(src, dest):
+    """Replace dest with src when src is a valid JSON object."""
+    try:
+        with open(src, encoding="utf-8") as f:
+            txt = f.read()
+        if not isinstance(json.loads(txt), dict):
+            return
+    except (OSError, ValueError):
+        return
+    _atomic(dest, txt)
+
+
+def _atomic(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def regular(path):
+    return os.path.isfile(path) and not os.path.islink(path)
+
+
+def rsync_from(m, rel, dest_dir):
+    """rsync alias:<state>/<rel> into dest_dir. Returns rc (a failed or partial copy is not fatal)."""
+    src = "%s:%s/%s" % (m["alias"], remote_state(m), rel)
+    argv = FL.seam("TF_FLEET_RSYNC", "rsync") + ["-rt", "--timeout=20", "--max-size=5m", "-e",
+                                                  "ssh " + " ".join(FL.SSH_OPTS), src, dest_dir]
+    rc, _ = FL.run_cmd(argv)
+    return rc
+
+
+def pull_one(m, t, tmp_root):
+    alias = m["alias"]
+    d = mdir(alias)
+    os.makedirs(d, exist_ok=True)
+    meta_p = os.path.join(d, "meta.json")
+    meta = FL.rjson(meta_p, {})
+    meta.update({"alias": alias, "role": m.get("role"), "last_try": t})
+    FL.wjson(os.path.join(d, "machine.json"), {"alias": alias, "may_sleep": bool(m.get("may_sleep")), "role": m.get("role")})
+    new = []
+    r = FL.probe(alias)
+    if not r["ok"]:
+        meta["state"] = "asleep" if m.get("may_sleep") else "down"
+        meta["fails"] = int(meta.get("fails") or 0) + 1
+        FL.wjson(meta_p, meta)
+        return meta, new
+    rc_all = 0
+    tmp = os.path.join(tmp_root, FL.mhash(alias))
+    for sub in SUB_EVENTS:
+        sd = os.path.join(tmp, sub)
+        os.makedirs(sd, exist_ok=True)
+        rc_all = rc_all or rsync_from(m, sub + "/", sd + "/")
+        try:
+            names = sorted(os.listdir(sd))
+        except OSError:
+            names = []
+        for nm in names:
+            sp_ = os.path.join(sd, nm)
+            if not regular(sp_):
+                continue
+            if JSONL_RE.match(nm):
+                new += merge_jsonl(sp_, os.path.join(d, sub, nm))
+            elif JSON_RE.match(nm):
+                copy_json(sp_, os.path.join(d, sub, nm))
+    wd = os.path.join(tmp, "watch")
+    os.makedirs(wd, exist_ok=True)
+    for nm in ("heartbeat", "incidents.jsonl"):
+        rc_all = rc_all or rsync_from(m, "watch/" + nm, wd + "/")
+    if regular(os.path.join(wd, "heartbeat")):
+        copy_json(os.path.join(wd, "heartbeat"), os.path.join(d, "watch", "heartbeat"))
+    if regular(os.path.join(wd, "incidents.jsonl")):
+        merge_jsonl(os.path.join(wd, "incidents.jsonl"), os.path.join(d, "watch", "incidents.jsonl"))
+    meta.update({"state": "ok", "last_ok": t, "fails": 0, "sync_rc": rc_all, "new_lines": len(new)})
+    FL.wjson(meta_p, meta)
+    return meta, new
+
+
+LEVELS = ("info", "ok", "warn", "error", "fail", "critical")
+
+
+def summary_line(ahash, new):
+    """Fixed line built by the hub: alias hash, count, worst level. Peer text never reaches the journal."""
+    worst = 0
+    for ln in new:
+        try:
+            d = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(d, dict):
+            for k in ("level", "severity", "status"):
+                v = d.get(k)
+                if isinstance(v, str) and v.lower() in LEVELS:
+                    worst = max(worst, LEVELS.index(v.lower()))
+    return "tf-collect peer=%s new=%d worst=%s" % (ahash, len(new), LEVELS[worst])
+
+
+def mirror(lines):
+    """One systemd-cat call for the whole pull; Linux only; a failure is only reported."""
+    if not lines:
+        return None
+    global WSV
+    if WSV is None:
+        WSV = _load("tf_watch_svc_lib", "tf-watch-svc")
+    if WSV.platform() == "darwin":
+        return None
+    rc, _ = FL.run_cmd(FL.seam("TF_FLEET_JOURNAL", "systemd-cat") + ["-t", "tierflow"], input="\n".join(lines) + "\n", tmo=20)
+    return rc
+
+
+def pull(now_ts=None):
+    t = FL.now() if now_ts is None else float(now_ts)
+    fl = FL.load_fleet()
+    if FL.self_role(fl) != "hub":
+        return 3, {"error": "this machine is not the hub (tf-fleet self <alias of a hub machine>)"}
+    peers = [m for m in fl["machines"] if m.get("role") not in ("hub", "cloud") and m["alias"] != fl["self"]]
+    if not peers:
+        return 3, {"error": "no peers in the fleet"}
+    import tempfile
+    res = {"machines": {}, "mirrored": 0}
+    lines = []
+    down = 0
+    with tempfile.TemporaryDirectory(prefix="tf-collect-", dir=FL.fdir()) as tmp_root:
+        for m in peers:
+            meta, new = pull_one(m, t, tmp_root)
+            res["machines"][FL.mhash(m["alias"])] = {"state": meta["state"], "new": len(new)}
+            down += 1 if meta["state"] == "down" else 0
+            if new:
+                lines.append(summary_line(FL.mhash(m["alias"]), new))
+    res["mirrored"] = len(lines)
+    res["journal_rc"] = mirror(lines)
+    return (4 if down else 0), res
+
+
+def _age(t, ts):
+    return None if not isinstance(ts, (int, float)) else max(int(t - ts), 0)
+
+
+def fleet_summary(now_ts=None):
+    """{self_role, machines:[{alias, hash, role, state, age_s, heartbeat_age_s, new_lines}]}.
+    state: ok | stale (last good pull older than 5 min) | asleep | down | never."""
+    t = FL.now() if now_ts is None else float(now_ts)
+    fl = FL.load_fleet()
+    out = []
+    for m in fl["machines"]:
+        meta = FL.rjson(os.path.join(mdir(m["alias"]), "meta.json"), {})
+        hb = FL.rjson(os.path.join(mdir(m["alias"]), "watch", "heartbeat"), {})
+        st = meta.get("state") or "never"
+        age = _age(t, meta.get("last_ok"))
+        if st == "ok" and age is not None and age > STALE:
+            st = "stale"
+        detail = {"asleep": "asleep, not down", "down": "unreachable", "stale": "no good pull for 5 minutes"}.get(st, "")
+        out.append({"alias": m["alias"], "hash": FL.mhash(m["alias"]), "role": m.get("role"), "state": st, "detail": detail,
+                    "may_sleep": bool(m.get("may_sleep")), "age_s": age, "heartbeat_age_s": _age(t, hb.get("ts")),
+                    "new_lines": meta.get("new_lines", 0)})
+    return {"self_role": FL.self_role(fl), "machines": out}
+
+
+# ---- service
+
+def svc_files():
+    global WSV
+    if WSV is None:
+        WSV = _load("tf_watch_svc_lib", "tf-watch-svc")
+    me = os.path.realpath(os.path.join(HERE, "tf-collect"))
+    argv_ = [sys.executable, "-I", me, "pull"]
+    if WSV.platform() == "darwin":
+        log = os.path.join(WSV.state_dir(), "fleet", "collect.log")
+        d = {"Label": LABEL, "ProgramArguments": argv_, "StartInterval": SECS, "RunAtLoad": True,
+             "StandardOutPath": log, "StandardErrorPath": log}
+        if os.environ.get("TF_STATE"):
+            d["EnvironmentVariables"] = {"TF_STATE": os.environ["TF_STATE"]}
+        return [(os.path.join(WSV.root(), "Library", "LaunchAgents", LABEL + ".plist"), plistlib.dumps(d).decode())]
+    svc = ["[Unit]", "Description=tierflow collector: pull events from the other machines", "", "[Service]",
+           "Type=oneshot", "ExecStart=" + " ".join(WSV.sd_quote(a) for a in argv_)]
+    if os.environ.get("TF_STATE"):
+        svc.append("Environment=" + WSV.sd_quote("TF_STATE=" + os.environ["TF_STATE"]))
+    svc += ["Nice=10", "NoNewPrivileges=yes", "StandardError=journal", ""]
+    tmr = ["[Unit]", "Description=run the tierflow collector every minute", "", "[Timer]", "OnBootSec=1min",
+           "OnUnitActiveSec=%ds" % SECS, "", "[Install]", "WantedBy=timers.target", ""]
+    base = os.path.join(WSV.root(), ".config", "systemd", "user")
+    return [(os.path.join(base, UNIT + ".service"), "\n".join(svc)), (os.path.join(base, UNIT + ".timer"), "\n".join(tmr))]
+
+
+def marker():
+    return os.path.join(FL.fdir(), "collect-installed")
+
+
+def cmd_svc(a):
+    files = svc_files()
+    if a.action == "install":
+        fl = FL.load_fleet()
+        if not a.force:
+            if FL.self_role(fl) != "hub":
+                return die("this machine is not the hub; the collector runs on the hub only (--force overrides)")
+            if not [m for m in fl["machines"] if m.get("role") not in ("hub", "cloud") and m["alias"] != fl["self"]]:
+                return die("no peers in the fleet; nothing to collect (--force overrides)")
+            wt = WSV.in_worktree(os.path.realpath(__file__))
+            if wt:
+                return die("refusing: this tool is inside a git worktree (%s); install from the main checkout or pass --force" % wt)
+        if not a.yes:
+            for p, _ in files:
+                print("would write " + p)
+            print("nothing changed; add --yes to install")
+            return 0
+        for p, body in files:
+            WSV.atomic_write(p, body)
+        _atomic(marker(), "installed\n")
+        if WSV.platform() == "darwin":
+            uid = os.getuid()
+            WSV.run(["launchctl", "bootout", "gui/%d/%s" % (uid, LABEL)])
+            rc = WSV.run(["launchctl", "bootstrap", "gui/%d" % uid, files[0][0]])
+        else:
+            rc = WSV.run(["systemctl", "--user", "daemon-reload"])
+            rc = rc or WSV.run(["systemctl", "--user", "enable", "--now", UNIT + ".timer"])
+        print("installed " + ", ".join(p for p, _ in files))
+        return 0 if rc == 0 else die("service manager command failed (rc %d); files are written" % rc, 4)
+    if a.action == "uninstall":
+        if not a.yes:
+            print("would stop the timer and remove %s (state kept)" % ", ".join(p for p, _ in files))
+            print("nothing changed; add --yes to uninstall")
+            return 0
+        if WSV.platform() == "darwin":
+            WSV.run(["launchctl", "bootout", "gui/%d/%s" % (os.getuid(), LABEL)])
+        else:
+            WSV.run(["systemctl", "--user", "disable", "--now", UNIT + ".timer"])
+        for p in [p for p, _ in files] + [marker()]:
+            try:
+                os.remove(p)
+            except FileNotFoundError:
+                pass
+        if WSV.platform() != "darwin":
+            WSV.run(["systemctl", "--user", "daemon-reload"])
+        print("removed the collector timer (state kept)")
+        return 0
+    have = all(os.path.isfile(p) for p, _ in files)
+    mk = os.path.isfile(marker())
+    if not have and not mk:
+        print("not installed")
+        return 3
+    print("installed: files=%s marker=%s" % ("yes" if have else "MISSING", "yes" if mk else "MISSING"))
+    return 0 if (have and mk) else 4
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="tf-collect")
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    s = sp.add_parser("pull")
+    s.add_argument("--now", type=float)
+    s = sp.add_parser("summary")
+    s.add_argument("--json", action="store_true")
+    s = sp.add_parser("svc")
+    s.add_argument("action", choices=("install", "uninstall", "status"))
+    s.add_argument("--yes", action="store_true")
+    s.add_argument("--force", action="store_true")
+    try:
+        a = ap.parse_args(argv)
+    except SystemExit as e:
+        return 0 if e.code in (0, None) else 6
+    if a.cmd == "pull":
+        rc, res = pull(a.now)
+        if "error" in res:
+            return die(res["error"], rc)
+        for h, r in sorted(res["machines"].items()):
+            print("%s %s new=%d" % (h, r["state"], r["new"]))
+        return rc
+    if a.cmd == "summary":
+        s_ = fleet_summary()
+        if a.json:
+            print(json.dumps(s_, indent=1, sort_keys=True))
+        else:
+            print("this machine: %s" % (s_["self_role"] or "unset"))
+            for m in s_["machines"]:
+                print("%s %s role=%s last_ok=%s heartbeat_age=%s" % (m["alias"], m["state"], m["role"],
+                                                                      "never" if m["age_s"] is None else "%ds ago" % m["age_s"],
+                                                                      "-" if m["heartbeat_age_s"] is None else "%ds" % m["heartbeat_age_s"]))
+        return 0
+    return cmd_svc(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

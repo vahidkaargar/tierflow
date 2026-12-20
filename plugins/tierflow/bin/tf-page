@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""tf-page: the full TierFlow status page. Python 3.9+, stdlib only. No server, no scripts, no network.
+
+Usage:
+  tf-page render [--html|--json]   text (default), static HTML, or JSON of every section
+  tf-page write [--print-path]     write $TF_STATE/now.html (atomic) and print its path
+Sections: the local status line and lists (tf-events summary), Machines (tf-collect fleet_summary), Units (tf-units list),
+Decided for you (tf-decisions), Help rounds ($TF_STATE/help), Paused jobs (tf-lease pauses), Changed this week with undo ids
+(tf-undo list --week). A part that is not installed or fails shows "not set up" or "unavailable": the page still renders.
+The status line is always the LOCAL one: machines never change it. Every value is HTML-escaped; the CSP is default-src 'none'.
+Loads (optional, next to this file): tf-collect, tf-units, tf-health. fleet_summary(now) may return a list of machines or
+{"machines": [...]}; a machine is {alias, role, state, detail?}. `tf-units list --json` returns {"units": [...], "invalid": [...]}.
+Env: TF_STATE (default ~/.claude/tierflow). Seam (only with TF_TEST=1): TF_NOW (clock).
+Exit: 0 ok, 1 cannot read the event log or write the page, 6 usage.
+"""
+import html
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.dont_write_bytecode = True
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+NOT_SET_UP = "not set up"
+MAX_ITEMS = 50
+
+
+sys.path.insert(0, HERE)
+try:
+    import tf_gate as _gate  # one gate for every test seam; missing => seams off
+except ImportError:
+    _gate = None
+
+
+def test_mode():
+    return bool(_gate and _gate.test_mode())
+
+
+def seam(name):
+    return _gate.seam(name) if _gate else None
+
+
+def now():
+    if seam("TF_NOW"):
+        try:
+            return float(seam("TF_NOW"))
+        except ValueError:
+            pass
+    return time.time()
+
+
+def load(name, fname):
+    p = os.path.join(HERE, fname)
+    if not os.path.isfile(p):
+        return None
+    try:
+        ld = importlib.machinery.SourceFileLoader(name, p)
+        spec = importlib.util.spec_from_loader(name, ld)
+        m = importlib.util.module_from_spec(spec)
+        ld.exec_module(m)
+        return m
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def state():
+    return os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+
+
+def rjson(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, type(default)) else default
+    except (OSError, ValueError):
+        return default
+
+
+def clip(v, n=120):
+    s = " ".join(str(v if v is not None else "").split())
+    return s if len(s) <= n else s[:n - 1] + "…"
+
+
+def sec(note, items=None):
+    return {"note": note, "items": items or []}
+
+
+def run_tool(fname, args, timeout=20):
+    p = os.path.join(HERE, fname)
+    if not os.path.isfile(p):
+        return None
+    try:
+        r = subprocess.run([sys.executable, "-I", p] + args, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r
+
+
+# ---- sections ------------------------------------------------------------------------------------------------
+
+def sec_machines(t):
+    m = load("tf_collect_page", "tf-collect")
+    fn = getattr(m, "fleet_summary", None) if m else None
+    if fn is None:
+        return sec(NOT_SET_UP)
+    try:
+        data = fn(t)
+    except Exception:  # noqa: BLE001
+        return sec("unavailable")
+    if isinstance(data, dict):
+        data = data.get("machines")
+    if not isinstance(data, list) or not data:
+        return sec("no machines yet")
+    items = []
+    for d in data[:MAX_ITEMS]:
+        if isinstance(d, dict):
+            items.append({"alias": clip(d.get("alias") or d.get("name") or "?", 40), "role": clip(d.get("role") or "", 20),
+                          "state": clip(d.get("state") or d.get("status") or "unknown", 20), "detail": clip(d.get("detail") or "")})
+        else:
+            items.append({"alias": clip(d, 40), "role": "", "state": "unknown", "detail": ""})
+    return sec("", items)
+
+
+def sec_units():
+    r = run_tool("tf-units", ["list", "--json"])
+    if r is None:
+        return sec(NOT_SET_UP)
+    try:
+        d = json.loads(r.stdout)
+    except ValueError:
+        return sec("unavailable")
+    if not isinstance(d, dict):
+        return sec("unavailable")
+    items = []
+    for u in (d.get("units") or [])[:MAX_ITEMS]:
+        if isinstance(u, dict):
+            items.append({"name": clip(u.get("name"), 40), "version": clip(u.get("version"), 20),
+                          "status": clip(u.get("status") or "listed", 20)})
+    for nm in (d.get("invalid") or [])[:MAX_ITEMS]:
+        items.append({"name": clip(nm, 40), "version": "", "status": "invalid"})
+    return sec("" if items else "no units", items)
+
+
+def sec_decided(t):
+    m = load("tf_decisions_page", "tf-decisions")
+    if m is None:
+        return sec(NOT_SET_UP)
+    try:
+        rows = m.decided_today(t)
+    except Exception:  # noqa: BLE001
+        return sec("unavailable")
+    items = [{"label": clip(r.get("label"), 80), "confidence": r.get("confidence"), "id": clip(r.get("id"), 80)}
+             for r in rows[:MAX_ITEMS] if isinstance(r, dict)]
+    return sec("" if items else "nothing decided today", items)
+
+
+def sec_help():
+    items = []
+    for sub in ("help", os.path.join("help", "deep")):
+        d = os.path.join(state(), sub)
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for nm in names:
+            if not nm.endswith(".json"):
+                continue
+            it = rjson(os.path.join(d, nm), {})
+            if it.get("round") is None and not it.get("status"):
+                continue
+            items.append({"round": clip(it.get("round"), 4), "status": clip(it.get("status"), 20),
+                          "session": clip(it.get("sid"), 40), "line": clip(it.get("line") or it.get("note"), 100)})
+    return sec("" if items else "no help rounds", items[:MAX_ITEMS])
+
+
+def sec_paused():
+    ps = rjson(os.path.join(state(), "leases", "pauses.json"), {}).get("pauses")
+    items = []
+    if isinstance(ps, dict):
+        for k, r in sorted(ps.items()):
+            if isinstance(r, dict) and not r.get("resumed"):
+                items.append({"job": clip(k, 80), "waiting": clip(r.get("waiting"), 80)})
+    return sec("" if items else "no paused jobs", items[:MAX_ITEMS])
+
+
+def sec_changed():
+    r = run_tool("tf-undo", ["list", "--week"])
+    if r is None:
+        return sec(NOT_SET_UP)
+    if r.returncode == 3:
+        return sec("nothing changed this week")
+    if r.returncode != 0:
+        return sec("unavailable")
+    items = []
+    for ln in r.stdout.splitlines()[:MAX_ITEMS]:
+        parts = ln.split(None, 3)
+        if len(parts) >= 3:
+            items.append({"id": clip(parts[0], 80), "source": clip(parts[1], 20), "date": clip(parts[2], 12),
+                          "what": clip(parts[3] if len(parts) > 3 else "", 80)})
+    return sec("" if items else "nothing changed this week", items)
+
+
+def gather():
+    t = now()
+    ev = load("tf_events_page", "tf-events")
+    if ev is None:
+        return None
+    s = ev.summary(t)
+    needs, problems = list(s.get("needs") or []), list(s.get("problems") or [])
+    h = load("tf_health_page", "tf-health")
+    if h is not None:
+        try:
+            for i in h.incidents(t):
+                problems.append(i["line"])
+                needs.append(i["need"])
+        except Exception:  # noqa: BLE001
+            pass
+    return {"status_line": ev.status_line(s), "needs": needs, "running": s.get("running") or [],
+            "done_today": s.get("done_today") or [], "problems": problems,
+            "machines": sec_machines(t), "units": sec_units(), "decided": sec_decided(t), "help": sec_help(),
+            "paused": sec_paused(), "changed": sec_changed()}
+
+
+# ---- render --------------------------------------------------------------------------------------------------
+
+def fields(it, keys):
+    return " | ".join(str(it.get(k)) for k in keys if it.get(k) not in (None, ""))
+
+
+SECTIONS = (("machines", "Machines", ("alias", "role", "state", "detail")),
+            ("units", "Units", ("name", "version", "status")),
+            ("decided", "Decided for you", ("label", "confidence", "id")),
+            ("help", "Help rounds", ("round", "status", "session", "line")),
+            ("paused", "Paused jobs", ("job", "waiting")),
+            ("changed", "Changed this week", ("id", "source", "date", "what")))
+
+
+def render_text(d):
+    out = [d["status_line"], ""]
+    needs = d["needs"]
+    out.append("Needs you (%d)" % len(needs) if needs else "Needs you: nothing.")
+    for i, it in enumerate(needs, 1):
+        out.append("%d. %s" % (i, it.get("text", "")))
+        out.append("   Recommended: %s" % it.get("recommend", ""))
+        for ans, what in (it.get("next_if") or {}).items():
+            out.append("   If you answer \"%s\": %s" % (ans, what))
+    run = d["running"]
+    out.append("Running (%d)" % len(run) if run else "Running: nothing.")
+    for r in run:
+        out.append("- %s (try %s of %s)" % (r.get("label", ""), r.get("try", 1), r.get("of", 1)))
+    done = d["done_today"]
+    out.append("Done today (%d)" % len(done) if done else "Done today: nothing yet.")
+    for x in done:
+        out.append("- %s%s" % (x.get("label", ""), (" (" + x["pr"] + ")") if x.get("pr") else ""))
+    for key, title, keys in SECTIONS:
+        s = d[key]
+        out.append("")
+        out.append("%s%s" % (title, (": " + s["note"]) if s["note"] and not s["items"] else ""))
+        for it in s["items"]:
+            out.append("- " + fields(it, keys))
+    for p in d["problems"]:
+        out.append("Problem: %s" % p)
+    return "\n".join(out)
+
+
+def render_html(d):
+    e = lambda v: html.escape(str(v), quote=True)  # noqa: E731
+    p = ["<!doctype html><html><head><meta charset=\"utf-8\">",
+         "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\">",
+         "<title>TierFlow now</title>",
+         "<style>body{font:16px/1.5 system-ui,sans-serif;max-width:46rem;margin:2rem auto;padding:0 1rem}"
+         "h2{margin-top:1.6rem}li{margin:.4rem 0}.rec{color:#245}.muted{color:#666}</style></head><body>",
+         "<h1>%s</h1>" % e(d["status_line"]), "<h2>Needs you</h2>"]
+    needs = d["needs"]
+    p.append("<ol>" if needs else "<p>Nothing needs you.</p>")
+    for it in needs:
+        p.append("<li>%s<br><span class=\"rec\">Recommended: %s</span><ul>" % (e(it.get("text", "")), e(it.get("recommend", ""))))
+        for ans, what in (it.get("next_if") or {}).items():
+            p.append("<li>If you answer \"%s\": %s</li>" % (e(ans), e(what)))
+        p.append("</ul></li>")
+    if needs:
+        p.append("</ol>")
+    p.append("<h2>Running</h2>")
+    run = d["running"]
+    p.append("<ul>" if run else "<p>Nothing is running.</p>")
+    for r in run:
+        p.append("<li>%s (try %s of %s)</li>" % (e(r.get("label", "")), e(r.get("try", 1)), e(r.get("of", 1))))
+    if run:
+        p.append("</ul>")
+    p.append("<h2>Done today</h2>")
+    done = d["done_today"]
+    p.append("<ul>" if done else "<p>Nothing yet.</p>")
+    for x in done:
+        p.append("<li>%s%s</li>" % (e(x.get("label", "")), (" " + e(x["pr"])) if x.get("pr") else ""))
+    if done:
+        p.append("</ul>")
+    for key, title, keys in SECTIONS:
+        s = d[key]
+        p.append("<h2>%s</h2>" % e(title))
+        if s["items"]:
+            p.append("<ul>" + "".join("<li>%s</li>" % e(fields(it, keys)) for it in s["items"]) + "</ul>")
+        else:
+            p.append("<p class=\"muted\">%s</p>" % e(s["note"] or "nothing"))
+    for x in d["problems"]:
+        p.append("<p>Problem: %s</p>" % e(x))
+    p.append("</body></html>\n")
+    return "".join(p)
+
+
+def atomic_write(path, text):
+    dn = os.path.dirname(path)
+    os.makedirs(dn, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=dn)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+USAGE = "Use: tf-page render [--html|--json] | write [--print-path]"
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(USAGE, file=sys.stderr if not argv else sys.stdout)
+        return 6 if not argv else 0
+    c, rest = argv[0], argv[1:]
+    if c == "render" and rest in ([], ["--html"], ["--json"]) or c == "write" and rest in ([], ["--print-path"]):
+        d = gather()
+        if d is None:
+            print("TierFlow cannot read its event log. Reinstall TierFlow, then run this again.", file=sys.stderr)
+            return 1
+        if c == "write":
+            path = os.path.join(state(), "now.html")
+            try:
+                atomic_write(path, render_html(d))
+            except OSError:
+                print("TierFlow could not write the page. Nothing changed.", file=sys.stderr)
+                return 1
+            print(path)
+            return 0
+        print(json.dumps(d, indent=1) if rest == ["--json"] else (render_html(d) if rest else render_text(d)))
+        return 0
+    print(USAGE, file=sys.stderr)
+    return 6
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except BrokenPipeError:
+        sys.exit(0)

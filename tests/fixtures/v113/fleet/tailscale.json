@@ -1,0 +1,1 @@
+{"Peer": {"k1": {"HostName": "mac1", "OS": "macOS", "Online": true}, "k2": {"HostName": "laptop1", "OS": "linux", "Online": false}, "k3": {"HostName": "phone1", "OS": "iOS", "Online": true}}}
