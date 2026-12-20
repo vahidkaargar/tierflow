@@ -478,7 +478,8 @@ class Ctx:
         self.last_pipe = None
         self.repos = {}
         self.extra_texts = []
-        self.git_seen = set()   # distinct git push-like calls the analyzer read (the text-level fail-closed check compares against it)
+        self.prot_cd = False    # a `cd` into a protected folder was seen: from then on only plain reads may follow
+        self.git_seen = set()  # distinct git push-like calls the analyzer read (the text-level fail-closed check compares against it)
 
     def add(self, switch, why, repo="", remote_url="", ref="", sha="", **extra):
         # credentials never reach an item (so never a permit or pending file, and the item id is made from the clean URL)
@@ -1182,29 +1183,98 @@ def names_prot_word(w, ctx, bare_sudo=False):
     return False
 
 
+PROT_NOTE = ("This is a guard rail: a text check that catches the usual slips, not the lock. The managed root hook is the real lock, "
+             "and it takes precedence over everything here.")
+FIND_WRITERS = ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls")
+
+
+def _msg_values(args):
+    """Message texts of `git commit|tag` (-m x, -mx, -am x, --message x, --message=x): text for the log, never a write target.
+    Any `$(...)` or backtick inside is analyzed on its own as a sub command, so the text itself can be left out here."""
+    vals, skip = [], set()
+    for i, a in enumerate(args):
+        if i in skip:
+            continue
+        if a in ("--message",) or re.fullmatch(r"-[A-Za-z]*m", a):
+            if i + 1 < len(args):
+                vals.append(args[i + 1])
+                skip.add(i + 1)
+        elif a.startswith("--message="):
+            vals.append(a.split("=", 1)[1])
+        elif re.fullmatch(r"-[A-Za-z]*m.+", a) and not a.startswith("--"):
+            vals.append(a[a.index("m") + 1:])
+    return [v for v in vals if v]
+
+
+_QUOTED = re.compile(r"""'[^']*'|"(?:[^"\\$`]|\\.)*\"""")
+
+
+def _text_only(base, args, words, raw, body, reds):
+    """For commands whose protected-looking text is only text (git commit/tag messages, echo/printf strings): (words, raw, body) without it.
+    None when the command is not of that kind. A redirect is checked by the caller either way."""
+    if base in ("echo", "printf"):
+        keep = _QUOTED.sub("", raw)
+        return [], keep, ""
+    if base == "git" and args[:1] in (["commit"], ["tag"]):
+        vals = _msg_values(args[1:])
+        if not vals:
+            return None
+        rest = list(args)
+        for v in vals:   # drop the one argument that carries each message (the flag-attached forms first), never every equal argument
+            for k, a in enumerate(rest):
+                if a == "--message=" + v or (a.endswith(v) and re.fullmatch(r"-[A-Za-z]*m", a[:len(a) - len(v)])):
+                    del rest[k]
+                    break
+            else:
+                if v in rest:
+                    rest.remove(v)
+        keep = raw
+        for v in sorted(vals, key=len, reverse=True):
+            keep = keep.replace(v, " ", 1)
+        return [base] + rest, keep, ""   # heredoc text (-F - <<EOF) is the message too
+    return None
+
+
 def protected_guard(base, args, words, raw, body, reds, ctx):
     """Deny any segment that names a protected target, unless it is a plain read: cat, less, head, tail, grep, rg, ls, stat, file, wc,
-    diff, git status/log/diff/show. A read still fails when a redirect or an --output flag points at a protected target."""
+    diff, git status/log/diff/show, find without -delete/-exec/-fprint. A read still fails when a redirect or an --output flag points at a
+    protected target. Not targets: the message of git commit/tag, echo/printf strings, and a `cd` into a protected folder (only plain
+    reads may follow it)."""
     if base == "tf-land":
         return
-    if base in PROT_ALLOW or (base == "git" and args and args[0] in PROT_GIT_OK):
+    if base in ("cd", "pushd"):
+        if any(names_prot_word(t, ctx, True) for _op, t in reds):
+            ctx.add("floor", "redirects output into a protected target (Claude settings and config, a user-owned PATH folder or a file named sudo). " + PROT_NOTE)
+        elif any(not a.startswith("-") and names_prot_word(a, ctx) for a in args):
+            ctx.prot_cd = True
+        return
+    plain_find = base == "find" and not any(a in FIND_WRITERS or a.startswith("-fprint") for a in args)
+    if base in PROT_ALLOW or plain_find or (base == "git" and args and args[0] in PROT_GIT_OK):
         bad = any(names_prot_word(t, ctx) for _op, t in reds) or any(a.startswith("--output") and names_prot_word(a, ctx) for a in args)
         if not bad:
             return
-        ctx.add("floor", "a %s command writes into a protected target (Claude settings and config, a user-owned PATH folder or a file named sudo)" % base)
+        ctx.add("floor", "a %s command writes into a protected target (Claude settings and config, a user-owned PATH folder or a file named sudo). %s" % (base, PROT_NOTE))
         return
+    if ctx.prot_cd:
+        ctx.add("floor", "a %s command runs in a protected target folder (after cd) and is not a plain read (allowed: cat, less, head, tail, grep, rg, ls, stat, "
+                         "file, wc, diff, git status/log/diff/show, find without -exec/-delete). %s" % (base or "shell", PROT_NOTE))
+        return
+    only = _text_only(base, args, words, raw, body, reds)
+    if only is not None:
+        words, raw, body = only
     hit = prot_text(raw) or prot_text(body) or any(names_prot_word(w, ctx, i > 0 and base in PROT_BARE_SUDO) for i, w in enumerate(words)) \
         or any(names_prot_word(t, ctx, True) for _op, t in reds)
     if hit:
         ctx.add("floor", "a %s command names a protected target (Claude settings and config, a .claude folder, a user-owned PATH folder or a file named sudo) "
-                         "and is not a plain read (allowed: cat, less, head, tail, grep, rg, ls, stat, file, wc, diff, git status/log/diff/show)" % (base or "shell"))
+                         "and is not a plain read (allowed: cat, less, head, tail, grep, rg, ls, stat, file, wc, diff, git status/log/diff/show). %s"
+                % (base or "shell", PROT_NOTE))
 
 
 def handle_redirects(reds, words, body, ctx, disk, raw):
     base = os.path.basename(words[0]) if words else ""
     for op, tgt in reds:
         if names_prot_word(tgt, ctx, True):
-            ctx.add("floor", "redirects output into a protected target (Claude settings and config, a user-owned PATH folder or a file named sudo)")
+            ctx.add("floor", "redirects output into a protected target (Claude settings and config, a user-owned PATH folder or a file named sudo). " + PROT_NOTE)
             continue
         t = expand(tgt, ctx)
         if t is None:

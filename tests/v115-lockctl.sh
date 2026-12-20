@@ -212,8 +212,36 @@ has "$OUT" "New passphrase" "new passphrase prompted"
 case "$OUT" in *longpass1*) echo "FAIL: passphrase echoed"; exit 1;; *) ok;; esac
 eq "$(CT passphrase status)" "owner passphrase: set" "passphrase status set"
 eq "$(stat -c %a "$R/secret/pass" 2>/dev/null || stat -f %Lp "$R/secret/pass")" "600" "pass file 0600"
-has "$(cat "$R/secret/pass")" "scrypt\$32768\$8\$1\$" "scrypt hash format"
+if [ "$("$PY" -I -c 'import hashlib;print(hasattr(hashlib,"scrypt"))')" = "True" ]; then
+  has "$(cat "$R/secret/pass")" "scrypt\$32768\$8\$1\$" "scrypt hash format"
+else   # Apple/CLT python (LibreSSL) has no hashlib.scrypt: the record names the pbkdf2 fallback
+  has "$(cat "$R/secret/pass")" "pbkdf2-sha256\$600000\$" "pbkdf2 fallback hash format"
+fi
 case "$(cat "$R/secret/pass")" in *longpass1*) echo "FAIL: plain passphrase stored"; exit 1;; *) ok;; esac
+# forced fallback: take hashlib.scrypt away inside one process and drive the real store/check code
+FB="$LCK/fb"; mkdir -p "$FB/secret"; chmod 700 "$FB/secret"
+eq "$("$PY" -I -c '
+import hashlib, importlib.machinery, importlib.util, os, sys, types
+sys.path.insert(0, sys.argv[1])
+ld = importlib.machinery.SourceFileLoader("lc", sys.argv[2]); sp = importlib.util.spec_from_loader("lc", ld)
+m = importlib.util.module_from_spec(sp); ld.exec_module(m)
+ctx = types.SimpleNamespace(root=sys.argv[3], uid=os.getuid())
+pp = os.path.join(ctx.root, "secret", "pass")
+had = hasattr(hashlib, "scrypt")
+if had:
+    m.store_passphrase(ctx, "oldscrypt9"); old = open(pp).read()
+    assert old.startswith("scrypt$32768$8$1$") and m.check_passphrase(ctx, "oldscrypt9") and not m.check_passphrase(ctx, "oldscrypt8")
+    del hashlib.scrypt
+    assert not m.check_passphrase(ctx, "oldscrypt9")   # no scrypt here: fail closed, never a pass
+    assert open(pp).read() == old                      # the existing scrypt record is untouched
+m.store_passphrase(ctx, "fallback9")
+rec = open(pp).read()
+assert rec.startswith("pbkdf2-sha256$600000$") and "fallback9" not in rec, rec
+assert m.check_passphrase(ctx, "fallback9") and not m.check_passphrase(ctx, "fallback8")
+open(pp, "w").write(rec.replace("$600000$", "$1000$", 1))   # an iteration count under the floor is refused
+assert not m.check_passphrase(ctx, "fallback9")
+print("fallback ok")
+' "$D/lock" "$CTL" "$FB" 2>&1 | tail -1)" "fallback ok" "forced pbkdf2 fallback: store, check, floor, scrypt record kept"
 PT right "wrongpass" "" "" -- set deploy off
 eq "$RC" "4" "right word, wrong passphrase rc 4"
 has "$OUT" "Passphrase: " "passphrase prompted"

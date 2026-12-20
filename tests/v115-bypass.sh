@@ -453,6 +453,18 @@ for c in ("git status", "cat ~/.claude/settings.json", "ls ~/.local/bin", "cp a 
           "git diff", "git show HEAD", "rg hooks ~/.claude", "less ~/.claude/settings.json", "cp a /tmp/b", "ls /tmp", "mv /tmp/x /tmp/y"):
     passes(KL, c)
 passes(KL, "ls %s" % PD, env={"PATH": PD + ":/usr/bin:/bin"})
+# --- L5b. false positives from the review: text that only mentions a protected name, find with a negated path, cd into a protected folder
+for c in ('git commit -m "explain the .claude folder and sudo setup"', "git commit -m 'docs: the ~/.claude settings and ~/.local/bin'",
+          'git commit --message="notes on .claude"', 'git commit -am "fix the .claude hook"', 'echo "see the .claude folder"', "printf '%s\\n' 'sudo in ~/.local/bin'",
+          "find . -name '*.md' -not -path './.claude/*'", "find ~/.claude -name '*.json'",
+          "cd ~/.claude && ls", "cd ~/.claude && cat settings.json", "cd ~/.claude; git status"):
+    passes(KL, c)
+passes(KL, 'git commit -m "$(cat <<\'EOF\'\nexplain the .claude folder and sudo setup\nEOF\n)"')
+# the controls above must not open a way in: targets, redirects and non-read commands still fail closed
+for c in ('git commit -m "x" ~/.claude/a', 'git commit -m "x" > ~/.claude/a', 'git commit -m "$(echo y > ~/.claude/a)"', 'echo "x" > ~/.claude/a', "echo ~/.claude",
+          "find ~/.claude -delete", "find . -name x -exec rm ~/.claude/a {} +", "find . -fprint ~/.claude/a",
+          "cd ~/.claude && cp x y", "cd ~/.claude && touch z", "cd ~/.claude && echo hi > z", "cd ~/.claude && python3 -c 'print(1)'", "cd ~/.claude && ls > z"):
+    denies(KL, c, "protected target")
 # --- L6. round L2: MCP argv arrays are joined, path-like fields are checked, reads stay allowed for read/get/list/search tools
 for tool, ti in (("mcp__terminal__run", {"command": "rsync", "args": ["-a", "/tmp/d/", "~/.claude/"]}),
                  ("mcp__terminal__run", {"argv": ["cp", "-R", "/tmp/d", "~/.claude"]}),

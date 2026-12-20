@@ -9,7 +9,7 @@ Usage (installed, always through sudo from the owner terminal):
   tf-lockctl cap spend <n>                 spend cap (spend itself stays on)
   tf-lockctl protected <name>[,<name>...]|clear   extra protected branch names
   tf-lockctl repair                        chain intact: rebuild state.json; chain broken: archive and restart (all on)
-  tf-lockctl passphrase set|clear|status   optional owner passphrase (scrypt hash in secret/pass, root 0600)
+  tf-lockctl passphrase set|clear|status   optional owner passphrase (scrypt hash, or pbkdf2-sha256 where python has no scrypt, in secret/pass, root 0600)
   tf-lockctl prove <action>                actions: stop-resume fable-leader fable-clear takeover-apply takeover-restore takeover-other improve-enable units-rollback; token 60 s
   tf-lockctl show [--json]                 read the lock state (no root, no word needed)
 
@@ -59,6 +59,8 @@ NAME_RE = re.compile(r"^[A-Za-z0-9._/-]{1,100}$")
 ACTIONS = ("stop-resume", "fable-leader", "fable-clear", "takeover-apply", "takeover-restore", "takeover-other", "improve-enable", "units-rollback")
 MIN_PASS = 8
 SCRYPT = (2 ** 15, 8, 1)
+PBKDF2_ITERS = 600000  # fallback only when hashlib has no scrypt; the record carries its own count
+PBKDF2_MIN, PBKDF2_MAX = 100000, 10000000
 
 
 class Refuse(Exception):
@@ -184,13 +186,28 @@ def _scrypt(pw, salt, n, r, p):
     return hashlib.scrypt(pw.encode("utf-8"), salt=salt, n=n, r=r, p=p, dklen=32, maxmem=256 * 1024 * 1024)
 
 
+def _pbkdf2(pw, salt, iters):
+    return hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), salt, iters, dklen=32)
+
+
 def check_passphrase(ctx, pw):
+    """The first field of the record names the algorithm: scrypt (kept as is) or pbkdf2-sha256 (used where hashlib has no scrypt, e.g. Apple's python)."""
     try:
-        kind, n, r, p, salt, want = L.read_checked(_pass_path(ctx.root), ctx.uid).strip().split("$")
-        n, r, p = int(n), int(r), int(p)
-        if kind != "scrypt" or n < 2 ** 10 or n > 2 ** 16 or n & (n - 1) or not 1 <= r <= 16 or not 1 <= p <= 4:
+        fields = L.read_checked(_pass_path(ctx.root), ctx.uid).strip().split("$")
+        if fields[0] == "scrypt" and len(fields) == 6:
+            _kind, n, r, p, salt, want = fields
+            n, r, p = int(n), int(r), int(p)
+            if n < 2 ** 10 or n > 2 ** 16 or n & (n - 1) or not 1 <= r <= 16 or not 1 <= p <= 4:
+                return False
+            got = _scrypt(pw, base64.b64decode(salt), n, r, p)  # no hashlib.scrypt here: AttributeError, so no match (fail closed)
+        elif fields[0] == "pbkdf2-sha256" and len(fields) == 4:
+            _kind, it, salt, want = fields
+            it = int(it)
+            if it < PBKDF2_MIN or it > PBKDF2_MAX:
+                return False
+            got = _pbkdf2(pw, base64.b64decode(salt), it)
+        else:
             return False
-        got = _scrypt(pw, base64.b64decode(salt), n, r, p)
         return hmac.compare_digest(got, base64.b64decode(want))
     except Exception:  # noqa: BLE001
         return False
@@ -200,8 +217,11 @@ def store_passphrase(ctx, pw):
     if len(pw) < MIN_PASS:
         raise Usage("the passphrase needs at least %d characters" % MIN_PASS)
     salt = os.urandom(16)
-    n, r, p = SCRYPT
-    rec = "scrypt$%d$%d$%d$%s$%s\n" % (n, r, p, base64.b64encode(salt).decode(), base64.b64encode(_scrypt(pw, salt, n, r, p)).decode())
+    if hasattr(hashlib, "scrypt"):
+        n, r, p = SCRYPT
+        rec = "scrypt$%d$%d$%d$%s$%s\n" % (n, r, p, base64.b64encode(salt).decode(), base64.b64encode(_scrypt(pw, salt, n, r, p)).decode())
+    else:
+        rec = "pbkdf2-sha256$%d$%s$%s\n" % (PBKDF2_ITERS, base64.b64encode(salt).decode(), base64.b64encode(_pbkdf2(pw, salt, PBKDF2_ITERS)).decode())
     d = os.path.join(ctx.root, "secret")
     path = os.path.join(d, "pass")
     tmp = os.path.join(d, ".pass.%d.tmp" % os.getpid())
@@ -471,7 +491,7 @@ def v_passphrase(ctx, args):
         if a != b:
             raise NoConfirm("the two passphrases differ")
         store_passphrase(ctx, a)
-        return "Owner passphrase set (salted scrypt hash, root 0600)."
+        return "Owner passphrase set (salted %s hash, root 0600)." % ("scrypt" if hasattr(hashlib, "scrypt") else "pbkdf2-sha256")
     return "set a new owner passphrase", go
 
 
