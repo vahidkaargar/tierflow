@@ -115,8 +115,10 @@ eq "$(cat "$MC/err" | head -c 0)" "" "stderr readable"
 
 # ---------- tf-arbiter-mcp: tools/call ----------
 CALL(){ printf '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"%s","arguments":%s}}' "$1" "$2"; }
+# bash 3.2 (macOS) splits a nested "$(CALL x \"..\")" at commas, so the call goes through this wrapper; extra args follow --
+CALLM(){ local n="$1" a="$2"; shift 2; [ "${1-}" = "--" ] && shift; mcp "$(CALL "$n" "$a")" "$@"; }
 mc_reset
-mcp "$(CALL arbiter_ask "{\"envelope\":$EV,\"unit\":\"tf-pulse\",\"repo\":\"$MC/repo\",\"question\":\"is it done?\",\"evidence_file\":\"$MC/repo/ev.txt\"}")"
+CALLM arbiter_ask "{\"envelope\":$EV,\"unit\":\"tf-pulse\",\"repo\":\"$MC/repo\",\"question\":\"is it done?\",\"evidence_file\":\"$MC/repo/ev.txt\"}" --
 eq "$(mc_calls)" "1" "ask spawns arbiter once"
 eq "$(cat "$MC_STUB/call.1")" "[\"ask\", \"--question\", \"is it done?\", \"--evidence-file\", \"$(cd "$MC/repo" && pwd -P)/ev.txt\", \"--pointer\", \"src/a.py:2\", \"--caller\", \"tf-pulse\", \"--repo\", \"$(cd "$MC/repo" && pwd -P)\", \"--json\"]" "ask argv mapped (wallet ref not a pointer, caller = unit)"
 eq "$(pj "$MC/out" 'L[0]["result"]["structuredContent"]["verdict"]')" "accepted" "structuredContent verdict"
@@ -124,78 +126,78 @@ eq "$(pj "$MC/out" '"isError" in L[0]["result"]')" "False" "accepted is not an e
 has "$(pj "$MC/out" 'L[0]["result"]["content"][0]["text"]')" "VERDICT: accepted" "content has the 4-part answer"
 eq "$(pj "$MC/out" 'L[0]["result"]["content"][0]["type"]')" "text" "content block type"
 mc_reset
-mcp "$(CALL arbiter_ask "{\"envelope\":$EV,\"repo\":\"$MC/repo\"}")"
+CALLM arbiter_ask "{\"envelope\":$EV,\"repo\":\"$MC/repo\"}" --
 has "$(cat "$MC_STUB/call.1")" '"--question", "check step 2"' "question defaults to envelope intent"
 has "$(cat "$MC_STUB/call.1")" '"--caller", "tf-arbiter-mcp"' "default caller"
 mc_reset
-mcp "$(CALL arbiter_decide "{\"envelope\":$EV,\"repo\":\"$MC/repo\",\"question\":\"which?\",\"options\":[\"A\",\"B\"]}")"
+CALLM arbiter_decide "{\"envelope\":$EV,\"repo\":\"$MC/repo\",\"question\":\"which?\",\"options\":[\"A\",\"B\"]}" --
 has "$(cat "$MC_STUB/call.1")" '["decide", "--question", "which?", "--option", "A", "--option", "B"' "decide argv"
 mc_reset
-mcp "$(CALL arbiter_settle "{\"envelope\":$EV,\"repo\":\"$MC/repo\",\"options\":[\"A\",\"B\",\"C\"]}")"
+CALLM arbiter_settle "{\"envelope\":$EV,\"repo\":\"$MC/repo\",\"options\":[\"A\",\"B\",\"C\"]}" --
 has "$(cat "$MC_STUB/call.1")" '["settle", "--question"' "settle argv"
 mc_reset
-mcp "$(CALL arbiter_verify "{\"envelope\":$EV,\"repo\":\"$MC/repo\",\"diff_file\":\"$TF_STATE/ev2.txt\"}")"
+CALLM arbiter_verify "{\"envelope\":$EV,\"repo\":\"$MC/repo\",\"diff_file\":\"$TF_STATE/ev2.txt\"}" --
 has "$(cat "$MC_STUB/call.1")" '["verify", "--question"' "verify argv"
 has "$(cat "$MC_STUB/call.1")" "ev2.txt" "evidence inside TF_STATE allowed"
 mc_reset
-mcp "$(CALL arbiter_check "{\"envelope\":$EV,\"repo\":\"$MC/repo\",\"stage\":\"handoff\",\"evidence_file\":\"$MC/repo/ev.txt\"}")"
+CALLM arbiter_check "{\"envelope\":$EV,\"repo\":\"$MC/repo\",\"stage\":\"handoff\",\"evidence_file\":\"$MC/repo/ev.txt\"}" --
 has "$(cat "$MC_STUB/call.1")" '["check", "handoff", "--evidence-file"' "check argv"
 # verdicts in content
 mc_reset; echo 4 > "$MC_STUB/rc"
-mcp "$(CALL arbiter_verify "{\"envelope\":$EV,\"repo\":\"$MC/repo\"}")"
+CALLM arbiter_verify "{\"envelope\":$EV,\"repo\":\"$MC/repo\"}" --
 has "$(pj "$MC/out" 'L[0]["result"]["content"][0]["text"]')" "VERDICT: needs work" "rc 4 verdict in content"
 eq "$(pj "$MC/out" '[L[0]["result"]["structuredContent"]["rc"], "isError" in L[0]["result"]]')" "[4, False]" "rc 4 is an answer not an error"
 mc_reset; echo 10 > "$MC_STUB/rc"
-mcp "$(CALL arbiter_ask "{\"envelope\":$EV,\"repo\":\"$MC/repo\"}")"
+CALLM arbiter_ask "{\"envelope\":$EV,\"repo\":\"$MC/repo\"}" --
 has "$(pj "$MC/out" 'L[0]["result"]["content"][0]["text"]')" "waiting on a switch" "rc 10 verdict in content"
 mc_reset; echo 5 > "$MC_STUB/rc"
-mcp "$(CALL arbiter_ask "{\"envelope\":$EV,\"repo\":\"$MC/repo\"}")"
+CALLM arbiter_ask "{\"envelope\":$EV,\"repo\":\"$MC/repo\"}" --
 eq "$(pj "$MC/out" 'L[0]["result"]["isError"]')" "True" "rc 5 unavailable is isError"
 mc_reset; echo 11 > "$MC_STUB/rc"
-mcp "$(CALL arbiter_ask "{\"envelope\":$EV,\"repo\":\"$MC/repo\"}")"
+CALLM arbiter_ask "{\"envelope\":$EV,\"repo\":\"$MC/repo\"}" --
 eq "$(pj "$MC/out" 'L[0]["result"]["isError"]')" "True" "rc 11 rate limit is isError"
 # crash / garbage / hang -> JSON-RPC error, no hang
 mc_reset; touch "$MC_STUB/crash"
-mcp "$(CALL arbiter_ask "{\"envelope\":$EV,\"repo\":\"$MC/repo\"}")" '{"jsonrpc":"2.0","id":10,"method":"ping"}'
+CALLM arbiter_ask "{\"envelope\":$EV,\"repo\":\"$MC/repo\"}" -- '{"jsonrpc":"2.0","id":10,"method":"ping"}'
 eq "$(pj "$MC/out" '[L[0]["error"]["code"], L[0]["id"], L[1]["id"]]')" "[-32603, 9, 10]" "arbiter crash -> -32603, next request still served"
 mc_reset; touch "$MC_STUB/garbage"
-mcp "$(CALL arbiter_ask "{\"envelope\":$EV,\"repo\":\"$MC/repo\"}")"
+CALLM arbiter_ask "{\"envelope\":$EV,\"repo\":\"$MC/repo\"}" --
 eq "$(pj "$MC/out" 'L[0]["error"]["code"]')" "-32603" "arbiter garbage -> -32603"
 mc_reset; touch "$MC_STUB/sleep"
 t0=$SECONDS
-TF_MCP_TIMEOUT=1 mcp "$(CALL arbiter_ask "{\"envelope\":$EV,\"repo\":\"$MC/repo\"}")"
+TF_MCP_TIMEOUT=1 CALLM arbiter_ask "{\"envelope\":$EV,\"repo\":\"$MC/repo\"}" --
 eq "$(pj "$MC/out" 'L[0]["error"]["code"]')" "-32603" "arbiter hang -> -32603"
 [ $((SECONDS - t0)) -lt 15 ] && ok || { echo "FAIL: hang not cut short"; exit 1; }
 export TF_ARBITER_BIN="python3 $MC/nope/missing.py"
-mcp "$(CALL arbiter_ask "{\"envelope\":$EV,\"repo\":\"$MC/repo\"}")"
+CALLM arbiter_ask "{\"envelope\":$EV,\"repo\":\"$MC/repo\"}" --
 eq "$(pj "$MC/out" 'L[0]["result"]["error"] if "result" in L[0] else L[0]["error"]["code"]')" "-32603" "missing arbiter -> -32603"
 export TF_ARBITER_BIN="python3 $MC/stub/arb.py"
 # guards: nothing reaches the arbiter
 mc_reset
-mcp "$(CALL arbiter_ask "{\"envelope\":$EV,\"repo\":\"$MC/repo\",\"evidence_file\":\"$MC/outside/x.txt\"}")"
+CALLM arbiter_ask "{\"envelope\":$EV,\"repo\":\"$MC/repo\",\"evidence_file\":\"$MC/outside/x.txt\"}" --
 eq "$(pj "$MC/out" 'L[0]["result"]["isError"]')" "True" "evidence outside repo/state -> isError"
 has "$(pj "$MC/out" 'L[0]["result"]["content"][0]["text"]')" "outside" "reason names outside"
-mcp "$(CALL arbiter_ask "{\"envelope\":$EV,\"repo\":\"$MC/repo\",\"evidence_file\":\"$MC/repo/link.txt\"}")"
+CALLM arbiter_ask "{\"envelope\":$EV,\"repo\":\"$MC/repo\",\"evidence_file\":\"$MC/repo/link.txt\"}" --
 eq "$(pj "$MC/out" 'L[0]["result"]["isError"]')" "True" "symlink out of repo -> isError"
-mcp "$(CALL arbiter_ask "{\"envelope\":$EV,\"repo\":\"$MC/repo\",\"evidence_file\":\"$MC/repo/../outside/x.txt\"}")"
+CALLM arbiter_ask "{\"envelope\":$EV,\"repo\":\"$MC/repo\",\"evidence_file\":\"$MC/repo/../outside/x.txt\"}" --
 eq "$(pj "$MC/out" 'L[0]["result"]["isError"]')" "True" ".. escape -> isError"
-mcp "$(CALL arbiter_ask "{\"envelope\":$EV,\"repo\":\"$MC/repo\",\"diff_file\":\"/etc/passwd\"}")"
+CALLM arbiter_ask "{\"envelope\":$EV,\"repo\":\"$MC/repo\",\"diff_file\":\"/etc/passwd\"}" --
 eq "$(pj "$MC/out" 'L[0]["result"]["isError"]')" "True" "diff outside -> isError"
 BLOB='{"intent":"x","context_refs":["paste of a whole log\nwith lines"],"budget":1,"confidence":0.5,"due_at":"","note":""}'
-mcp "$(CALL arbiter_ask "{\"envelope\":$BLOB,\"repo\":\"$MC/repo\"}")"
+CALLM arbiter_ask "{\"envelope\":$BLOB,\"repo\":\"$MC/repo\"}" --
 eq "$(pj "$MC/out" 'L[0]["result"]["isError"]')" "True" "pasted blob in refs -> isError"
 LONG="$(python3 -c "import json;print(json.dumps({'intent':'x','context_refs':['d'*180+':%d'%i for i in range(8)],'budget':1,'confidence':0.5,'due_at':'','note':''}))")"
-mcp "$(CALL arbiter_ask "{\"envelope\":$LONG,\"repo\":\"$MC/repo\"}")"
+CALLM arbiter_ask "{\"envelope\":$LONG,\"repo\":\"$MC/repo\"}" --
 eq "$(pj "$MC/out" 'L[0]["result"]["isError"]')" "True" "envelope over 300 tokens -> isError"
-mcp "$(CALL arbiter_ask "{\"envelope\":$EV,\"repo\":\"$MC/repo\",\"unit\":\"bad unit;rm\"}")"
+CALLM arbiter_ask "{\"envelope\":$EV,\"repo\":\"$MC/repo\",\"unit\":\"bad unit;rm\"}" --
 eq "$(pj "$MC/out" 'L[0]["result"]["isError"]')" "True" "bad unit name -> isError"
-mcp "$(CALL arbiter_decide "{\"envelope\":$EV,\"repo\":\"$MC/repo\",\"options\":[\"only one\"]}")"
+CALLM arbiter_decide "{\"envelope\":$EV,\"repo\":\"$MC/repo\",\"options\":[\"only one\"]}" --
 eq "$(pj "$MC/out" 'L[0]["result"]["isError"]')" "True" "decide with one option -> isError"
-mcp "$(CALL arbiter_ask "{\"envelope\":$EV,\"repo\":\"$MC/repo\",\"extra\":1}")"
+CALLM arbiter_ask "{\"envelope\":$EV,\"repo\":\"$MC/repo\",\"extra\":1}" --
 eq "$(pj "$MC/out" 'L[0]["result"]["isError"]')" "True" "unknown argument -> isError"
-mcp "$(CALL arbiter_check "{\"envelope\":$EV,\"repo\":\"$MC/repo\",\"stage\":\"nope\"}")"
+CALLM arbiter_check "{\"envelope\":$EV,\"repo\":\"$MC/repo\",\"stage\":\"nope\"}" --
 eq "$(pj "$MC/out" 'L[0]["result"]["isError"]')" "True" "bad stage -> isError"
-mcp "$(CALL arbiter_ask "{\"repo\":\"$MC/repo\"}")"
+CALLM arbiter_ask "{\"repo\":\"$MC/repo\"}" --
 eq "$(pj "$MC/out" 'L[0]["result"]["isError"]')" "True" "no envelope -> isError"
 eq "$(mc_calls)" "0" "no guarded call reached the arbiter"
 # stdout hygiene: server never writes anything but JSON lines (pj parses each line); stderr holds logs only

@@ -97,27 +97,39 @@ def cli(args, env=None, inp=None):
 
 
 def pty_run(word, args, env=None):
+    # macOS: a pty drops unread output once the child has exited and the slave is closed, and a master write then fails with EIO.
+    # So read from the first moment (never sleep before reading), type the word once after 0.8 s, and treat EIO as end of file.
     m, s = pty.openpty()
     p = subprocess.Popen([sys.executable, CLI] + args, stdin=s, stdout=s, stderr=s, close_fds=True, env=base_env(dict({"TF_OWNER_NONCE": "right-code" if word in ("wrong", "nope") else word}, **(env or {}))))
     os.close(s)
-    time.sleep(0.8)
-    os.write(m, (word + "\n").encode())
     out = b""
-    end = time.time() + 15
+    t0 = time.time()
+    typed = False
+    end = t0 + 15
     while time.time() < end:
-        r, _, _ = select.select([m], [], [], 0.5)
+        if not typed and time.time() - t0 >= 0.8:
+            typed = True
+            try:
+                os.write(m, (word + "\n").encode())
+            except OSError:
+                pass   # the child already exited (a refusal before the prompt): nothing left to type into
+        r, _, _ = select.select([m], [], [], 0.1)
         if not r:
-            if p.poll() is not None:
+            if p.poll() is not None and typed:
                 break
             continue
         try:
             d = os.read(m, 4096)
         except OSError:
-            break
+            break   # EIO is end of file on macOS
         if not d:
-            break
+            if p.poll() is not None:
+                break
+            time.sleep(0.05)
+            continue
         out += d
     p.wait()
+    os.close(m)
     return p.returncode, out.decode("utf-8", "replace")
 
 
@@ -293,10 +305,12 @@ def avg(argv, inp, k=20):
     return (time.perf_counter() - t) / k * 1000
 
 
-bare = avg([sys.executable, "-c", "pass"], {})
+# The baseline imports json too: an Agent call is parsed, and where the stdlib has no cached bytecode (macOS system python with
+# PYTHONDONTWRITEBYTECODE=1) `import json` alone costs ~30 ms. That is the interpreter, not the hook.
+bare = avg([sys.executable, "-c", "import json"], {})
 for label, inp in (("Agent", agent(WORKER, "sonnet", prompt="x" * 20000)), ("Bash", bash(WORKER, "ls -la /tmp"))):
     h = avg([sys.executable, HOOK, "pre"], inp)
-    check(h - bare < 20, "%s: hook %.1f ms vs bare python %.1f ms (limit +20)" % (label, h, bare))
+    check(h - bare < 20, "%s: hook %.1f ms vs bare python+json %.1f ms (limit +20)" % (label, h, bare))
 
 # --- 7 ask: non-leaders get rc 6 and a lead for the leader, no model call
 reset_calls()

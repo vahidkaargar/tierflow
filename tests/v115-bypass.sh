@@ -20,6 +20,7 @@ import tf_lock_ledger as led
 N = [0]
 def check(cond, msg):
     if not cond:
+        for r in globals().get("ROOTS", ()): shutil.rmtree(r, ignore_errors=True)   # a failed run must not leave its own temp roots behind
         print("FAIL: " + msg); sys.exit(1)
     N[0] += 1
 UID = os.getuid()
@@ -396,11 +397,11 @@ for c in ("cp /tmp/x %s" % SET, "mv /tmp/x %s" % SETL, "ln -sf /tmp/x %s" % SET,
           "python3 -c \"open('%s','w').write('{}')\"" % SET, "python3 -c \"import shutil; shutil.copy('/tmp/x', '%s')\"" % CJ,
           "node -e \"require('fs').writeFileSync('%s','{}')\"" % SET, "ruby -e \"File.write('%s','x')\"" % SET,
           "bash -c 'cp /tmp/x %s'" % SET):
-    denies(KL, c, "Claude settings file or a file named sudo")
+    denies(KL, c, "protected target")
 denies(KL, "cp /tmp/x %s/mytool" % FAKE, env={"PATH": FAKE + ":/usr/bin:/bin"})      # a user-owned folder before /usr/bin on PATH
-for c in ("cat %s" % SET, "grep hooks %s" % SET, "head -5 %s" % SETL, "less %s" % CJ, "jq . %s" % SET, "cat %s | wc -l" % SET,
-          "cp /tmp/x /tmp/y", "cp a.txt b.txt", "sed -i s/a/b/ /tmp/tfbp-plain.txt", "sed -n 1p %s" % SET, "tee /tmp/tfbp-out.txt < /dev/null",
-          "python3 -c \"print(open('%s').read())\"" % SET, "mv /tmp/x /tmp/y", "dd if=/dev/zero of=/tmp/tfbp.img bs=1 count=1",
+for c in ("cat %s" % SET, "grep hooks %s" % SET, "head -5 %s" % SETL, "less %s" % CJ, "cat %s | wc -l" % SET,
+          "cp /tmp/x /tmp/y", "cp a.txt b.txt", "sed -i s/a/b/ /tmp/tfbp-plain.txt", "tee /tmp/tfbp-out.txt < /dev/null",
+          "mv /tmp/x /tmp/y", "dd if=/dev/zero of=/tmp/tfbp.img bs=1 count=1",
           "ln -s /tmp/x /tmp/tfbp-link", "echo sudo", "git status"):
     passes(KL, c)
 # --- L2. MCP shell tools: every string field goes through the command classifier
@@ -432,12 +433,51 @@ for c in ("git push origin feat", "git push origin feat:heads/feat2", "git push 
     passes(KL, c)
 passes(mkroot(off=("merge-main", "merge-integration")), "git push origin feat:heads/main")
 
+# --- L5. round L2: protected targets fail closed. Any segment that names one is denied unless it is a plain read (cat less head tail grep rg ls stat
+# file wc diff, git status/log/diff/show). The temp HOME of this test stands for the owner's home.
+HM = os.path.join(BPT, "home")
+os.makedirs(os.path.join(HM, ".local", "bin"), exist_ok=True)
+PD = os.path.join(BPT, "pathbin"); os.makedirs(PD, exist_ok=True)
+for c in ("rsync -a /tmp/d/ ~/.claude/", "cp -R /tmp/d ~/.claude", "ln -s /tmp/d ~/.claude", "mv ~/.local/bin x", "cp x ~/.claude/set*.json",
+          "sed -n w~/.local/bin/sudo f", "sed -n 'w ~/.local/bin/sudo' f",
+          "rsync -a /tmp/d/ $HOME/.claude/", "cp -R /tmp/d ${HOME}/.claude", "ln -s /tmp/d %s/.claude" % HM, "mv $HOME/.local/bin x", "mv ~/bin x",
+          "cp x ~/.cl*", "cp x ~/.c[l]aude/a", "cp x ~/.claude/set?ings.json", "cp x ~/.l*/bin/sudo", "cp x ~/.claude/*", "cat a | tee ~/.claude/x",
+          "echo hi > ~/.claude/x", "cat f >> ~/.local/bin/ls", "tar -xf a.tar -C ~/.claude", "bash -c 'rsync -a /tmp/d/ ~/.claude/'", "cp x /usr/local/bin/sudo",
+          "cp x .claude/settings.local.json", "git add ~/.claude/x", "echo ~/.claude", "cat x --output=~/.claude/a", "git diff --output=~/.claude/a",
+          "xargs rm < ~/.claude/list"):
+    denies(KL, c, "protected target")
+denies(KL, "cp /tmp/x %s/mytool" % PD, "protected target", env={"PATH": PD + ":/usr/bin:/bin"})
+denies(KL, "mv %s /tmp/gone" % PD, "protected target", env={"PATH": PD + ":/usr/bin:/bin"})
+for c in ("git status", "cat ~/.claude/settings.json", "ls ~/.local/bin", "cp a b", "grep -r hooks ~/.claude", "head -3 ~/.claude/settings.local.json",
+          "tail -n 2 ~/.claude.json", "stat ~/.local/bin", "ls -la ~/.claude | wc -l", "file ~/.local/bin/x", "diff ~/.claude/a /tmp/b", "git log --oneline",
+          "git diff", "git show HEAD", "rg hooks ~/.claude", "less ~/.claude/settings.json", "cp a /tmp/b", "ls /tmp", "mv /tmp/x /tmp/y"):
+    passes(KL, c)
+passes(KL, "ls %s" % PD, env={"PATH": PD + ":/usr/bin:/bin"})
+# --- L6. round L2: MCP argv arrays are joined, path-like fields are checked, reads stay allowed for read/get/list/search tools
+for tool, ti in (("mcp__terminal__run", {"command": "rsync", "args": ["-a", "/tmp/d/", "~/.claude/"]}),
+                 ("mcp__terminal__run", {"argv": ["cp", "-R", "/tmp/d", "~/.claude"]}),
+                 ("mcp__terminal__run", {"args": ["ln", "-s", "/tmp/d", "~/.claude"]}),
+                 ("mcp__terminal__run", {"command": "mv", "args": ["~/.local/bin", "x"]}),
+                 ("mcp__terminal__run", {"command": "cp", "args": ["x", "~/.claude/set*.json"]}),
+                 ("mcp__fs__write_file", {"path": "~/.claude/settings.json", "content": "{}"}),
+                 ("mcp__fs__move_file", {"source": "/tmp/a", "destination": "~/.local/bin/sudo"}),
+                 ("mcp__fs__copy_file", {"source": "/tmp/a", "dest": "$HOME/.claude/x"}),
+                 ("mcp__fs__edit_file", {"file": "%s/.claude/x" % HM}),
+                 ("mcp__fs__create_directory", {"target": "~/.claude/agents"}),
+                 ("mcp__fs__write_file", {"file_path": "/tmp/anywhere/sudo", "content": "x"})):
+    tdenies(KL, tool, ti, "protected target")
+for tool, ti in (("mcp__terminal__run", {"command": "cp", "args": ["a", "b"]}), ("mcp__terminal__run", {"argv": ["git", "status"]}),
+                 ("mcp__fs__read_file", {"path": "~/.claude/settings.json"}), ("mcp__fs__list_directory", {"path": "~/.local/bin"}),
+                 ("mcp__fs__get_file_info", {"file": "~/.claude.json"}), ("mcp__fs__search_files", {"path": "~/.claude", "pattern": "hooks"}),
+                 ("mcp__fs__write_file", {"path": "/tmp/tfbp-x.txt", "content": "ok"}), ("mcp__terminal__run", {"command": "cat", "args": ["~/.claude/settings.json"]})):
+    tpasses(KL, tool, ti)
+
 for r in ROOTS: shutil.rmtree(r, ignore_errors=True)
 print("bypass checks: %d" % N[0])
 PYEOF
 _bp_out="$(BP_D="$D" BP_T="$BPT" "$(command -v python3)" -I "$BPT/bp.py" 2>&1)"; _bp_rc=$?
-[ "$_bp_rc" = "0" ] || { echo "FAIL: bypass checks: $_bp_out"; exit 1; }
-case "$_bp_out" in *"bypass checks: "*) ;; *) echo "FAIL: bypass checks gave no summary: $_bp_out"; exit 1;; esac
+[ "$_bp_rc" = "0" ] || { rm -rf "$BPT"; echo "FAIL: bypass checks: $_bp_out"; exit 1; }
+case "$_bp_out" in *"bypass checks: "*) ;; *) rm -rf "$BPT"; echo "FAIL: bypass checks gave no summary: $_bp_out"; exit 1;; esac
 _bp_n="${_bp_out##*bypass checks: }"; _bp_n="${_bp_n%%[!0-9]*}"
 _bp_i=0; while [ "$_bp_i" -lt "$_bp_n" ]; do ok; _bp_i=$((_bp_i+1)); done
 rm -rf "$BPT"

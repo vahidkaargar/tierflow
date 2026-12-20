@@ -10,7 +10,7 @@ if ! command -v ok >/dev/null 2>&1; then
   D="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
   IV_STANDALONE=1
 fi
-IV="$(mktemp -d)"
+IV="$(cd "$(mktemp -d)" && pwd -P)"   # real path: macOS /var is a symlink to /private/var and the inventory realpaths sources
 IV_OLD_HOME="${HOME-}"; IV_OLD_STATE="${TF_STATE-}"; IV_OLD_TEST="${TF_TEST-}"
 INV="$D/plugins/tierflow/bin/tf-inventory"
 FXSRC="$D/tests/fixtures/v114-inventory"

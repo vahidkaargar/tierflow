@@ -1052,7 +1052,7 @@ def analyze_seg(seg, prev, ctx, depth, disk):
         if trail_text(raw) or any(is_trail(rp(expand(a, ctx) or "", ctx)) for a in args if expand(a, ctx)):
             if base not in ("find", "git", "tf-land"):
                 ctx.add("floor", "changes the switch files or the audit trail (%s)" % base)
-    copy_write_guard(base, args, raw, body, ctx)
+    protected_guard(base, args, words, raw, body, reds, ctx)
     if not disk:
         code_guard(base, args, raw, body, ctx)
         trail_delete_guard(base, raw, body, ctx)
@@ -1067,61 +1067,145 @@ def analyze_seg(seg, prev, ctx, depth, disk):
 
 # Round L: copy-type writes. A redirect or a Write call into a protected target is denied elsewhere; here the same targets are guarded
 # against cp, mv, ln, tee, install, rsync, dd of=, truncate, sed -i, perl -i and interpreter one-liners. Plain readers still pass.
-PROT_RAW = _L(r"\.claude/settings[^\s'\"/]*|\.claude\.json|/sudo(?![\w.-])")
-SETTINGS_ARG = _L(r"^settings[^/]*\.json$")
-COPY_WRITERS = ("cp", "mv", "ln", "tee", "install", "ginstall", "rsync", "dd", "truncate", "touch", "patch", "ed", "ex",
-                "gcp", "gmv", "gln", "gtee", "gdd", "gtruncate", "ditto", "gsed", "gawk")
-DEST_FIRST = ("cp", "mv", "ln", "install", "ginstall", "rsync", "gcp", "gmv", "gln", "ditto")
-INPLACE_FLAG = _L(r"^-[A-Za-z]*i|^--in-place")
-FALLBACK_WRAPPERS = ("xargs", "gxargs", "find", "gfind", "busybox", "parallel", "watch")
-FALLBACK_VERB = _L(r"\b(?:cp|mv|ln|tee|install|rsync|dd|truncate|sed|perl|python[0-9.]*|node|ruby|awk)\b")
+#
+# Round L2: fail closed. The per-verb list above was a list of verbs the author remembered (rsync -a, cp -R, ln -s, mv of a folder, sed w
+# were all missed). Now any segment that names a protected target is denied unless the command is on a short read allowlist.
+# Protected targets: ~/.claude (the folder and all under it), ~/.claude.json, any `.claude` folder (the repo one too), user-owned PATH
+# folders before /usr/bin (~/.local/bin, ~/bin ...) and any path whose last part is `sudo`. Names are matched as text (so `w~/.local/bin/x`
+# inside a sed script is seen), as words after ~ / $HOME expansion, and as globs.
+PROT_ALLOW = ("cat", "less", "head", "tail", "grep", "rg", "ls", "stat", "file", "wc", "diff")
+PROT_GIT_OK = ("status", "log", "diff", "show")
+PROT_BARE_SUDO = ("cp", "mv", "ln", "tee", "install", "ginstall", "rsync", "dd", "truncate", "touch", "gcp", "gmv", "gln", "ditto")
+_PROT_FIXED = r"\.claude(?![\w-])|\.local/bin(?![\w-])|(?:~|\$HOME|\$\{HOME\})/bin(?![\w-])|/sudo(?![\w.-])"
+_prot_cache = {}
 
 
-def _names_protected(a, ctx, dest_plant):
-    """True when word `a` (or the value of a `key=value` word such as dd of=) names a protected target."""
-    for v in {a, a.split("=", 1)[-1]}:
-        if PROT_RAW.search(v):
+def _user_bins():
+    """User-owned PATH folders that come before /usr/bin (a fake command dropped there runs instead of the real one)."""
+    out = []
+    homes = tuple(h.rstrip(os.sep) + os.sep for h in _home_dirs())
+    for pd in _path_dirs_before_usrbin():
+        for q in dict.fromkeys((os.path.normpath(pd), os.path.realpath(pd))):
+            if not os.path.isabs(q) or q == os.sep:
+                continue
+            try:
+                mine = os.stat(q).st_uid == os.getuid()
+            except OSError:
+                mine = False
+            if mine or q.startswith(homes):
+                out.append(q)
+    return list(dict.fromkeys(out))
+
+
+def _prot_tops():
+    key = (os.environ.get("HOME"), os.environ.get("PATH"), os.getuid())
+    if key not in _prot_cache:
+        tops = []
+        homes = list(_home_dirs())
+        for h in list(homes):
+            homes.append(os.path.realpath(h))
+        for h in dict.fromkeys(homes):
+            tops += [os.path.join(h, ".claude"), os.path.join(h, ".claude.json")]
+        tops += _user_bins()
+        tops = list(dict.fromkeys(tops))
+        lits = [re.escape(t) + r"(?![\w-])" for t in tops]
+        lits += [re.escape(h.rstrip(os.sep) + "/bin") + r"(?![\w-])" for h in homes]
+        _prot_cache.clear()
+        _prot_cache[key] = (tops, re.compile("|".join([_PROT_FIXED] + lits)))
+    return _prot_cache[key]
+
+
+def prot_text(t):
+    """True when the text holds a protected name (as plain text, also with its quotes and brackets removed)."""
+    if not t:
+        return False
+    rx = _prot_tops()[1]
+    return bool(rx.search(t) or rx.search(compact(t)))
+
+
+def prot_path(p):
+    for q in dict.fromkeys((os.path.normpath(p), os.path.realpath(p))):
+        if ".claude" in q.split(os.sep) or os.path.basename(q) in (".claude.json", "sudo"):
+            return True
+        for t in _prot_tops()[0]:
+            if q == t or q.startswith(t.rstrip(os.sep) + os.sep):
+                return True
+    return False
+
+
+def _glob_cm(pc, c):
+    import fnmatch
+    if c.startswith(".") and not pc.startswith("."):
+        return False
+    return fnmatch.fnmatchcase(c, pc)
+
+
+def prot_glob(pat, ctx):
+    """A word with * ? [ whose expansion can reach a protected folder: compared part by part (a leading dot needs a dot in the pattern)."""
+    if not re.search(r"[*?\[]", pat):
+        return False
+    full = os.path.normpath(pat if os.path.isabs(pat) else os.path.join(ctx.cwd, pat))
+    pcs = [c for c in full.split(os.sep) if c]
+    for t in _prot_tops()[0]:
+        tcs = [c for c in t.split(os.sep) if c]
+        if len(pcs) >= len(tcs) and all(_glob_cm(pc, c) for pc, c in zip(pcs, tcs)):
+            return True
+    if any(c == ".claude" for c in pcs):
+        return True
+    try:
+        import glob as _g
+        for k, hit in enumerate(_g.iglob(full)):
+            if prot_path(hit):
+                return True
+            if k > 400:
+                break
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def names_prot_word(w, ctx, bare_sudo=False):
+    for v in dict.fromkeys((w, w.split("=", 1)[-1])):
+        if not v:
+            continue
+        if prot_text(v):
             return True
         e = expand(v, ctx)
         if e is None:
             continue
-        p = rp(e, ctx)
-        if is_settings_file(p) or os.path.basename(p) == "sudo":
+        if prot_glob(e, ctx):
             return True
-        if dest_plant and is_sudo_plant(p):
+        if e == "sudo" and not bare_sudo:
+            continue
+        if prot_path(rp(e, ctx)):
             return True
     return False
 
 
-def copy_write_guard(base, args, raw, body, ctx):
-    if base in READERS or base in ("git", "tf-land"):
+def protected_guard(base, args, words, raw, body, reds, ctx):
+    """Deny any segment that names a protected target, unless it is a plain read: cat, less, head, tail, grep, rg, ls, stat, file, wc,
+    diff, git status/log/diff/show. A read still fails when a redirect or an --output flag points at a protected target."""
+    if base == "tf-land":
         return
-    inplace = base in ("sed", "gsed", "perl", "ruby") and any(INPLACE_FLAG.match(a) for a in args)
-    interp = bool(INTERP.match(base))
-    if not (base in COPY_WRITERS or inplace or interp or base in FALLBACK_WRAPPERS):
+    if base in PROT_ALLOW or (base == "git" and args and args[0] in PROT_GIT_OK):
+        bad = any(names_prot_word(t, ctx) for _op, t in reds) or any(a.startswith("--output") and names_prot_word(a, ctx) for a in args)
+        if not bad:
+            return
+        ctx.add("floor", "a %s command writes into a protected target (Claude settings and config, a user-owned PATH folder or a file named sudo)" % base)
         return
-    text = raw + "\n" + body
-    pos = [a for a in args if not a.startswith("-")]
-    hit = any(_names_protected(a, ctx, a is (pos[-1] if pos and base in DEST_FIRST else None)) for a in args)
-    if not hit and PROT_RAW.search(text):
-        hit = True
-    if not hit and base in DEST_FIRST and len(pos) >= 2:
-        # `cp settings.json ~/.claude/`: the target folder is .claude and a source is named like a settings file
-        e = expand(pos[-1], ctx)
-        if e is not None and os.path.basename(rp(e, ctx).rstrip("/")) == ".claude" and any(SETTINGS_ARG.match(os.path.basename(x)) for x in pos[:-1]):
-            hit = True
-    if not hit:
-        return
-    if interp and not WRITE_TOK.search(text) and (base in ("awk", "gawk") or any(a in ("-c", "-e", "-E", "-r", "--eval", "-p", "--print", "-pe", "-ne") for a in args)):
-        return   # an inline read such as print(open(...).read())
-    if base in FALLBACK_WRAPPERS and not FALLBACK_VERB.search(text):
-        return
-    ctx.add("floor", "a %s command names a Claude settings file or a file named sudo (copy-type write into a protected target)" % base)
+    hit = prot_text(raw) or prot_text(body) or any(names_prot_word(w, ctx, i > 0 and base in PROT_BARE_SUDO) for i, w in enumerate(words)) \
+        or any(names_prot_word(t, ctx, True) for _op, t in reds)
+    if hit:
+        ctx.add("floor", "a %s command names a protected target (Claude settings and config, a .claude folder, a user-owned PATH folder or a file named sudo) "
+                         "and is not a plain read (allowed: cat, less, head, tail, grep, rg, ls, stat, file, wc, diff, git status/log/diff/show)" % (base or "shell"))
 
 
 def handle_redirects(reds, words, body, ctx, disk, raw):
     base = os.path.basename(words[0]) if words else ""
     for op, tgt in reds:
+        if names_prot_word(tgt, ctx, True):
+            ctx.add("floor", "redirects output into a protected target (Claude settings and config, a user-owned PATH folder or a file named sudo)")
+            continue
         t = expand(tgt, ctx)
         if t is None:
             if trail_text(tgt):
@@ -2107,6 +2191,9 @@ def classify_edit(ti, cwd, ctx):
             if is_code(full):
                 code_item(ctx, "edits plugin code", "path:" + os.path.realpath(full))
                 return
+            if any(q == t or q.startswith(t.rstrip(os.sep) + os.sep) for q in (full, os.path.realpath(full)) for t in _prot_tops()[0]):   # round L2: plugin code keeps its own owner permit above; the rest of ~/.claude is closed
+                ctx.add("floor", "edits a protected target (Claude settings and config folder, a user-owned PATH folder or a file named sudo)")
+                return
 
 
 GIT_WORD = _L(r"(?<![\w.])git\b(?!\.)")
@@ -2141,6 +2228,32 @@ def _strings(obj, depth=0):
             yield from _strings(v, depth + 1)
 
 
+PATH_KEYS = ("path", "file", "file_path", "filepath", "target", "destination", "dest", "paths", "files", "src", "source", "directory", "dir", "cwd")
+ARGV_KEYS = ("args", "argv", "arguments")
+
+
+def _tool_texts(obj, key="", depth=0):
+    """(kind, text) pairs for one tool input. Argv arrays are joined into one quoted command string (`command` + `args`, or `argv`), and
+    their parts are not judged alone. Values under a path-like key come out as kind "path-field"; everything else as "text"."""
+    import shlex
+    if depth > 8:
+        return
+    if isinstance(obj, str):
+        yield ("path-field" if key in PATH_KEYS else "text"), obj
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            lk = k.lower() if isinstance(k, str) else ""
+            if lk in ARGV_KEYS and isinstance(v, (list, tuple)) and v and all(isinstance(x, (str, int, float)) for x in v):
+                head = obj.get("command") if isinstance(obj.get("command"), str) and lk != "argv" else None
+                parts = ([head] if head else []) + [str(x) for x in v]
+                yield "text", " ".join(shlex.quote(x) for x in parts)
+                continue
+            yield from _tool_texts(v, lk, depth + 1)
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            yield from _tool_texts(v, key, depth + 1)
+
+
 def classify(tool, tool_input, cwd, state=None):
     """-> list of items, or "opaque" when the only finding is shell text that cannot be read and holds a hard-stop word."""
     ctx = Ctx(cwd or os.getcwd(), state if state is not None else _lazy_state())
@@ -2161,14 +2274,22 @@ def classify(tool, tool_input, cwd, state=None):
         classify_edit(ti, ctx.cwd, ctx)
     elif tool.startswith("mcp__"):
         classify_mcp(tool, ti, ctx.cwd, ctx)
-        # round L: an MCP shell tool (mcp__terminal__run_in_terminal {"command": ...}) runs real commands: every string field is judged too
-        for s in _strings(ti):
-            if len(s) > 1:
-                analyze_text(s, ctx)
-                text_fail_closed(s, ctx)
+        # round L: an MCP shell tool (mcp__terminal__run_in_terminal {"command": ...}) runs real commands: every string field is judged too.
+        # round L2: argv arrays are joined into one command first; path-like fields are checked against the protected targets, and only a
+        # tool whose name says read/get/list/search may name one.
+        is_read = bool(re.search(r"read|get|list|search", tool.lower().split("__")[-1]))
+        for key, s in _tool_texts(ti):
+            if len(s) <= 1:
+                continue
+            if key == "path-field":
+                if names_prot_word(s, ctx, True) and not is_read:
+                    ctx.add("floor", "MCP tool %s names a protected target (Claude settings and config, a user-owned PATH folder or a file named sudo) and is not a read tool" % tool)
+                continue
+            analyze_text(s, ctx)
+            text_fail_closed(s, ctx)
     elif tool not in SAFE_TOOLS and tool not in ("Agent", "Task", "Workflow"):
         # Monitor, PowerShell, future tools: every string in the input is run through the command classifier
-        for s in _strings(ti):
+        for key, s in _tool_texts(ti):
             if len(s) > 1:
                 analyze_text(s, ctx)
                 text_fail_closed(s, ctx)
