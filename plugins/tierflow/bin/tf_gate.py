@@ -47,6 +47,7 @@ def state_dir():
 def _in_system_temp(path):
     """True when realpath `path` is under the system temp dir (tempfile.gettempdir(), /tmp or /private/tmp): a marker anywhere else never counts."""
     import tempfile
+    path = os.path.realpath(path)  # macOS: /tmp is a symlink to /private/tmp, roots below are realpaths
     roots = {os.path.realpath(r) for r in ("/tmp", "/private/tmp")}
     try:
         roots.add(os.path.realpath(tempfile.gettempdir()))
