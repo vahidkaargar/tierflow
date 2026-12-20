@@ -5,6 +5,7 @@ for _v115 in v115-lock-hook v115-lockctl v115-install-dryrun v115-bypass; do
   _v115_home="$(mktemp -d)"
   _v115_out="$(env -i PATH="$PATH" HOME="$_v115_home" CI=1 bash "$D/tests/$_v115.sh" 2>&1)"; _v115_rc=$?
   rm -rf "$_v115_home"
+  case "$_v115_out" in *"bad substitution"*) echo "FAIL: $_v115: bad substitution"; exit 1;; esac
   eq "$_v115_rc" "0" "$_v115 rc (output: $_v115_out)"
   has "$_v115_out" "$_v115" "$_v115 ran to its summary line"
   _v115_n="$(printf '%s\n' "$_v115_out" | sed -n 's/^'"$_v115"': .*(\{0,1\}\([0-9][0-9]*\) checks.*/\1/p' | tail -1)"

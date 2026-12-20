@@ -3,7 +3,7 @@
 # no network, no claude CLI. Never touches the real repo or HOME.
 D="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 W="$(mktemp -d)"
-trap 'rm -rf "$W"' EXIT
+[ -n "${TFT-}" ] || trap 'rm -rf "$W"' EXIT
 export TF_TEST=1 TF_STATE="$W/state" HOME="$W/home" TF_REPO="$W/repo" PYTHONDONTWRITEBYTECODE=1 CI=1
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 mkdir -p "$HOME" "$TF_STATE" "$TF_REPO"

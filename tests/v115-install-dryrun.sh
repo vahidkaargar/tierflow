@@ -3,7 +3,7 @@
 D="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 L="$D/lock"
 W="$(mktemp -d)"
-trap 'rm -rf "$W"' EXIT
+[ -n "${TFT-}" ] || trap 'rm -rf "$W"' EXIT
 export PYTHONDONTWRITEBYTECODE=1
 unset CLAUDECODE TF_STATE
 

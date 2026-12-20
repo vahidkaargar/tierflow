@@ -6,7 +6,7 @@
 D="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 B="$D/plugins/tierflow/bin"
 W="$(mktemp -d)"
-trap 'rm -rf "$W"' EXIT
+[ -n "${TFT-}" ] || trap 'rm -rf "$W"' EXIT
 export TF_TEST=1 TF_STATE="$W/state" HOME="$W/home" PYTHONDONTWRITEBYTECODE=1 CI=1
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 mkdir -p "$HOME/.claude" "$TF_STATE" "$W/out"

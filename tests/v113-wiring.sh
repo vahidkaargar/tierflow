@@ -3,7 +3,7 @@
 # Entries that depend on other builders' files (hooks.json, tf-supervisor, tf-fable, tf-voice) skip with a note when absent.
 D="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 W="$(mktemp -d)"
-trap 'rm -rf "$W"' EXIT
+[ -n "${TFT-}" ] || trap 'rm -rf "$W"' EXIT
 export TF_TEST=1 TF_STATE="$W/state" HOME="$W/home" PYTHONDONTWRITEBYTECODE=1 CI=1
 mkdir -p "$HOME" "$TF_STATE"
 : > "$TF_STATE/.tf-test-marker"

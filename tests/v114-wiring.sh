@@ -3,7 +3,7 @@
 # Entries that depend on task D's files (hooks.json, bin/tf, tf-setup, manifests) skip with a note until they land.
 D="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 W="$(mktemp -d)"
-trap 'rm -rf "$W"' EXIT
+[ -n "${TFT-}" ] || trap 'rm -rf "$W"' EXIT
 export TF_TEST=1 TF_STATE="$W/state" HOME="$W/home" PYTHONDONTWRITEBYTECODE=1 CI=1
 mkdir -p "$HOME/proj" "$TF_STATE"
 : > "$TF_STATE/.tf-test-marker"

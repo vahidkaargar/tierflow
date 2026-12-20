@@ -488,8 +488,8 @@ rc=0; WT wait nope --max 1 >/dev/null || rc=$?; eq "$rc" "6" "wait: unknown id -
 rc=0; WT wait >/dev/null || rc=$?; eq "$rc" "6" "wait: no id -> 6"
 WT run --id wst --deadline 1 --silence 100000 --safe-kill -- sleep 7 >/dev/null &
 bg=$!
-sleep 0.5
-rc=0; WT wait wst --max 20 >/dev/null || rc=$?; eq "$rc" "11" "wait: deadline passed -> 11 (stuck)"
+rc=6; for _i in $(seq 1 40); do sleep 0.25; rc=0; WT wait wst --max 20 >/dev/null || rc=$?; [ "$rc" != 6 ] && break; done  # retry while the job is not registered yet (slow start under load gives 6)
+eq "$rc" "11" "wait: deadline passed -> 11 (stuck)"
 rc=0; wait "$bg" || rc=$?; eq "$rc" "0" "wait never kills: the job ended on its own (rc 0)"
 WT run --id wrun --silence 100000 -- sleep 6 >/dev/null &
 bg=$!

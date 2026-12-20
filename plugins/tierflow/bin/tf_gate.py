@@ -34,6 +34,8 @@ import time
 TEMP_ROOTS = ("/tmp", "/private/tmp", "/var/folders", "/private/var/folders", "/var/tmp", "/dev/shm")
 SCRYPT = (2 ** 14, 8, 1)
 MIN_PASS = 8
+PBKDF2_ITERS = 600000  # fallback only when hashlib has no scrypt; the record carries its own count
+PBKDF2_MIN, PBKDF2_MAX = 100000, 10000000
 
 
 def _default_state():
@@ -117,12 +119,19 @@ def _hash(pw, salt, n, r, p):
     return hashlib.scrypt(pw.encode("utf-8"), salt=salt, n=n, r=r, p=p, dklen=32, maxmem=128 * 1024 * 1024)
 
 
+def _pbkdf2(pw, salt, iters):
+    return hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), salt, iters, dklen=32)
+
+
 def set_passphrase(pw):
     if not isinstance(pw, str) or len(pw) < MIN_PASS:
         raise ValueError("the passphrase needs at least %d characters" % MIN_PASS)
-    n, r, p = SCRYPT
     salt = os.urandom(16)
-    rec = "scrypt$%d$%d$%d$%s$%s" % (n, r, p, base64.b64encode(salt).decode(), base64.b64encode(_hash(pw, salt, n, r, p)).decode())
+    if hasattr(hashlib, "scrypt"):
+        n, r, p = SCRYPT
+        rec = "scrypt$%d$%d$%d$%s$%s" % (n, r, p, base64.b64encode(salt).decode(), base64.b64encode(_hash(pw, salt, n, r, p)).decode())
+    else:  # Apple/CLT python (LibreSSL) has no hashlib.scrypt: tagged pbkdf2 record; the tag names the algorithm
+        rec = "pbkdf2-sha256$%d$%s$%s" % (PBKDF2_ITERS, base64.b64encode(salt).decode(), base64.b64encode(_pbkdf2(pw, salt, PBKDF2_ITERS)).decode())
     os.makedirs(owner_dir(), mode=0o700, exist_ok=True)
     tmp = os.path.join(owner_dir(), ".pass.%d.tmp" % os.getpid())
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -142,10 +151,18 @@ def clear_passphrase():
 def check_passphrase(pw):
     try:
         with open(_pass_path(), "r", encoding="utf-8") as f:
-            kind, n, r, p, salt, want = f.read().strip().split("$")
-        if kind != "scrypt":
+            fields = f.read().strip().split("$")
+        if fields[0] == "scrypt" and len(fields) == 6:
+            _kind, n, r, p, salt, want = fields
+            got = _hash(pw, base64.b64decode(salt), int(n), int(r), int(p))  # no hashlib.scrypt here: AttributeError, nobody passes
+        elif fields[0] == "pbkdf2-sha256" and len(fields) == 4:
+            _kind, it, salt, want = fields
+            it = int(it)
+            if it < PBKDF2_MIN or it > PBKDF2_MAX:
+                return False
+            got = _pbkdf2(pw, base64.b64decode(salt), it)
+        else:
             return False
-        got = _hash(pw, base64.b64decode(salt), int(n), int(r), int(p))
         return hmac.compare_digest(got, base64.b64decode(want))
     except Exception:  # noqa: BLE001  unreadable or damaged hash: nobody passes
         return False

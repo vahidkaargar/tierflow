@@ -10,7 +10,7 @@ if ! command -v ok >/dev/null 2>&1; then
   D="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
   BP_STANDALONE=1
 fi
-BPT="$(mktemp -d /tmp/tfbp.XXXXXX)"
+BPT="$(mktemp -d "${TMPDIR:-/tmp}/tfbp.XXXXXX")"
 mkdir -p "$BPT/home"
 cat > "$BPT/bp.py" <<'PYEOF'
 import ast, json, os, shutil, subprocess, sys, sysconfig, tempfile, time, importlib.util

@@ -15,7 +15,8 @@ unset CLAUDECODE TF_SWITCH_PROC TF_OWNER_NONCE
 mkdir -p "$TF_STATE" "$HOME"
 : > "$TF_STATE/.tf-test-marker"
 export VW D
-rc=0; out="$(python3 - <<'PYEOF' 2>&1
+# bash 3.2 (macOS /bin/bash) cannot parse a heredoc inside $(...): write the driver to a file first
+cat > "$VW/drv.py" <<'PYEOF'
 import importlib.machinery, importlib.util, json, os, subprocess, sys, tempfile, time, pty, select, re
 D = os.environ["D"]; VW = os.environ["VW"]
 PL = os.path.join(D, "plugins", "tierflow")
@@ -49,7 +50,8 @@ def ptyrun(argv, typed, state=S, extra=None, delay=0.8):
     m, s = pty.openpty()
     p = subprocess.Popen([sys.executable] + argv, stdin=s, stdout=s, stderr=s, close_fds=True, env=base_env(state, extra))
     os.close(s); time.sleep(delay)
-    os.write(m, (typed + "\n").encode())
+    try: os.write(m, (typed + "\n").encode())
+    except OSError: pass  # macOS: the child already exited and closed the pty (EIO); the asserts below judge its rc and output
     out, end = b"", time.time() + 20
     while time.time() < end:
         r, _, _ = select.select([m], [], [], 1.0)
@@ -130,7 +132,22 @@ ps = fresh_state("pass1")
 saved = os.environ["TF_STATE"]; os.environ["TF_STATE"] = ps
 GATE.set_passphrase("correct horse 9"); os.environ["TF_STATE"] = saved
 raw = open(os.path.join(ps, "owner", "pass")).read()
-check("correct horse" not in raw and raw.startswith("scrypt$") and oct(os.stat(os.path.join(ps, "owner", "pass")).st_mode & 0o777) == "0o600", "passphrase stored only as an scrypt hash, 0600")
+check("correct horse" not in raw and raw.startswith("scrypt$" if hasattr(__import__("hashlib"), "scrypt") else "pbkdf2-sha256") and oct(os.stat(os.path.join(ps, "owner", "pass")).st_mode & 0o777) == "0o600", "passphrase stored only as an scrypt hash, 0600")
+# forced fallback: take hashlib.scrypt away in this process; check never rewrites a scrypt record, set writes the tagged pbkdf2 record
+import hashlib
+fb = fresh_state("passfb"); os.environ["TF_STATE"] = fb; fbp = os.path.join(fb, "owner", "pass"); real_scrypt = getattr(hashlib, "scrypt", None)
+if real_scrypt:
+    GATE.set_passphrase("oldscrypt9"); old = open(fbp).read()
+    check(old.startswith("scrypt$") and GATE.check_passphrase("oldscrypt9") and not GATE.check_passphrase("oldscrypt8"), "scrypt record checks")
+    del hashlib.scrypt
+    check(not GATE.check_passphrase("oldscrypt9") and open(fbp).read() == old, "no scrypt: scrypt record fails closed and is kept")
+GATE.set_passphrase("fallback9"); rec = open(fbp).read()
+check(rec.startswith("pbkdf2-sha256") and "fallback9" not in rec and GATE.check_passphrase("fallback9") and not GATE.check_passphrase("fallback8"), "forced pbkdf2 fallback: store and check")
+open(fbp, "w").write(rec.replace("600000", "1000", 1)); check(not GATE.check_passphrase("fallback9"), "pbkdf2 count under the floor is refused")
+open(fbp, "w").write(rec.replace("600000", "99999999", 1)); check(not GATE.check_passphrase("fallback9"), "pbkdf2 count over the cap is refused")
+if real_scrypt:
+    hashlib.scrypt = real_scrypt
+os.environ["TF_STATE"] = saved
 rc, o = ptyrun([CLI, "merge-main", "off"], "wrong pass 123", ps, {"TF_SWITCH_PROC": "bash"})
 check(rc == 6, "wrong passphrase: rc 6 (%d)" % rc)
 rc, o = ptyrun([CLI, "merge-main", "off"], "correct horse 9", ps, {"TF_SWITCH_PROC": "bash"})
@@ -227,10 +244,11 @@ for _tool, _args in (("tf-improve", ["enable"]), ("tf-units", ["rollback", "tf-i
     check(_p.returncode == 6,"%s %s under CLAUDECODE: refused rc 6 (rc %d)" % (_tool, " ".join(_args), _p.returncode))
 print("CHECKS %d" % n)
 PYEOF
-)" || rc=$?
+rc=0; out="$(python3 "$VW/drv.py" 2>&1)" || rc=$?
 case "$out" in *"CHECKS "*) cnt="${out##*CHECKS }"; cnt="${cnt%%[!0-9]*}";; *) cnt=0;; esac
 if [ "$rc" != 0 ]; then echo "$out"; fi
 eq "$rc" "0" "v111 wiring driver"
+[ "${cnt:-0}" -gt 0 ] || { echo "FAIL: v111 wiring driver reported 0 checks"; exit 1; }
 i=0; while [ "$i" -lt "${cnt:-0}" ]; do ok; i=$((i+1)); done
 [ -n "${VW_OLD[0]}" ] && export TF_STATE="${VW_OLD[0]}" || unset TF_STATE
 [ -n "${VW_OLD[1]}" ] && export HOME="${VW_OLD[1]}"

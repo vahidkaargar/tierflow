@@ -3,7 +3,7 @@
 # The apply step needs a real terminal: the test runs it under a pseudo terminal (python pty).
 D="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 W="$(mktemp -d)"
-trap 'rm -rf "$W"' EXIT
+[ -n "${TFT-}" ] || trap 'rm -rf "$W"' EXIT
 export TF_TEST=1 PYTHONDONTWRITEBYTECODE=1 TF_STATE="$W/state0" HOME="$W/home0"
 mkdir -p "$HOME" "$TF_STATE"
 : > "$TF_STATE/.tf-test-marker"
