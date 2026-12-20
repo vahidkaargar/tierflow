@@ -1,0 +1,568 @@
+#!/usr/bin/env python3
+"""tf-decisions: the decision log views, outcome lines and the "needs you" batch (library + CLI). Python 3.9+, stdlib only.
+
+The log is <repo>/.tierflow/decisions/log.jsonl, written by tf-arbiter (one line per answer, outcome null). It is append
+only: this tool never rewrites a line. An outcome is a new line {id, ts, outcome, note, by} with the same id and no
+mode/verdict/sha, so it can never pass for a verify record (tf-land) and it answers the id for tf-lease and tf-undo.
+The newest outcome line for an id wins in every view.
+
+CLI:
+  tf-decisions list [--project P] [--n N] [--json]    last N decisions (default 20), outcome folded in
+  tf-decisions show <id> [--project P] [--json]       one decision in full
+  tf-decisions outcome <id> good|bad|reversed [--note T] [--project P]
+                                                      append an outcome line; by = owner (TTY, no agent) else agent
+  tf-decisions needs [--json]                         what waits for a person (same list the "Needs you" view shows)
+  tf-decisions today [--json]                         decisions made today: label, confidence, id
+  tf-decisions batch                                  queue the needs as leads and flush one batch (max one per 30 min)
+Library (load with importlib SourceFileLoader):
+  log_path(repo=None), outcome(repo, id, outcome, note, by, ts=None, **extra), marker(repo, id, op, by)
+  needs(now, repos=None) -> [{text, recommend, next_if}]   pending switch items, ladder stops, decisions of the last 24 h
+                                                           under 0.7 with no outcome. All text goes through tf-voice.
+  batch(now, repos=None) -> str | None                     tf-coord lead per need, then one flush; None = nothing sent
+  decided_today(now=None, repos=None) -> [{label, confidence, id}]
+  list_decisions(repo, n=20), record_outcome(repo, id, outcome, note, by)
+
+Repos: --project (a folder, or a name from TF_DECISIONS_REPOS), else TF_DECISIONS_REPOS (path-separated), else the folder
+found by walking up from the working directory (.tierflow or .git), else the working directory.
+Seams: TF_NOW (fake clock), TF_DECISIONS_LOG (log file, test only through tf_gate.seam; one path for every tool: log_path()), TF_COORD_BIN, and with TF_TEST=1
+TF_DECISIONS_OWNER=1 (pretend a TTY). Env: TF_STATE (default ~/.claude/tierflow).
+rc: 0 ok, 3 not found or nothing to send, 6 usage.
+"""
+import argparse
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$")
+OUTCOMES = ("good", "bad", "reversed")
+LOW_CONF = 0.7
+DAY = 86400
+BATCH_GAP = 1800
+NEEDS_PER_REPO = 5
+
+SWITCH_LABEL = {"merge-main": "A merge into the main branch", "merge-integration": "A merge into the integration branch",
+                "deploy": "A deploy", "delete": "A delete", "force-push": "A forced push", "wipe-logs": "A log wipe",
+                "spend": "A spend"}
+
+
+def _load(name):
+    try:
+        ld = importlib.machinery.SourceFileLoader("tfd_" + name.replace("-", "_"), os.path.join(HERE, name))
+        sp = importlib.util.spec_from_loader(ld.name, ld)
+        m = importlib.util.module_from_spec(sp)
+        ld.exec_module(m)
+        return m
+    except Exception:  # noqa: BLE001  a missing helper must not break the log
+        return None
+
+
+_EV = _load("tf-events")
+_VOICE = _load("tf-voice")
+
+
+def _gate():
+    """tf_gate (bin/ or ../bin). Missing = every seam off."""
+    for p in (os.path.join(HERE, "tf_gate.py"), os.path.join(HERE, "..", "bin", "tf_gate.py")):
+        if os.path.isfile(p):
+            try:
+                ld = importlib.machinery.SourceFileLoader("tfd_gate", p)
+                m = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld))
+                ld.exec_module(m)
+                return m
+            except Exception:  # noqa: BLE001
+                return None
+    return None
+
+
+_GATE = _gate()
+
+
+def seam(name):
+    try:
+        return _GATE.seam(name) if _GATE else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def now():
+    v = os.environ.get("TF_NOW")
+    try:
+        return float(v) if v else time.time()
+    except ValueError:
+        return time.time()
+
+
+def state():
+    if _EV:
+        return _EV.state_dir()
+    return os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+
+
+def mask(s):
+    s = str(s if s is not None else "")
+    if _EV:
+        return _EV.mask_secrets(s)
+    return re.sub(r"(?i)((?:token|secret|key|pass\w*|auth\w*)\s*[=:]\s*)\S+", r"\1***", s)
+
+
+def say(text, kind="step"):
+    """Plain words for a person: every text goes through tf-voice."""
+    t = mask(text)
+    if _VOICE:
+        try:
+            return _VOICE.voice(t, kind=kind)
+        except Exception:  # noqa: BLE001
+            pass
+    return t
+
+
+def short(s, n):
+    s = " ".join(str(s or "").split())
+    return s if len(s) <= n else s[: n - 1].rstrip() + "…"
+
+
+# ---------------------------------------------------------------------------------------------- repos and the log
+def find_repo(start):
+    p = os.path.abspath(start)
+    while True:
+        if os.path.isdir(os.path.join(p, ".tierflow")) or os.path.exists(os.path.join(p, ".git")):
+            return p
+        up = os.path.dirname(p)
+        if up == p:
+            return os.path.abspath(start)
+        p = up
+
+
+def env_repos():
+    return [p for p in os.environ.get("TF_DECISIONS_REPOS", "").split(os.pathsep) if p]
+
+
+def resolve_repos(project=None):
+    if project:
+        if os.path.isdir(project):
+            return [os.path.abspath(project)]
+        for r in env_repos():
+            if os.path.basename(r.rstrip("/")) == project:
+                return [r]
+        return None
+    return env_repos() or [find_repo(os.getcwd())]
+
+
+def toplevel(start=None):
+    """Git toplevel of the folder (or the nearest .tierflow folder), else the folder itself."""
+    return find_repo(start or os.getcwd())
+
+
+def log_path(repo=None):
+    """The ONE decision log path every tool uses (tf-arbiter, tf-lease, tf-undo, tf-outcomes, tf-decisions):
+    TF_DECISIONS_LOG (test seam only, via tf_gate) > $TF_COORD_DIR/decisions/log.jsonl > <repo>/.tierflow/decisions/log.jsonl
+    with repo = git toplevel of the working directory when none is given."""
+    s = seam("TF_DECISIONS_LOG")
+    if s:
+        return s
+    cd = os.environ.get("TF_COORD_DIR")
+    if cd:
+        return os.path.join(cd, "decisions", "log.jsonl")
+    return os.path.join(repo or toplevel(), ".tierflow", "decisions", "log.jsonl")
+
+
+def read_rows(path):
+    out = []
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                try:
+                    r = json.loads(ln)
+                except ValueError:
+                    continue
+                if isinstance(r, dict) and r.get("id") is not None:
+                    out.append(r)
+    except OSError:
+        pass
+    return out
+
+
+def fold(rows):
+    """-> decisions in log order, each with the newest outcome line folded into outcome/outcome_note/outcome_by."""
+    decs, latest = {}, {}
+    for r in rows:
+        i = str(r["id"])
+        if "mode" in r:
+            if i not in decs:
+                decs[i] = dict(r)
+        elif r.get("outcome") is not None:
+            latest[i] = r
+    for i, d in decs.items():
+        o = latest.get(i)
+        if o is not None:
+            d["outcome"] = o.get("outcome")
+            d["outcome_note"] = o.get("note", "")
+            d["outcome_by"] = o.get("by", "")
+            d["outcome_ts"] = o.get("ts")
+    return list(decs.values())
+
+
+def num(v, default=0.0):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def list_decisions(repo, n=20):
+    d = fold(read_rows(log_path(repo)))
+    return d[-n:] if n else d
+
+
+def owner_now():
+    if "CLAUDECODE" in os.environ:
+        return False
+    if os.environ.get("TF_TEST") == "1" and os.environ.get("TF_DECISIONS_OWNER") == "1":
+        return True
+    try:
+        return sys.stdin.isatty() and sys.stdout.isatty()
+    except (ValueError, OSError):
+        return False
+
+
+def event(repo, by, outcome):
+    if _EV:
+        try:
+            _EV.append({"ts": now(), "event": "tf.decision", "session_id": None, "project": os.path.basename(repo.rstrip("/")),
+                        "agent": by, "verdict": outcome, "status": "outcome"})
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def append_line(repo, rec):
+    """Append one line to the decision log (the only writer of outcome lines). -> True when written."""
+    path = log_path(repo)
+    line = (json.dumps(rec, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "ab") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            f.write(line)
+        return True
+    except OSError:
+        return False
+
+
+def outcome(repo, ident, outcome, note="", by=None, ts=None, **extra):
+    """Library form of `tf-decisions outcome`: one outcome line, same shape for every writer (by = owner|agent|tf-outcomes).
+    extra: evidence, override. -> 0 ok, 3 unknown id, 6 bad input."""
+    if not ID_RE.match(str(ident)) or outcome not in OUTCOMES:
+        return 6
+    if not any(str(d["id"]) == ident for d in fold(read_rows(log_path(repo)))):
+        return 3
+    by = by or ("owner" if owner_now() else "agent")
+    rec = {"id": ident, "ts": round(now() if ts is None else float(ts), 3), "outcome": outcome, "note": short(mask(note), 300), "by": by}
+    rec.update({k: v for k, v in extra.items() if v is not None})
+    if not append_line(repo, rec):
+        return 6
+    event(repo, by, outcome)
+    return 0
+
+
+def marker(repo, ident, op, by="tf-outcomes", ts=None):
+    """A bookkeeping line {id, ts, op, by}: no mode, no outcome, so it is never a decision and never an outcome."""
+    return append_line(repo, {"id": str(ident), "ts": round(now() if ts is None else float(ts), 3), "op": op, "by": by})
+
+
+def record_outcome(repo, ident, outcome_, note="", by=None):
+    """-> 0 ok, 3 unknown id, 6 bad input. Appends one line; never rewrites."""
+    return outcome(repo, ident, outcome_, note, by)
+
+
+# ---------------------------------------------------------------------------------------------- views
+def day_of(ts):
+    return time.strftime("%Y-%m-%d", time.localtime(ts))
+
+
+def decided_today(t=None, repos=None):
+    t = now() if t is None else float(t)
+    out = []
+    for repo in (repos or resolve_repos() or []):
+        for d in fold(read_rows(log_path(repo))):
+            ts = num(d.get("ts"))
+            if ts and day_of(ts) == day_of(t):
+                out.append((ts, {"label": short(mask(d.get("chosen") or d.get("question") or d["id"]), 80),
+                                 "confidence": num(d.get("confidence")), "id": str(d["id"])}))
+    return [x for _, x in sorted(out, key=lambda p: p[0])]
+
+
+def _json(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            v = json.load(f)
+        return v if isinstance(v, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _permitted(ident, t):
+    p = _json(os.path.join(state(), "switches", "permits", str(ident) + ".json"))
+    return bool(p) and not p.get("used") and num(p.get("expires")) > t
+
+
+def _need(text, recommend, next_if):
+    return {"text": say(text), "recommend": say(recommend), "next_if": next_if}
+
+
+def _switch_needs(t):
+    out = []
+    d = os.path.join(state(), "switches", "pending")
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return out
+    for nm in names:
+        if not nm.endswith(".json") or not ID_RE.match(nm[:-5]):
+            continue
+        rec = _json(os.path.join(d, nm))
+        if not rec or rec.get("status", "pending") != "pending" or _permitted(rec.get("id", nm[:-5]), t):
+            continue
+        sw = str(rec.get("switch", ""))
+        label = SWITCH_LABEL.get(sw, "A guarded action")
+        proj = os.path.basename(str(rec.get("repo", "")).rstrip("/"))
+        text = "%s is waiting for your OK%s." % (label, (" in " + proj) if proj else "")
+        if sw == "spend":
+            out.append(_need(text, "Say no, because agents may not spend money yet.", {"leave it": "It stays blocked."}))
+        else:
+            out.append(_need(text, "Approve it only if the check for this change passed.",
+                             {"allow once": "That one call goes ahead.", "leave it": "It stays blocked."}))
+    return out
+
+
+def _ladder_needs():
+    out = []
+    d = os.path.join(state(), "stop")
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return out
+    for nm in names:
+        rec = _json(os.path.join(d, nm))
+        if not rec or rec.get("by") != "ladder":
+            continue
+        if "budget" in str(rec.get("reason", "")).lower():
+            text = "A job used up its token budget and was stopped."
+        else:
+            text = "A job got stuck and was stopped after the help rounds did not fix it."
+        out.append(_need(text, "Check what it was doing, then restart it with tf-stop --resume.",
+                         {"resume": "Workers start again.", "keep stopped": "Nothing runs."}))
+    return out
+
+
+def _decision_needs(t, repos):
+    out = []
+    for repo in repos:
+        low = [d for d in fold(read_rows(log_path(repo)))
+               if d.get("outcome") is None and d.get("verdict") and t - DAY <= num(d.get("ts")) <= t + 60
+               and num(d.get("confidence"), 1.0) < LOW_CONF]
+        low.sort(key=lambda d: -num(d.get("ts")))
+        for d in low[:NEEDS_PER_REPO]:
+            q = short(mask(d.get("question") or d.get("chosen") or "a decision"), 70).rstrip("?.! ")
+            out.append(_need('A low-confidence call was made on "%s".' % q,
+                             "Review it, then mark it good or bad with tf-decisions outcome.",
+                             {"good": "It stays as decided.", "bad": "It is logged as a mistake for next time."}))
+    return out
+
+
+def needs(t=None, repos=None):
+    t = now() if t is None else float(t)
+    repos = repos or resolve_repos() or []
+    return _switch_needs(t) + _ladder_needs() + _decision_needs(t, repos)
+
+
+# ---------------------------------------------------------------------------------------------- batch
+def _bin():
+    return seam("TF_COORD_BIN") or os.path.join(HERE, "tf-coord")
+
+
+def _run(args, cwd):
+    try:
+        r = subprocess.run([_bin()] + args, capture_output=True, text=True, timeout=60, cwd=cwd, stdin=subprocess.DEVNULL)
+        return r.returncode, (r.stdout or "").strip()
+    except (OSError, subprocess.SubprocessError):
+        return 127, ""
+
+
+def batch(t=None, repos=None):
+    t = now() if t is None else float(t)
+    repos = repos or resolve_repos() or []
+    d = os.path.join(state(), "decisions")
+    sp = os.path.join(d, "batch.json")
+    try:
+        os.makedirs(d, exist_ok=True)
+        lock = open(os.path.join(d, "batch.lock"), "a")
+    except OSError:
+        return None
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        last = num((_json(sp) or {}).get("last"))
+        if last and t - last < BATCH_GAP:
+            return None
+        ns = needs(t, repos)
+        if not ns:
+            return None
+        cwd = repos[0] if repos and os.path.isdir(repos[0]) else os.getcwd()
+        for n in ns:
+            _run(["lead", "--kind", "other", "--ctx", short(n["text"] + " " + n["recommend"], 150),
+                  "--opt", "Do as recommended", "--opt", "Leave it", "--rec", "1"], cwd)
+        rc, out = _run(["flush"], cwd)
+        if rc != 0 or not out:
+            return None
+        tmp = sp + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"last": t}, f)
+        os.replace(tmp, sp)
+        return out
+    except OSError:
+        return None
+    finally:
+        lock.close()
+
+
+# ---------------------------------------------------------------------------------------------- CLI
+class Usage(Exception):
+    pass
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Usage(message)
+
+
+def fmt_ts(ts):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(num(ts)))
+
+
+def cmd_list(a):
+    repos = resolve_repos(a.project)
+    if repos is None or a.n < 1:
+        raise Usage("unknown project or bad --n")
+    rows = list_decisions(repos[0], a.n)
+    if a.json:
+        print(json.dumps(rows, sort_keys=True))
+        return 0
+    if not rows:
+        print("No decisions yet.")
+    for d in rows:
+        print("%s %s %s %.2f %s %s" % (d["id"], fmt_ts(d.get("ts")), d.get("verdict", "?"), num(d.get("confidence")),
+                                      d.get("outcome") or "-", short(mask(d.get("question")), 60)))
+    return 0
+
+
+def cmd_show(a):
+    repos = resolve_repos(a.project)
+    if repos is None or not ID_RE.match(a.id):
+        raise Usage("bad id or unknown project")
+    for d in fold(read_rows(log_path(repos[0]))):
+        if str(d["id"]) == a.id:
+            if a.json:
+                print(json.dumps(d, sort_keys=True))
+                return 0
+            for k in ("id", "mode", "stage", "question", "chosen", "why", "confidence", "mindset", "verdict", "reversible",
+                      "revisit_trigger", "by", "outcome", "outcome_note", "outcome_by"):
+                if d.get(k) not in (None, ""):
+                    print("%s: %s" % (k, mask(d[k])))
+            print("when: %s" % fmt_ts(d.get("ts")))
+            return 0
+    print("No decision %s." % a.id, file=sys.stderr)
+    return 3
+
+
+def cmd_outcome(a):
+    repos = resolve_repos(a.project)
+    if repos is None:
+        raise Usage("unknown project")
+    rc = outcome(repos[0], a.id, a.outcome, a.note or "")
+    if rc == 3:
+        print("No decision %s." % a.id, file=sys.stderr)
+    elif rc == 0:
+        print("Recorded: %s is %s." % (a.id, a.outcome))
+    return rc
+
+
+def cmd_needs(a):
+    ns = needs(now(), resolve_repos())
+    if a.json:
+        print(json.dumps(ns, sort_keys=True))
+    elif not ns:
+        print("Nothing waits for you.")
+    for n in ns:
+        if not a.json:
+            print("%s %s" % (n["text"], n["recommend"]))
+    return 0
+
+
+def cmd_today(a):
+    rows = decided_today(now(), resolve_repos())
+    if a.json:
+        print(json.dumps(rows, sort_keys=True))
+        return 0
+    if not rows:
+        print("Nothing decided today.")
+    for r in rows:
+        print("%s %.2f %s" % (r["id"], r["confidence"], r["label"]))
+    return 0
+
+
+def cmd_batch(a):
+    out = batch(now(), resolve_repos())
+    if out is None:
+        return 3
+    print(out)
+    return 0
+
+
+def parser():
+    p = Parser(prog="tf-decisions")
+    sub = p.add_subparsers(dest="cmd")
+    sub.required = True
+    s = sub.add_parser("list")
+    s.add_argument("--project")
+    s.add_argument("--n", type=int, default=20)
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_list)
+    s = sub.add_parser("show")
+    s.add_argument("id")
+    s.add_argument("--project")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_show)
+    s = sub.add_parser("outcome")
+    s.add_argument("id")
+    s.add_argument("outcome", choices=OUTCOMES)
+    s.add_argument("--note")
+    s.add_argument("--project")
+    s.set_defaults(fn=cmd_outcome)
+    for nm, fn in (("needs", cmd_needs), ("today", cmd_today)):
+        s = sub.add_parser(nm)
+        s.add_argument("--json", action="store_true")
+        s.set_defaults(fn=fn)
+    s = sub.add_parser("batch")
+    s.set_defaults(fn=cmd_batch)
+    return p
+
+
+def main(argv):
+    try:
+        a = parser().parse_args(argv)
+        return a.fn(a)
+    except Usage as e:
+        print("tf-decisions: %s" % e, file=sys.stderr)
+        return 6
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

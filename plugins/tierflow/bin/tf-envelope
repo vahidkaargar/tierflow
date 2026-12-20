@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""tf-envelope: the small, fixed-shape message one unit sends another. Stdlib only, no network.
+
+Usage:
+  tf-envelope make --intent TEXT [--ref REF ...] [--budget TOKENS] [--confidence 0..1] [--due-at ISO] [--note TEXT] [--out FILE]
+  tf-envelope check [FILE|-]        (default: stdin)
+
+Shape: {intent, context_refs [path:line | wallet:<workflow>], budget, confidence, due_at, note}.
+Limits: whole envelope <= 300 tokens (compact JSON chars / 4); each ref <= 200 chars; note <= 60 words;
+a ref is a pointer, never pasted text (no spaces, no newlines).
+rc 0 ok, 4 invalid (check prints one reason per line on stderr), 6 usage.
+"""
+import json
+import os
+import re
+import sys
+
+MAX_TOKENS = 300
+MAX_REF = 200
+MAX_NOTE_WORDS = 60
+MAX_INTENT = 200
+KEYS = ("intent", "context_refs", "budget", "confidence", "due_at", "note")
+REF_RE = re.compile(r"^(?:wallet:[A-Za-z0-9._-]{1,80}|[^\s:][^\s:]*:[0-9]+(?:-[0-9]+)?)$")
+DUE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$")
+
+
+def tokens(env):
+    return (len(json.dumps(env, ensure_ascii=False, separators=(",", ":"))) + 3) // 4
+
+
+def problems(env):
+    """List of reasons the envelope is invalid. Empty list = valid."""
+    p = []
+    if not isinstance(env, dict):
+        return ["envelope must be a JSON object"]
+    for k in env:
+        if k not in KEYS:
+            p.append("unknown key: %s" % str(k)[:40])
+    for k in KEYS:
+        if k not in env:
+            p.append("missing key: " + k)
+    if p:
+        return p
+    i = env["intent"]
+    if not isinstance(i, str) or not i.strip() or "\n" in i or len(i) > MAX_INTENT:
+        p.append("intent must be one line of 1-%d chars" % MAX_INTENT)
+    refs = env["context_refs"]
+    if not isinstance(refs, list):
+        p.append("context_refs must be a list")
+    else:
+        for r in refs:
+            if not isinstance(r, str) or len(r) > MAX_REF:
+                p.append("ref too long or not text (max %d chars)" % MAX_REF)
+            elif not REF_RE.match(r):
+                p.append("ref is not path:line or wallet:<workflow> (a pasted blob?): %s" % r[:40].replace("\n", " "))
+    b = env["budget"]
+    if isinstance(b, bool) or not isinstance(b, int) or b < 0:
+        p.append("budget must be a whole number of tokens >= 0")
+    c = env["confidence"]
+    if isinstance(c, bool) or not isinstance(c, (int, float)) or not 0 <= c <= 1:
+        p.append("confidence must be a number from 0 to 1")
+    d = env["due_at"]
+    if d not in ("", None) and (not isinstance(d, str) or not DUE_RE.match(d)):
+        p.append("due_at must be empty or an ISO date/time")
+    n = env["note"]
+    if not isinstance(n, str) or len(n.split()) > MAX_NOTE_WORDS:
+        p.append("note must be text of at most %d words" % MAX_NOTE_WORDS)
+    if not p and tokens(env) > MAX_TOKENS:
+        p.append("envelope is %d tokens, the limit is %d" % (tokens(env), MAX_TOKENS))
+    return p
+
+
+def parse(argv):
+    """-> (mode, options dict) or exits 6."""
+    if not argv or argv[0] not in ("make", "check"):
+        usage()
+    mode, rest, o = argv[0], argv[1:], {"ref": []}
+    flags = {"--intent": "intent", "--ref": "ref", "--budget": "budget", "--confidence": "confidence",
+             "--due-at": "due_at", "--note": "note", "--out": "out"}
+    pos = []
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if mode == "make" and a in flags:
+            if i + 1 >= len(rest):
+                usage("%s needs a value" % a)
+            k = flags[a]
+            if k == "ref":
+                o["ref"].append(rest[i + 1])
+            else:
+                o[k] = rest[i + 1]
+            i += 2
+        elif a == "-" or not a.startswith("--"):
+            pos.append(a)
+            i += 1
+        else:
+            usage("unknown option: " + a)
+    if mode == "check" and len(pos) > 1 or mode == "make" and pos:
+        usage("unexpected argument")
+    o["pos"] = pos
+    return mode, o
+
+
+def usage(msg="bad usage"):
+    print("tf-envelope: " + msg, file=sys.stderr)
+    sys.exit(6)
+
+
+def main(argv):
+    mode, o = parse(argv)
+    if mode == "make":
+        if not o.get("intent"):
+            usage("make needs --intent")
+        try:
+            budget = int(o.get("budget", 0))
+            conf = float(o.get("confidence", 0.5))
+        except ValueError:
+            usage("--budget must be a whole number and --confidence a number")
+        env = {"intent": o["intent"], "context_refs": o["ref"], "budget": budget, "confidence": conf,
+               "due_at": o.get("due_at", ""), "note": o.get("note", "")}
+        bad = problems(env)
+        if bad:
+            for b in bad:
+                print("tf-envelope: " + b, file=sys.stderr)
+            return 4
+        text = json.dumps(env, ensure_ascii=False, separators=(",", ":"))
+        if o.get("out"):
+            tmp = "%s.%d.tmp" % (o["out"], os.getpid())
+            with open(tmp, "w") as f:
+                f.write(text + "\n")
+            os.replace(tmp, o["out"])
+        else:
+            print(text)
+        return 0
+    src = o["pos"][0] if o["pos"] else "-"
+    try:
+        raw = sys.stdin.read() if src == "-" else open(src, encoding="utf-8").read()
+        env = json.loads(raw)
+    except (OSError, ValueError) as e:
+        print("tf-envelope: cannot read envelope: %s" % str(e)[:80], file=sys.stderr)
+        return 4
+    bad = problems(env)
+    for b in bad:
+        print("tf-envelope: " + b, file=sys.stderr)
+    if not bad:
+        print("ok %d tokens" % tokens(env))
+    return 4 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

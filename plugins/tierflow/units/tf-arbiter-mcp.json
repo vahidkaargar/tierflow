@@ -1,0 +1,14 @@
+{
+  "name": "tf-arbiter-mcp",
+  "version": "1.13.0",
+  "description": "Stdio MCP adapter for tf-arbiter. Spawns one tf-arbiter per call with the same limits. No port.",
+  "capabilities": ["mcp.arbiter_ask", "mcp.arbiter_decide", "mcp.arbiter_verify", "mcp.arbiter_settle", "mcp.arbiter_check"],
+  "needs": {"units": ["tf-arbiter"], "secrets": []},
+  "budget": {"tokens_day": 0, "per_call": 0},
+  "health": {"kind": "cmd", "cmd": "tf-units probe-files tf-arbiter-mcp", "max_age_s": 600},
+  "human_facing": false,
+  "mindsets": ["system-design", "decisions"],
+  "owner_machine": "any",
+  "files": ["bin/tf-arbiter-mcp", "bin/tf-envelope"],
+  "service": null
+}

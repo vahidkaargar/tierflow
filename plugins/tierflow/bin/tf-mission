@@ -10,9 +10,10 @@ Usage:
              [--detail "plan text a cloud worker needs"] [--where auto|local|cloud] [--verify pass|fail]
              [--cloud-session ID] [--branch B] [--pr URL] [--merged yes] [--attempt N] [--worker-verified yes|no]
              [--detail-ref <committed file>] [--model M] [--effort E] [--fc-tokens N] [--brief lean|legacy]
+             [--evidence F] [--risk low|medium|high|critical]   JADE gate on pass (see below)
              The extra fields feed tf-cloud (local/cloud split). Given fields replace old ones; others stay.
   tf-mission backlog "<what>" --owner O --prio P1|P2|P3 --next "<exact step>" [--why W] [--deps D] [--project P]
-  tf-mission status IN_PROGRESS|DONE|BLOCKED [--project P]     IN_PROGRESS reopens a BLOCKED mission
+  tf-mission status IN_PROGRESS|DONE|BLOCKED [--project P] [--evidence F] [--risk R]     IN_PROGRESS reopens a BLOCKED mission
   tf-mission show [--project P] [--json]
   tf-mission cloud on|off [--project P]   the user's yes (or no) to cloud steps for this mission
   tf-mission adopt [--project P]     resume a mission here (after /clear, or when its window was closed)
@@ -22,22 +23,37 @@ Claude Code process (CLAUDE_PID) means /clear, a dead one means the window was c
 plain terminal (no session id) may change any mission. This stops accidents, not a determined agent.
 Project default: env TF_PROJECT, else the current directory name. Active mission = newest IN_PROGRESS,
 this session's own first.
-Exit: 0 ok, 2 no mission this session may use, 6 bad input.
+JADE gate: `step <id> pass`, `step <id> done` and `status DONE` may carry --evidence F (a file of raw output). $TF_STATE/jade.json
+{"gate": "auto|on|off"} (missing or broken = auto). off: no call. auto: a pass without evidence goes on and logs
+"jade skipped: no evidence" when tf-jade is available. on: a pass without evidence is refused (rc 6). With evidence,
+tf-jade verify runs: accept goes on (note jade=accept); abstain or reject records the step as fail (DONE stays
+IN_PROGRESS) and exits 4, and so does error (any tf-jade rc but 0,3,4,5,6; the raw rc is in the log line); unavailable goes on (note jade=unavailable) unless the gate is on (then refused, rc 4); invalid changes nothing and exits 6.
+Every call adds one log line and one ledger row (src=jade), never the claim or the evidence text.
+Exit: 0 ok, 2 no mission this session may use, 4 refused by the JADE gate, 6 bad input, or busy (the lock is held, or the
+mission changed during the gate call): retry.
 """
 import argparse
+import contextlib
+import errno
+import fcntl
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import time
 from datetime import datetime
 
 STATE = os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+PEM = re.compile(r"-----BEGIN [A-Z0-9 ]+-----.*?(?:-----END [A-Z0-9 ]+-----|\Z)", re.S)
 REDACT = [
     (re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"), "[email]"),
-    (re.compile(r"(?i)bearer\s+\S+"), "bearer [redacted]"),
-    (re.compile(r"(?i)(password|passwd|secret|token|api[_-]?key)\s*[:=]\s*\S+"), r"\1 [redacted]"),
+    (re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]+@"), "[url-auth]@"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]*)?"), "[jwt]"),
+    (re.compile(r"(?i)\bauthorization[\"']?\s*[:=]\s*(?:basic|bearer|token|digest)?\s*[^\s\"',}]+"), "authorization [redacted]"),
+    (re.compile(r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9+/=._~-]{6,}"), "[auth] [redacted]"),
+    (re.compile(r"(?i)\b([\w-]*?(?:password|passwd|secret|token|api[_-]?key|[_-]pass|[_-]pwd)(?:[_-](?:access|secret|key|token|id))*)[\"']?\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|\S+)"), r"\1 [redacted]"),
     (re.compile(r"\b(sk|pk|ghp|glpat|xox[bp])[-_][A-Za-z0-9_-]{8,}"), "[key]"),
 ]
 STEPS = ("todo", "doing", "done", "pass", "fail", "blocked")
@@ -57,6 +73,20 @@ def now():
 
 def session_id():
     return os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+
+
+def stop_reason():
+    """Why this session may not start work (stop/ALL or stop/<session> exists), else None. A broken tf-events never blocks."""
+    try:
+        import importlib.machinery
+        import importlib.util
+        ld = importlib.machinery.SourceFileLoader("tf_events_stop", os.path.join(os.path.dirname(os.path.realpath(__file__)), "tf-events"))
+        spec = importlib.util.spec_from_loader("tf_events_stop", ld)
+        mod = importlib.util.module_from_spec(spec)
+        ld.exec_module(mod)
+        return mod.stopped(session_id() or None)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def claude_pid():
@@ -98,7 +128,7 @@ def adoptable(m):
 
 
 def red(s, n=300):
-    s = " ".join(str(s).split())[:n]
+    s = " ".join(PEM.sub(" [pem removed] ", str(s)).split())[:n]
     for p, r in REDACT:
         s = p.sub(r, s)
     return s
@@ -201,6 +231,136 @@ def measure(path, m, sid, st, prev, new):
         pass
 
 
+def gate_mode():
+    """auto|on|off from $TF_STATE/jade.json. A missing, broken or unknown value is auto."""
+    try:
+        with open(os.path.join(STATE, "jade.json"), encoding="utf-8") as f:
+            g = json.load(f).get("gate")
+    except (OSError, ValueError, AttributeError):
+        return "auto"
+    return g if g in ("auto", "on", "off") else "auto"
+
+
+def jade(args):
+    """Run bin/tf-jade next to this file. Returns (word, text). Never raises: a broken call is unavailable."""
+    jb = os.path.join(os.path.dirname(os.path.realpath(__file__)), "tf-jade")
+    t = 120.0
+    if os.environ.get("TF_TEST") == "1":  # the timeout seam, like the command, is for tests only
+        try:
+            t = float(os.environ.get("TF_JADE_TIMEOUT", "120"))
+        except ValueError:
+            pass
+    try:
+        p = subprocess.run([sys.executable, "-I", jb] + args, capture_output=True, text=True, timeout=max(t, 1) + 15)
+    except (subprocess.TimeoutExpired, OSError):
+        return "unavailable", "JADE unavailable"
+    word = {0: "accept", 3: "abstain", 4: "reject", 5: "unavailable", 6: "invalid"}.get(p.returncode, "error")
+    first = (p.stdout.strip().splitlines() or [""])[0]
+    if p.returncode == 5 and "JADE invalid" in p.stdout:
+        word = "invalid"
+    if word == "error" and not re.search(r"rc=-?\d+", first):
+        first = f"JADE error rc={p.returncode}"  # tf-jade itself broke: keep its own rc
+    return word, first
+
+
+def jade_available():
+    return jade(["available"])[0] == "accept"
+
+
+def jade_row(path, m, sid, word):
+    """One ledger row per gate call: no claim, no evidence. Never fails the command."""
+    try:
+        _metrics().append({"src": "jade", "kind": "jade-verify", "result": word, "mission": m.get("id"), "step": sid,
+                           "project": os.path.basename(os.path.dirname(path))})
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def gate_plan(a, m):
+    """What the JADE gate needs for this call, decided under the lock. (kind, data, mode):
+    none (gate off), invalid (text), skipcheck (auto, no evidence), verify (the tf-jade args)."""
+    mode = gate_mode()
+    if mode == "off":
+        return "none", None, mode
+    if not a.evidence:
+        if mode == "on":
+            return "invalid", "a pass needs --evidence while the JADE gate is on", mode
+        return "skipcheck", None, mode
+    if a.cmd == "step":
+        st = m["steps"].get(a.id, {})
+        what = st.get("accept") or "the step"  # only the text stored earlier, never words from this call
+        claim = red(f'step {a.id} of "{m["goal"]}": {what} is done', 400)
+        risk = a.risk or "low"
+    else:
+        claim = red(f'mission "{m["goal"]}" is complete: every step passed and the final verifier run passed', 400)
+        risk = a.risk or "medium"
+    return "verify", ["verify", "--claim", claim, "--evidence-file", a.evidence, "--risk", risk], mode
+
+
+def gate_run(plan):
+    """The slow part, run outside the lock. Returns (word, text); word None when nothing was asked."""
+    kind, data, _ = plan
+    if kind == "verify":
+        return jade(data)
+    if kind == "skipcheck":
+        return ("skipped" if jade_available() else None), None
+    return None, None
+
+
+def gate_record(a, path, m, plan, word, text):
+    """Log line and ledger row for the call, written under the lock. Returns the word the command acts on."""
+    sid = a.id if a.cmd == "step" else "DONE"
+    if plan[0] == "skipcheck":
+        if word == "skipped":
+            m["log"].append(f"{now()} jade skipped: no evidence")
+        return None
+    if plan[0] != "verify":
+        return None
+    raw = re.search(r"rc=-?\d+", text or "") if word == "error" else None
+    m["log"].append(f"{now()} jade verify {sid} {word}" + (" " + raw.group(0) if raw else ""))
+    jade_row(path, m, None if sid == "DONE" else sid, word)
+    return word
+
+
+class Busy(Exception):
+    pass
+
+
+def lock_wait():
+    if os.environ.get("TF_TEST") == "1":
+        try:
+            return float(os.environ.get("TF_LOCK_WAIT", "10"))
+        except ValueError:
+            pass
+    return 10.0
+
+
+@contextlib.contextmanager
+def locked(project):
+    """One writer at a time: flock on <mission dir>/.lock around a read -> change -> write. Waits ~10 s, then Busy."""
+    d = pdir(project)
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, ".lock"), "a") as f:
+        end = time.monotonic() + lock_wait()
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as e:
+                if e.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                    raise
+                if time.monotonic() >= end:
+                    raise Busy()
+                time.sleep(0.05)
+        yield
+
+
+def unmerged(m):
+    """Steps that are not closed: closed = pass, or done with merged=yes and verify=pass."""
+    return [k for k, v in m["steps"].items() if not (v.get("state") == "pass" or (
+        v.get("state") == "done" and v.get("merged") == "yes" and v.get("verify") == "pass"))]
+
+
 def need(project, allowed, status="IN_PROGRESS"):
     """The first mission this caller is allowed to use, else exit 2 and say why."""
     found = missions(project, status)
@@ -237,6 +397,8 @@ def main(argv):
             s.add_argument("state", choices=STEPS)
             s.add_argument("--agent", default="")
             s.add_argument("--note", default="")
+            s.add_argument("--evidence")
+            s.add_argument("--risk", choices=("low", "medium", "high", "critical"))
             for f in FIELDS:
                 choices = {"where": ("auto", "local", "cloud"), "verify": ("pass", "fail", ""), "merged": ("yes", ""), "worker_verified": ("yes", "no", "")}.get(f)
                 s.add_argument("--" + f.replace("_", "-"), dest=f, choices=choices)
@@ -253,6 +415,8 @@ def main(argv):
             s.add_argument("--deps", default="none")
         if n == "status":
             s.add_argument("value", choices=("IN_PROGRESS", "DONE", "BLOCKED"))
+            s.add_argument("--evidence")
+            s.add_argument("--risk", choices=("low", "medium", "high", "critical"))
     a = ap.parse_args(argv)
     if a.cmd == "new":
         # The random end stops two sessions that start in the same second from sharing one file.
@@ -269,37 +433,132 @@ def main(argv):
                   else "Owner: another running session. Leave this mission and tell the user.")
         print(json.dumps(m, indent=2, ensure_ascii=False) if a.json else render(m))
         return 0
+    try:
+        return mutate(a)
+    except Busy:
+        print("tf-mission: busy (another call holds the mission file), try again", file=sys.stderr)
+        return 6
+
+
+def prepare(a, pin=None):
+    """The mission this call may change (exit 2 when none), with the owner fields refreshed.
+    pin = (path, mission id) from the first phase: the same file must still be there with the same id (else exit 6)."""
     allowed, status = writable, "IN_PROGRESS"
     if a.cmd == "adopt":
-        if not session_id():  # it would leave the mission without an owner, open to every session
-            print("tf-mission: adopt works only inside a Claude Code session", file=sys.stderr)
-            return 6
         allowed = adoptable
     elif a.cmd == "status" and a.value == "IN_PROGRESS":
         blocked = missions(a.project, "BLOCKED")
         if any(adoptable(x) for _, x in blocked) or (blocked and not missions(a.project)):
             allowed, status = adoptable, "BLOCKED"  # reopening resumes it, so the same rule as adopt
+    if pin:
+        base = allowed
+        allowed = lambda x: base(x) and x.get("id") == pin[1]  # noqa: E731
+        if not any(p == pin[0] and allowed(x) for p, x in missions(a.project, status)):
+            print("tf-mission: the mission changed while the JADE gate ran; nothing written, run it again", file=sys.stderr)
+            sys.exit(6)
     path, m = need(a.project, allowed, status)
     if status == "BLOCKED" and session_id():  # a person reopening it in a terminal leaves the owner as is
         m.update(owner())
     elif session_id() and m.get("session") == session_id():
         m["pid"] = claude_pid()  # a resumed session runs in a new process
+    return path, m
+
+
+def mutate(a):
+    """Lock, read, change, write. The JADE call runs outside the lock; the mission is then read again and the
+    step (or the open steps for DONE) checked again before the result is written."""
+    if a.cmd == "adopt" and not session_id():  # it would leave the mission without an owner, open to every session
+        print("tf-mission: adopt works only inside a Claude Code session", file=sys.stderr)
+        return 6
+    if a.cmd == "step" and a.state == "doing":
+        why = stop_reason()
+        if why:
+            print(f"tf-mission: TierFlow is stopped: {why}. Nothing changed. The owner resumes with: tf-stop --resume", file=sys.stderr)
+            return 6
+    gated = (a.cmd == "step" and a.state in ("pass", "done")) or (a.cmd == "status" and a.value == "DONE")
+    with locked(a.project):
+        path, m = prepare(a)
+        pin = (path, m.get("id"))
+        if a.cmd == "step":
+            done = a.state in ("pass", "done")
+            if done and a.accept is not None and gate_mode() != "off" and (a.evidence or gate_mode() == "on"):
+                print("tf-mission: --accept cannot be given on a pass or done call the JADE gate checks; set it earlier with another state", file=sys.stderr)
+                return 6
+            if a.verify == "pass" and not done:
+                print("tf-mission: --verify pass needs a pass or done call that the gate accepted", file=sys.stderr)
+                return 6
+        plan = gate_plan(a, m) if gated else ("none", None, "off")
+        if plan[0] == "invalid":
+            print("tf-mission: " + plan[1], file=sys.stderr)
+            return 6
+        if a.cmd == "status" and plan[0] == "verify":
+            open_steps = unmerged(m)
+            if open_steps:
+                print("tf-mission: status DONE needs every step passed; open: " + ",".join(open_steps), file=sys.stderr)
+                return 6
+        if plan[0] not in ("verify", "skipcheck"):
+            return apply(a, path, m, plan, None, None)
+        snap = (m["steps"].get(a.id, {}).get("state"), m["steps"].get(a.id, {}).get("accept")) if a.cmd == "step" else None
+    word, text = gate_run(plan)
+    with locked(a.project):
+        path, m = prepare(a, pin)
+        if a.cmd == "step":
+            st = m["steps"].get(a.id, {})
+            if (st.get("state"), st.get("accept")) != snap:
+                print(f"tf-mission: step {a.id} changed while the JADE gate ran; nothing written, run it again", file=sys.stderr)
+                return 6
+        elif a.cmd == "status" and plan[0] == "verify" and unmerged(m):
+            print("tf-mission: a step changed while the JADE gate ran; nothing written, run it again", file=sys.stderr)
+            return 6
+        return apply(a, path, m, plan, word, text)
+
+
+def apply(a, path, m, plan, word, text):
+    """Change the mission as the call asks, given the gate result, and write it."""
+    word = gate_record(a, path, m, plan, word, text)
+    # The gate is on, so a gate that cannot answer refuses; auto goes on.
+    refused = word in ("abstain", "reject", "error") or (word == "unavailable" and plan[2] == "on")
+    if a.cmd == "step" and word == "invalid":
+        write(path, m)  # the log line stays; the step does not change
+        print(text)
+        return 6
     if a.cmd == "log":
         m["log"].append(red(f"{now()} {a.event} agent={a.agent} tier={a.tier} effort={a.effort}"))
     elif a.cmd == "step":
+        note = a.note
+        if refused:
+            note = (note + f" jade gate: {word}").strip()
+            a.state = "fail"
+        elif word in ("accept", "unavailable"):
+            note = (note + f" jade={word}").strip()
         st = m["steps"].setdefault(a.id, {})
         prev = st.get("state")
-        st.update({"state": a.state, "agent": a.agent or st.get("agent", ""), "note": red(a.note)})
+        st.update({"state": a.state, "agent": a.agent or st.get("agent", ""), "note": red(note)})
+        if refused or a.state not in ("pass", "done"):
+            st.pop("verify", None)  # an old verify=pass must not survive a refusal or a move away from done
+            st.pop("wverified", None)
         for f, (key, n) in FIELDS.items():
-            if getattr(a, f) is not None:
+            if getattr(a, f) is not None and not (refused and f in ("verify", "merged", "worker_verified")):
                 st[key] = red(getattr(a, f), n)
         measure(path, m, a.id, st, prev, a.state)
         m["log"].append(f"{now()} step {a.id} {a.state}")
+        if refused:
+            write(path, m)
+            print(f"JADE gate: {word}: {a.id} not passed")
+            return 4
     elif a.cmd == "backlog":
         m["backlog"].append({"id": f"B{len(m['backlog']) + 1}", "what": red(a.what), "owner": red(a.owner), "prio": a.prio,
                              "deps": red(a.deps), "why": red(a.why or a.what), "next": red(a.next)})
         m["log"].append(f"{now()} backlog B{len(m['backlog'])}")
     elif a.cmd == "status":
+        if word == "invalid":
+            write(path, m)
+            print(text)
+            return 6
+        if refused:
+            write(path, m)
+            print(f"JADE gate: {word}: mission not done")
+            return 4
         m["status"] = a.value
         m["log"].append(f"{now()} status {a.value}")
     elif a.cmd == "cloud":

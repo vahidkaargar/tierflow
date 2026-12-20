@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""tf-arbiter-mcp: MCP server (stdio only) that lets another unit ask tf-arbiter. Stdlib only, no ports.
+
+Transport: newline-delimited JSON-RPC 2.0 on stdin/stdout. stdout carries protocol messages only; logs go to stderr.
+Cross-machine use is stdio over ssh: `ssh hub tf-arbiter-mcp`. Ships disabled: the owner registers it once with
+`claude mcp add` (see `tf mcp`).
+
+Version: initialize echoes the client's protocolVersion when it is supported, else answers the newest supported.
+Supported: 2025-11-25 (default, newest), 2025-06-18, 2025-03-26, 2024-11-05.
+Tools: arbiter_ask, arbiter_decide, arbiter_verify, arbiter_settle, arbiter_check. Each takes an `envelope`
+(see tf-envelope) plus mode arguments, and spawns `tf-arbiter MODE ... --caller <unit> --json` once per call,
+so the arbiter's own limits (rate, daily tokens, floor) apply unchanged.
+Evidence and diff files must sit inside the repo or $TF_STATE (real paths, links resolved).
+Results: tool failures come back as a result with isError true. An arbiter verdict (rc 0, 4, 10) is not an error.
+A crashed or hung arbiter comes back as a JSON-RPC error (-32603), never a hang.
+Test seams (only with TF_TEST=1): TF_ARBITER_BIN (command instead of the sibling tf-arbiter), TF_MCP_TIMEOUT (seconds).
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+
+VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+SERVER = {"name": "tf-arbiter-mcp", "version": "1.13.0"}
+HERE = os.path.dirname(os.path.realpath(__file__))
+UNIT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+DEFAULT_TIMEOUT = 150.0
+MAX_LINE = 1 << 20
+MAX_OPTIONS = 8
+
+MODES = {"arbiter_ask": "ask", "arbiter_decide": "decide", "arbiter_verify": "verify",
+         "arbiter_settle": "settle", "arbiter_check": "check"}
+DESC = {"arbiter_ask": "Ask the arbiter a yes/no or open question about work in progress.",
+        "arbiter_decide": "Ask the arbiter to pick one of two or more options.",
+        "arbiter_verify": "Ask the arbiter whether a step is done and right.",
+        "arbiter_settle": "Ask the arbiter to settle a disagreement between two or more options.",
+        "arbiter_check": "Run a rules check on a plan, a step or a handoff."}
+
+
+sys.path.insert(0, HERE)
+try:
+    import tf_gate as _gate  # one gate for every test seam; missing => seams off
+except ImportError:
+    _gate = None
+
+
+def _seam(name):
+    return _gate.seam(name) if _gate else None
+
+
+def test_mode():
+    return bool(_gate and _gate.test_mode())
+
+
+def state_dir():
+    return os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+
+
+def log(msg):
+    print("tf-arbiter-mcp: " + msg, file=sys.stderr, flush=True)
+
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def rpc_error(rid, code, msg):
+    return {"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": msg}}
+
+
+def schema(name):
+    props = {"envelope": {"type": "object", "description": "tf-envelope: intent, context_refs, budget, confidence, due_at, note"},
+             "unit": {"type": "string", "description": "caller unit name (default tf-arbiter-mcp)"},
+             "repo": {"type": "string", "description": "repo directory (default server cwd)"},
+             "evidence_file": {"type": "string", "description": "path inside the repo or $TF_STATE"},
+             "diff_file": {"type": "string", "description": "path inside the repo or $TF_STATE"}}
+    req = ["envelope"]
+    if name in ("arbiter_ask", "arbiter_verify", "arbiter_decide", "arbiter_settle"):
+        props["question"] = {"type": "string", "description": "defaults to envelope.intent"}
+    if name in ("arbiter_decide", "arbiter_settle"):
+        props["options"] = {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": MAX_OPTIONS}
+        req.append("options")
+    if name == "arbiter_check":
+        props["stage"] = {"type": "string", "enum": ["plan", "step", "handoff"]}
+        req.append("stage")
+    return {"type": "object", "properties": props, "required": req, "additionalProperties": False}
+
+
+def tools_list():
+    return [{"name": n, "description": DESC[n], "inputSchema": schema(n)} for n in MODES]
+
+
+def load_envelope_module():
+    path = os.path.join(HERE, "tf-envelope")
+    loader = importlib.machinery.SourceFileLoader("tf_envelope", path)
+    spec = importlib.util.spec_from_loader("tf_envelope", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def inside(path, roots):
+    try:
+        real = os.path.realpath(path)
+    except (OSError, ValueError):
+        return False
+    return any(real == r or real.startswith(r.rstrip(os.sep) + os.sep) for r in roots)
+
+
+class ToolFail(Exception):
+    """Reported as an isError result."""
+
+
+def build_argv(name, args):
+    """Validate tool arguments -> (argv list for tf-arbiter, caller). Raises ToolFail."""
+    if not isinstance(args, dict):
+        raise ToolFail("arguments must be an object")
+    allowed = set(schema(name)["properties"])
+    extra = sorted(set(args) - allowed)
+    if extra:
+        raise ToolFail("unknown argument: %s" % extra[0][:40])
+    env = args.get("envelope")
+    try:
+        bad = load_envelope_module().problems(env)
+    except Exception as e:  # noqa: BLE001
+        raise ToolFail("cannot load tf-envelope: %s" % str(e)[:80])
+    if bad:
+        raise ToolFail("envelope invalid: " + "; ".join(bad[:4]))
+    unit = args.get("unit", "tf-arbiter-mcp")
+    if not isinstance(unit, str) or not UNIT_RE.match(unit):
+        raise ToolFail("unit must be a lower-case name of 1-40 chars (a-z 0-9 _ -)")
+    repo = args.get("repo") or os.getcwd()
+    if not isinstance(repo, str) or not os.path.isdir(repo):
+        raise ToolFail("repo is not a directory")
+    repo = os.path.realpath(repo)
+    roots = [repo, os.path.realpath(state_dir())]
+    argv = [MODES[name]]
+    if name == "arbiter_check":
+        stage = args.get("stage")
+        if stage not in ("plan", "step", "handoff"):
+            raise ToolFail("stage must be plan, step or handoff")
+        argv.append(stage)
+    else:
+        q = args.get("question", env["intent"])
+        if not isinstance(q, str) or not q.strip() or len(q) > 4000:
+            raise ToolFail("question must be 1-4000 chars of text")
+        argv += ["--question", q]
+    if name in ("arbiter_decide", "arbiter_settle"):
+        opts = args.get("options")
+        if (not isinstance(opts, list) or not 2 <= len(opts) <= MAX_OPTIONS
+                or not all(isinstance(o, str) and o.strip() and len(o) <= 1000 for o in opts)):
+            raise ToolFail("options must be %d-%d non-empty texts" % (2, MAX_OPTIONS))
+        for o in opts:
+            argv += ["--option", o]
+    for key, flag in (("evidence_file", "--evidence-file"), ("diff_file", "--diff-file")):
+        v = args.get(key)
+        if v is None:
+            continue
+        if not isinstance(v, str) or not v:
+            raise ToolFail("%s must be a path" % key)
+        if not inside(v, roots):
+            raise ToolFail("%s is outside the repo and the tierflow state: not allowed" % key)
+        argv += [flag, os.path.realpath(v)]
+    for r in env["context_refs"]:
+        if not r.startswith("wallet:"):
+            if not inside(r.rsplit(":", 1)[0] if os.path.isabs(r) else os.path.join(repo, r.rsplit(":", 1)[0]), roots):
+                raise ToolFail("a context ref points outside the repo and the tierflow state: not allowed")
+            argv += ["--pointer", r]
+    argv += ["--caller", unit, "--repo", repo, "--json"]
+    return argv, unit
+
+
+def timeout_s():
+    if _seam("TF_MCP_TIMEOUT"):
+        try:
+            return float(_seam("TF_MCP_TIMEOUT"))
+        except ValueError:
+            pass
+    return DEFAULT_TIMEOUT
+
+
+def arbiter_cmd():
+    if _seam("TF_ARBITER_BIN"):
+        return _seam("TF_ARBITER_BIN").split()
+    return [sys.executable, os.path.join(HERE, "tf-arbiter")]
+
+
+class Crash(Exception):
+    """Arbiter died, hung or printed nonsense: reported as a JSON-RPC error."""
+
+
+def text_of(ans):
+    return "VERDICT: %s\nWRONG: %s\nWHY: %s\nFIX: %s" % (ans.get("verdict", "-"), ans.get("wrong") or "-",
+                                                        ans.get("why") or "-", ans.get("fix") or "-")
+
+
+def call_arbiter(argv):
+    """-> (rc, answer dict or None, stderr text). Raises Crash."""
+    try:
+        p = subprocess.run(arbiter_cmd() + argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=timeout_s())
+    except subprocess.TimeoutExpired:
+        raise Crash("tf-arbiter did not answer in time")
+    except OSError as e:
+        raise Crash("cannot start tf-arbiter: %s" % str(e)[:80])
+    err = p.stderr.decode("utf-8", "replace").strip()[-300:]
+    out = p.stdout.decode("utf-8", "replace").strip()
+    if p.returncode in (0, 4, 10):
+        try:
+            ans = json.loads(out.splitlines()[-1])
+            if not isinstance(ans, dict) or "verdict" not in ans:
+                raise ValueError("no verdict")
+        except (ValueError, IndexError):
+            raise Crash("tf-arbiter rc=%d gave no valid answer" % p.returncode)
+        return p.returncode, ans, err
+    if p.returncode in (5, 6, 11):
+        try:
+            ans = json.loads(out.splitlines()[-1]) if out else None
+        except ValueError:
+            ans = None
+        return p.returncode, ans if isinstance(ans, dict) else None, err
+    raise Crash("tf-arbiter crashed (rc=%d)" % p.returncode)
+
+
+def tool_result(text, structured=None, is_error=False):
+    r = {"content": [{"type": "text", "text": text}]}
+    if structured is not None:
+        r["structuredContent"] = structured
+    if is_error:
+        r["isError"] = True
+    return r
+
+
+def handle_call(params):
+    """-> result dict. Raises ValueError (unknown tool -> -32602) or Crash (-> -32603)."""
+    if not isinstance(params, dict) or not isinstance(params.get("name"), str):
+        raise ValueError("tools/call needs a tool name")
+    name = params["name"]
+    if name not in MODES:
+        raise ValueError("unknown tool: " + name[:40])
+    try:
+        argv, unit = build_argv(name, params.get("arguments", {}))
+    except ToolFail as e:
+        return tool_result(str(e), {"error": str(e)}, True)
+    rc, ans, err = call_arbiter(argv)
+    if rc in (0, 4, 10):
+        s = dict(ans)
+        s["rc"] = rc
+        s["caller"] = unit
+        return tool_result(text_of(ans), s)
+    if rc == 5:
+        why = "the arbiter cannot answer now (model or token limit)"
+    elif rc == 11:
+        why = "too many calls from %s: wait one minute" % unit
+    else:
+        why = "the arbiter rejected the arguments: " + (err or "usage error")
+    s = {"rc": rc, "caller": unit, "error": why}
+    if ans:
+        s.update(ans)
+        why = text_of(ans)
+    return tool_result(why, s, True)
+
+
+def handle(msg):
+    """One decoded message -> response object or None (notification)."""
+    if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
+        if isinstance(msg, dict) and ("result" in msg or "error" in msg):
+            return None
+        return rpc_error(msg.get("id") if isinstance(msg, dict) else None, -32600, "invalid request")
+    method, rid = msg["method"], msg.get("id")
+    notification = "id" not in msg
+    params = msg.get("params")
+    try:
+        if method == "initialize":
+            if not isinstance(params, dict):
+                return rpc_error(rid, -32602, "initialize needs params")
+            want = params.get("protocolVersion")
+            ver = want if want in VERSIONS else VERSIONS[0]
+            res = {"protocolVersion": ver, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": SERVER,
+                   "instructions": "Ask the arbiter through arbiter_* tools. Send a tf-envelope. Evidence files must be inside the repo or the tierflow state."}
+        elif method == "ping":
+            res = {}
+        elif method == "tools/list":
+            res = {"tools": tools_list()}
+        elif method == "tools/call":
+            res = handle_call(params)
+        elif notification:
+            return None
+        else:
+            return rpc_error(rid, -32601, "method not found: " + method[:40])
+    except ValueError as e:
+        return None if notification else rpc_error(rid, -32602, str(e))
+    except Crash as e:
+        log(str(e))
+        return None if notification else rpc_error(rid, -32603, str(e))
+    except Exception as e:  # noqa: BLE001
+        log("internal error: %s" % e)
+        return None if notification else rpc_error(rid, -32603, "internal error")
+    return None if notification else {"jsonrpc": "2.0", "id": rid, "result": res}
+
+
+def serve(stdin, stdout_send):
+    for raw in stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        if len(line) > MAX_LINE:
+            stdout_send(rpc_error(None, -32600, "message too large"))
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            stdout_send(rpc_error(None, -32700, "parse error"))
+            continue
+        if isinstance(msg, list):
+            stdout_send(rpc_error(None, -32600, "batches are not supported"))
+            continue
+        out = handle(msg)
+        if out is not None:
+            stdout_send(out)
+    return 0
+
+
+def main():
+    return serve(sys.stdin, send)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

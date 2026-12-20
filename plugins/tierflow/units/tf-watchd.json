@@ -1,0 +1,14 @@
+{
+  "name": "tf-watchd",
+  "version": "1.13.0",
+  "description": "Background watcher daemon: findings, guard, flake reruns, heartbeat. Restarted by tf-supervisor.",
+  "capabilities": ["watch.daemon", "watch.findings", "watch.guard", "watch.flake"],
+  "needs": {"units": [], "secrets": []},
+  "budget": {"tokens_day": 0, "per_call": 0},
+  "health": {"kind": "heartbeat", "path": "$TF_STATE/watch/heartbeat", "max_age_s": 180},
+  "human_facing": false,
+  "mindsets": ["system-design"],
+  "owner_machine": "any",
+  "files": ["bin/tf-watch", "bin/tf-watch-guard", "bin/tf-watch-flake", "bin/tf-watch-triage", "bin/tf-watch-advise", "bin/tf-watch-svc"],
+  "service": {"linux": "tf-watchd", "darwin": "com.tierflow.watchd"}
+}

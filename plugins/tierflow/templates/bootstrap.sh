@@ -28,6 +28,7 @@ if ! command -v tf-route >/dev/null 2>&1 && [ "${TF_BOOTSTRAP_OFFLINE:-0}" != 1 
   fi
 fi
 
+TO=""; command -v timeout >/dev/null 2>&1 && TO="timeout 900"   # macOS has no timeout
 missing=""
 if [ -f "$CAPS" ]; then
   tools="$(python3 -c 'import json,sys; print(" ".join(json.load(open(sys.argv[1])).get("toolchains", {})))' "$CAPS" 2>/dev/null || true)"
@@ -38,7 +39,7 @@ if [ -f "$CAPS" ]; then
   python3 -c 'import json,sys
 for c in json.load(open(sys.argv[1])).get("cloud", {}).get("setup", []):
     if isinstance(c, str) and c.strip(): print(c)' "$CAPS" 2>/dev/null | while IFS= read -r cmd; do
-    ( cd "$ROOT" && timeout 900 bash -c "$cmd" ) >/dev/null 2>&1 || echo "bootstrap: setup failed: $cmd"
+    ( cd "$ROOT" && $TO bash -c "$cmd" ) >/dev/null 2>&1 || echo "bootstrap: setup failed: $cmd"
   done
 fi
 

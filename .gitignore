@@ -1,3 +1,4 @@
 .env
 .claude/
+!tests/fixtures/**/.claude/
 __pycache__/

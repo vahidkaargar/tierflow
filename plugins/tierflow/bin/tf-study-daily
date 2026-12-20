@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""tf-study-daily: the light daily self-study analyzer. Loaded by tf-improve (SLOT "daily"); it is not a loop.
+Python 3.9+, stdlib only. PURE: analyze() reads yesterday's data and returns proposals; it writes, deletes, spawns
+and connects to nothing. tf-improve queues, gates (protected targets are dropped there with a tf.study event),
+builds and logs. No timer, no model call.
+
+  analyze(metrics, ctx) -> [proposal]      ctx = {now, state_dir, repo}; metrics = tf-improve daily rollup (unused)
+  proposal = {id, source, kind, target, change, evidence: [pointers], why, expected_metric}
+
+What it looks at, last 24 h only:
+  repeat loops   one repeat_hash with loop_count >= 3 in 2 or more sessions -> a TRIAL tf-watch pattern (kind pattern;
+                 change {match, advice}; advice only, never an action; tf-watch-flake applies it as trial)
+  help rounds    help/<key>.json items that reached round 3 or 4 -> one arbiter guidance note
+  failed steps   a role with 3 or more failed ledger rows -> one arbiter guidance note
+Guidance notes (kind guidance) target $TF_STATE/arbiter/guidance.md and only tighten (a hint, never a rule change).
+Scores, grader files and recorded answers are never read here and never put in a proposal.
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+import time
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.realpath(__file__))
+SLOT = "daily"
+WINDOW = 86400
+GUIDANCE = "$TF_STATE/arbiter/guidance.md"
+FAIL_RESULTS = ("fail", "error", "timeout", "lost", "capped", "reject", "invalid", "unavailable")
+MIN_SESSIONS = 2
+MIN_LOOP = 3
+MIN_FAILS = 3
+
+
+def _lib():
+    ld = importlib.machinery.SourceFileLoader("tf_outcomes_lib", os.path.join(HERE, "tf-outcomes"))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld))
+    ld.exec_module(mod)
+    return mod
+
+
+def _slug(s, n=12):
+    s = re.sub(r"[^a-z0-9]", "", str(s).lower())
+    return s[:n]
+
+
+def _num(v, default=0.0):
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else default
+
+
+def _prop(pid, kind, target, change, evidence, why, metric):
+    return {"id": pid, "source": "tf-study-daily", "kind": kind, "target": target, "change": change,
+            "evidence": evidence, "why": why, "expected_metric": metric}
+
+
+def _loops(evs):
+    loops = {}
+    for x in evs:
+        h = x.get("repeat_hash")
+        if isinstance(h, str) and len(h) >= 8 and isinstance(x.get("loop_count"), int) and x["loop_count"] >= MIN_LOOP \
+                and isinstance(x.get("session_id"), str) and x["session_id"]:
+            loops.setdefault(h, set()).add(x["session_id"])
+    return loops
+
+
+def _analyze(ctx):
+    lib = _lib()
+    now, st = _num(ctx.get("now")), ctx.get("state_dir")
+    since = now - WINDOW
+    day = time.strftime("%Y-%m-%d", time.localtime(now))
+    out = []
+    evs = [x for x in lib.events_since(st, since) if _num(x.get("ts")) <= now]
+    for h, sids in sorted(_loops(evs).items()):
+        slug = _slug(h)
+        if len(sids) < MIN_SESSIONS or not slug:
+            continue
+        out.append(_prop(
+            "loop-" + slug, "pattern", "watch-patterns",
+            {"match": re.escape(h[:12]),
+             "advice": "This call repeated 3 times or more in several sessions. Change the approach or ask for help first."},
+            ["repeat_hash:" + h[:16], "sessions:%d" % len(sids)],
+            "The same call looped in several sessions yesterday.", "loop_count"))
+    keys = []
+    hd = os.path.join(st, "help")
+    try:
+        names = sorted(n for n in os.listdir(hd) if n.endswith(".json"))
+    except OSError:
+        names = []
+    for n in names:
+        d = lib.read_json(os.path.join(hd, n))
+        if not isinstance(d, dict) or not isinstance(d.get("round"), int) or d["round"] < 3:
+            continue
+        t = _num(d.get("started"), -1)
+        if t < 0:
+            try:
+                t = os.path.getmtime(os.path.join(hd, n))
+            except OSError:
+                continue
+        if since <= t <= now:
+            keys.append(n[:-5][:40])
+    if keys:
+        out.append(_prop(
+            "note-help-" + day, "guidance", GUIDANCE,
+            "Workers reached help round 3 or 4 %d time%s in the last day. Start from one small step with an accept "
+            "command, and stop to ask when the same call repeats." % (len(keys), "" if len(keys) == 1 else "s"),
+            ["help:" + k for k in keys[:8]], "Stuck workers cost the most tokens.", "help_rounds"))
+    fails, total = {}, {}
+    for r in lib.ledger_rows(st, since):
+        if _num(r.get("ts")) > now:
+            continue
+        role = _slug(r.get("role") or "unknown", 14) or "unknown"
+        total[role] = total.get(role, 0) + 1
+        if r.get("result") in FAIL_RESULTS:
+            fails[role] = fails.get(role, 0) + 1
+    for role, n in sorted(fails.items()):
+        if n >= MIN_FAILS:
+            out.append(_prop(
+                "note-fail-%s-%s" % (role, day), "guidance", GUIDANCE,
+                "Role %s failed %d of %d steps in the last day. Check its accept command first and keep its first step small."
+                % (role, n, total[role]),
+                ["role:" + role, "failed:%d" % n], "Repeated failures of one role.", "fail_rate"))
+    return out
+
+
+def analyze(metrics, ctx):
+    """Pure. Never raises: a broken input gives no proposals."""
+    try:
+        return _analyze(ctx) if isinstance(ctx, dict) and isinstance(ctx.get("state_dir"), str) else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def main(argv):
+    print(__doc__)
+    return 0 if argv else 6
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

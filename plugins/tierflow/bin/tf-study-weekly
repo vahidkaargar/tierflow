@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""tf-study-weekly: the weekly self-study analyzer. Loaded by tf-improve (SLOT "weekly"); it is not a loop.
+Python 3.9+, stdlib only. PURE: analyze() reads the last two weeks and returns proposals; it writes, deletes, spawns
+and connects to nothing (the recorder is only REQUESTED, as a maintenance proposal). tf-improve queues, gates
+(protected targets are dropped there with a tf.study event), routes and logs. No timer, no model call.
+
+  analyze(metrics, ctx) -> [proposal]      ctx = {now, state_dir, repo}; metrics = tf-improve rollup (unused)
+  proposal = {id, source, kind, target, change, evidence: [pointers], why, expected_metric}
+  Ids carry the ISO week, so one proposal can come back next week but never twice in one.
+
+Sources and what each can propose:
+  ledger fail rate (7 d)          numeric  escalate_rate_max one step tighter (tf-tune is the only applier)
+  token burn per subagent         subagent registry:<role> when a role's mean tokens grew by 1.5x over the week before
+  decision outcomes (7 d)         code     tf-arbiter review when 30% or more of judged decisions were bad or reversed
+  regression results              code     plugins/tierflow/agents when 2 or more recent candidates dropped the set
+  sampled human messages          code     the human-voice skill when 25% or more of a sample fail tf-voice check
+  recorded tasks                  maintenance  "tf-shadow record" when fewer than 20 recordings or the newest is a week old
+Goodhart guard: scores, grader files and recorded answers are read only to count; they never appear in a proposal.
+Never proposed: switches, presets, owner rules, hooks, perms, the floor, graders, tests (tf-improve drops them).
+"""
+import glob
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+import time
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.realpath(__file__))
+SLOT = "weekly"
+WEEK = 7 * 86400
+FAIL_RESULTS = ("fail", "error", "timeout", "lost", "capped", "reject", "invalid", "unavailable")
+ESC_DEFAULT = 0.3          # tf-tune default for escalate_rate_max
+ESC_FLOOR = 0.1            # tf-tune lower bound
+SAMPLE = 20
+
+
+def _load(fname, name):
+    ld = importlib.machinery.SourceFileLoader(name, os.path.join(HERE, fname))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld))
+    ld.exec_module(mod)
+    return mod
+
+
+def _num(v, default=0.0):
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else default
+
+
+def _prop(pid, kind, target, change, evidence, why, metric):
+    return {"id": pid, "source": "tf-study-weekly", "kind": kind, "target": target, "change": change,
+            "evidence": evidence, "why": why, "expected_metric": metric}
+
+
+def _role(r):
+    s = re.sub(r"^tierflow:", "", str(r.get("role") or ""))
+    return re.sub(r"[^A-Za-z0-9._-]", "", s)[:40]
+
+
+def _mean(v):
+    return sum(v) / float(len(v)) if v else 0.0
+
+
+def _analyze(ctx):
+    lib = _load("tf-outcomes", "tf_outcomes_lib")
+    now, st = _num(ctx.get("now")), ctx["state_dir"]
+    week = time.strftime("%Gw%V", time.localtime(now))
+    out = []
+    rows = [r for r in lib.ledger_rows(st, now - 2 * WEEK) if _num(r.get("ts")) <= now]
+    cur = [r for r in rows if _num(r["ts"]) >= now - WEEK]
+    prev = [r for r in rows if _num(r["ts"]) < now - WEEK]
+
+    # numeric: failure rate of the week -> escalate_rate_max one step tighter
+    judged = [r for r in cur if r.get("result")]
+    fails = sum(1 for r in judged if r["result"] in FAIL_RESULTS)
+    if len(judged) >= 10 and fails / float(len(judged)) >= 0.4:
+        params = lib.read_json(os.path.join(st, "tuning", "params.json"), {})
+        now_v = _num(params.get("escalate_rate_max") if isinstance(params, dict) else None, ESC_DEFAULT)
+        new_v = round(max(ESC_FLOOR, now_v - 0.05), 2)
+        if new_v < now_v:
+            out.append(_prop("num-escalate-" + week, "numeric", "escalate_rate_max", {"escalate_rate_max": new_v},
+                             ["ledger:7d", "rows:%d" % len(judged), "failed:%d" % fails],
+                             "More than 40% of this week's steps failed, so work should move up a tier sooner.", "fail_rate"))
+
+    # subagent: token burn per role against the week before
+    roles = sorted(set(_role(r) for r in cur if _role(r)))
+    for role in roles:
+        a = [_num(r["tokens"]) for r in cur if _role(r) == role and isinstance(r.get("tokens"), (int, float))]
+        b = [_num(r["tokens"]) for r in prev if _role(r) == role and isinstance(r.get("tokens"), (int, float))]
+        if len(a) >= 5 and len(b) >= 5 and _mean(b) > 0 and _mean(a) >= 1.5 * _mean(b):
+            slug = re.sub(r"[^a-z0-9]+", "-", role.lower()).strip("-")[:14] or "role"
+            out.append(_prop("sub-%s-%s" % (slug, week), "subagent", "registry:" + role,
+                             {"role": role, "action": "shorten the prompt, then run the shadow test on the new version",
+                              "tokens_ratio": round(_mean(a) / _mean(b), 2)},
+                             ["ledger:role:" + role, "rows:%d" % len(a)],
+                             "This role used at least 1.5 times the tokens of the week before.", "tokens"))
+
+    # code: decision outcomes of the week (own design: the arbiter's rules)
+    judged_d, wrong = 0, 0
+    for rp in lib.repos(st, [ctx.get("repo")] if ctx.get("repo") else []):
+        for d in lib.decision_rows(rp):
+            if d["ts"] >= now - WEEK and d["outcome"] is not None:
+                judged_d += 1
+                wrong += d["outcome"] in ("bad", "reversed")
+    if judged_d >= 5 and wrong / float(judged_d) >= 0.3:
+        out.append(_prop("code-arbiter-" + week, "code", "plugins/tierflow/bin/tf-arbiter",
+                         "Many of this week's arbiter decisions turned out bad or were reversed (%d of %d). Find which kind of "
+                         "question goes wrong and tighten the arbiter's rules for it." % (wrong, judged_d),
+                         ["decisions:%d" % judged_d, "wrong:%d" % wrong], "Wrong decisions cost rework.", "overrides"))
+
+    # code: regression set (counted only; no score leaves this function)
+    bad_cands = 0
+    for p in sorted(glob.glob(os.path.join(st, "registry", "scores", "*.json"))):
+        d = lib.read_json(p)
+        try:
+            recent = os.path.getmtime(p) >= now - WEEK
+        except OSError:
+            recent = False
+        if recent and isinstance(d, dict) and d.get("regression_ok") is False:
+            bad_cands += 1
+    if bad_cands >= 2:
+        out.append(_prop("code-regress-" + week, "code", "plugins/tierflow/agents",
+                         "Several recent changes to agents or skills dropped the regression set. Look for a shared cause "
+                         "before another change is proposed.", ["regression:%d" % bad_cands],
+                         "Candidates keep failing the frozen set.", "regression"))
+
+    # code: sampled human messages through tf-voice check
+    msgs = [r for r in lib.read_lines(os.path.join(st, "voice", "outbox.jsonl")) if isinstance(r.get("text"), str)
+            and _num(r.get("ts"), now) >= now - WEEK][-SAMPLE:]
+    if len(msgs) >= 5:
+        voice = _load("tf-voice", "tf_voice_lib")
+        bad_m = sum(1 for r in msgs if voice.check(r["text"]))
+        if bad_m / float(len(msgs)) >= 0.25:
+            out.append(_prop("code-voice-" + week, "code", "plugins/tierflow/skills/human-voice/SKILL.md",
+                             "A quarter or more of the sampled messages to the owner broke the plain-words rules (%d of %d). "
+                             "Tighten the skill's wording where those messages went wrong." % (bad_m, len(msgs)),
+                             ["voice:sample:%d" % len(msgs), "failed:%d" % bad_m], "Owner messages should be plain.",
+                             "voice_failures"))
+
+    # maintenance: ask for the recorder; never run it here
+    rec = [lib.read_json(p) for p in sorted(glob.glob(os.path.join(st, "registry", "recorded", "*.json")))]
+    rec = [r for r in rec if isinstance(r, dict)]
+    newest = max([_num(r.get("ts")) for r in rec] or [0.0])
+    if len(rec) < 20 or newest < now - WEEK:
+        out.append(_prop("maint-record-" + week, "maintenance", "maintenance:record",
+                         "Run: tf-shadow record  (turns newly passed steps into recorded tasks for the shadow test).",
+                         ["recorded:%d" % len(rec)], "The shadow test needs recorded tasks to judge changes.", "recordings"))
+    return out
+
+
+def analyze(metrics, ctx):
+    """Pure. Never raises: a broken input gives no proposals."""
+    try:
+        return _analyze(ctx) if isinstance(ctx, dict) and isinstance(ctx.get("state_dir"), str) else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def main(argv):
+    print(__doc__)
+    return 0 if argv else 6
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

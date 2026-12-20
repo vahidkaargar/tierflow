@@ -1,0 +1,10 @@
+{"items":[
+ {"id":"c1","kind":"hook","name":"prettier-on-save","scope":"user","source":"~/.claude/settings.json","does":"Formats edited files with prettier","touches":{"files":["/work/app/src"],"branches":"unknown","ports":"unknown","locks":"unknown"},"triggers":[{"type":"event","value":"PostToolUse"},{"type":"matcher","value":"Edit"}],"can_deny":false},
+ {"id":"c2","kind":"skill","name":"watch","scope":"user","source":"~/.claude/skills/watch","does":"Plays a watch-list of tutorial videos","touches":{"files":"unknown"},"triggers":[{"type":"manual","value":"/watch"}],"can_deny":false},
+ {"id":"c3","kind":"cron","name":"photo-backup","scope":"system","source":"crontab","does":"Copies photos to the NAS nightly","touches":{"files":["/Users/x/Photos"]},"triggers":[{"type":"schedule","value":"0 3 * * *"}],"can_deny":false},
+ {"id":"c4","kind":"rule","name":"CLAUDE.md:3","scope":"user","source":"~/.claude/CLAUDE.md","does":"Always use tabs for Go files","touches":{},"triggers":[{"type":"session","value":"start"}],"can_deny":false},
+ {"id":"c5","kind":"mcp","name":"notion","scope":"user","source":"~/.claude.json","does":"Notion MCP server","touches":{"ports":"unknown"},"triggers":[{"type":"session","value":"start"}],"can_deny":false},
+ {"id":"c6","kind":"rule","name":"CLAUDE.md:9","scope":"user","source":"~/.claude/CLAUDE.md","does":"Never force-push","touches":{},"triggers":[],"can_deny":false},
+ {"id":"c7","kind":"hook","name":"unk-a","scope":"user","source":"x","does":"Does something","touches":{"files":["unknown"],"locks":["unknown"],"ports":["unknown"]},"triggers":[{"type":"event","value":"unknown"}],"can_deny":false},
+ {"id":"c8","kind":"hook","name":"tf-own","scope":"tierflow","source":"plugin","does":"autotest watcher reruns tests on change","touches":{"files":["@STATE@/watch/heartbeat"]},"triggers":[{"type":"event","value":"PostToolUse"},{"type":"matcher","value":"Edit|Write"}],"can_deny":false}
+]}

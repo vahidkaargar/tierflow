@@ -1,0 +1,5 @@
+{"version": 2, "plugins": {
+  "demo@mkt": [{"scope": "user", "installPath": "@HOME@/.claude/plugins/cache/mkt/demo/1.0", "version": "1.0"}],
+  "tierflow@mkt": [{"scope": "user", "installPath": "@HOME@/.claude/plugins/cache/mkt/tierflow/1.0", "version": "1.0"}],
+  "off@mkt": [{"scope": "user", "installPath": "@HOME@/.claude/plugins/cache/mkt/off/1.0", "version": "0.1"}]
+}}

@@ -1,0 +1,371 @@
+#!/usr/bin/env python3
+"""tf-accept: acceptance runner. Which spec acceptance items can this machine show? Python 3.9+, stdlib only.
+
+CLI:
+  tf-accept list [--json]            every item: id, release, tool, mapped test, class (proved|partly|deferred)
+  tf-accept run [--live] [--only ID] run what this machine can prove; writes the report and prints one voice line
+  tf-accept runbook                  the order to run it on real devices
+
+Default run: read-only checks plus the mapped test scripts, each in a temp HOME with CI=1 and a temp state folder.
+Deferred items are listed and never run. --live (opt-in, spends model tokens) adds the items marked live.
+This tool never reaches another machine; run it on each device in turn.
+A missing tool or test file is "skip" (not a failure). rc: 0 no failure, 4 at least one failure, 6 usage.
+Report: $TF_STATE/accept/<machine-hash>-<ts>.json (machine hash = first 12 hex of sha256 of the host name).
+Env: TF_STATE (default ~/.claude/tierflow).
+Test seams (only with TF_TEST=1): TF_ACCEPT_ROOT (repo root with plugins/tierflow and tests), TF_ACCEPT_RUNNER (command
+instead of bash for a test script), TF_ACCEPT_LIVE_CMD (command <item id> instead of the real live call), TF_INV_HOST, TF_NOW.
+"""
+import hashlib
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+TEST_TIMEOUT = 900
+LIVE_TIMEOUT = 180
+
+# (id, release, class, tool, test, kind, text)   kind: test | manifest | live | none
+ITEMS = [
+    ("a110-now", "1.10", "proved", "tf-events", "v110-events.sh", "test", "tf status and tf now match the event log"),
+    ("a110-stall", "1.10", "proved", "tf-watch-guard", "v110-guard.sh", "test", "a stopped worker is flagged within 4 minutes"),
+    ("a110-restart", "1.10", "proved", "tf-supervisor", "v110-supervisor.sh", "test", "a stopped watcher is restarted within 10 minutes, with an incident"),
+    ("a110-stop", "1.10", "proved", "tf-stop", "v110-tf.sh", "test", "tf-stop --all halts every worker within 60 seconds"),
+    ("a110-install", "1.10", "partly", "tf-setup", "v110-install.sh", "test", "install in under 15 minutes (sandbox only; a real fresh machine is a live check)"),
+    ("a110-walk", "1.10", "partly", "tf-walk", "v112-voice.sh", "test", "walkthrough one step at a time, adapting after an error"),
+    ("a110-ladder", "1.10", "deferred", "tf-ladder", "v112-ladder.sh", "none", "help ladder, coaching, second opinion, research job, independence (moved to 1.11 and 1.12)"),
+    ("a111-switch", "1.11", "proved", "tf-switch", "v111-switch.sh", "test", "switch on waits, switch off merges with a rollback tag, abuse blocked and logged"),
+    ("a111-spend", "1.11", "proved", "tf-switch", "v111-tf-switch.sh", "test", "spend is refused even when switches are off"),
+    ("a111-arbiter", "1.11", "proved", "tf-arbiter", "v111-arbiter.sh", "test", "twenty arbiter answers each name a mindset; low confidence gets a second opinion"),
+    ("a111-retry", "1.11", "proved", "tf-land", "v111-switch.sh", "test", "a forced retry makes no duplicate push"),
+    ("a111-coach", "1.11", "partly", "tf-ladder", "v111-ladder.sh", "test", "coaching mechanics (a real-model seeded bug is a live check)"),
+    ("a111-inject", "1.11", "partly", "tf-arbiter", "v111-arbiter.sh", "test", "injected text in evidence stays fenced (worker fetches are not covered)"),
+    ("a111-resume", "1.11", "partly", "tf-lease", "v112-lease.sh", "test", "resume repeats no side effect"),
+    ("a111-deploy", "1.11", "partly", "tf-land", "v111-switch.sh", "test", "a failed deploy leaves only a release tag"),
+    ("a111-meter", "1.11", "deferred", "tf-budget", "v111-switch.sh", "none", "spend metering and cap (off in 1.11)"),
+    ("a112-shadow", "1.12", "proved", "tf-shadow", "v112-shadow.sh", "test", "a worse subagent is not promoted"),
+    ("a112-reuse", "1.12", "proved", "tf-registry", "v112-registry.sh", "test", "five known job types are reused five out of five"),
+    ("a112-study", "1.12", "proved", "tf-study-daily", "v112-study.sh", "test", "a seeded repeated failure becomes a shadow-checked trial pattern"),
+    ("a112-voice", "1.12", "proved", "tf-voice", "v112-voice.sh", "test", "twenty fixture messages pass; a stack trace never reaches the owner"),
+    ("a112-lease", "1.12", "proved", "tf-lease", "v112-lease.sh", "test", "a forced retry makes no duplicate push or comment"),
+    ("a112-undo", "1.12", "proved", "tf-undo", "v112-undo.sh", "test", "tf undo dispatches to the right log"),
+    ("a112-regress", "1.12", "partly", "tf-registry", "v112-registry.sh", "test", "regression set mechanics (real recordings build up over time)"),
+    ("a112-weekly", "1.12", "partly", "tf-study-weekly", "v112-study.sh", "test", "weekly design changes are proposals only"),
+    ("a114-inventory", "1.14", "proved", "tf-inventory", "v114-inventory.sh", "test", "all 11 kinds found in the fixture, no canary leaks"),
+    ("a114-clash", "1.14", "proved", "tf-clash.py", "v114-clash.sh", "test", "clash kinds each show evidence; two sessions on one file warn"),
+    ("a114-remove", "1.14", "proved", "tf-takeover", "v114-takeover.sh", "test", "removal flow: backup, refused without a person, only picked items"),
+    ("a114-improve", "1.14", "proved", "tf-improve", "v114-improve.sh", "test", "a repeated failure becomes a branch, a test and a draft PR; main untouched"),
+    ("a114-live", "1.14", "partly", "tf-inventory", "v114-inventory.sh", "test", "real CLI listing and installed plugin details (fake CLI here; live later)"),
+    ("a113-health", "1.13", "proved", "tf-health", "v113-health.sh", "test", "both watcher and supervisor down gives an hourly report"),
+    ("a113-fable", "1.13", "proved", "tf-fable", "v113-fable.sh", "test", "the Fable gate lets 0 calls through from non-leaders"),
+    ("a113-mindsets", "1.13", "proved", "tf-units", "v113-units.sh", "manifest", "every unit manifest lists mindsets"),
+    ("a113-units", "1.13", "proved", "tf-units", "v113-units.sh", "test", "supervisor restarts an unhealthy unit and rolls back after 3 failed restarts"),
+    ("a113-fleet", "1.13", "proved", "tf-fleet", "v113-fleet.sh", "test", "routing probes first, releases a silent lease after 15 minutes, goes up a tier on failure"),
+    ("a113-page", "1.13", "proved", "tf-page", "v113-page.sh", "test", "tf now (full page) matches the event log"),
+    ("a113-collect", "1.13", "partly", "tf-collect", "v113-collect.sh", "test", "collector over real Tailscale and the journald mirror (fake transport here)"),
+    ("a113-mcp", "1.13", "partly", "tf-arbiter-mcp", "v113-mcp.sh", "test", "arbiter MCP with a real client (owner-run registration)"),
+    ("a113-wallet", "1.13", "proved", "tf-wallet", "v113-wallet.sh", "test", "context wallet stays small and every pointer exists"),
+    ("a113-contextum", "1.13", "deferred", "tf-accept", "v113-accept.sh", "none", "Contextum hookup, injection in a fetched page, spend metering"),
+    ("a113-live-model", "1.13", "partly", "claude", "v113-accept.sh", "live", "a real model call answers (spends tokens)"),
+    ("a113-live-voice", "1.13", "partly", "tf-voice", "v113-accept.sh", "live", "a real model rewrite of a harsh message (spends tokens)"),
+]
+
+DEFERRED_WHY = "deferred: not built or not provable on one machine"
+
+RUNBOOK = """Run order, one device per call:
+1. hub: tf-accept run
+2. build Mac: tf-accept run
+3. laptop: tf-accept run
+Then, only if you accept the token cost, repeat each with --live.
+Always stop at the first non-zero rc and fix it before the next device.
+Each run writes one report in the state folder and sends one short message."""
+
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+try:
+    import tf_gate as _gate  # one gate for every test seam; missing => seams off
+except ImportError:
+    _gate = None
+
+
+def _seam(name):
+    return _gate.seam(name) if _gate else None
+
+
+def seam():
+    return bool(_gate and _gate.test_mode())
+
+
+def now():
+    if _seam("TF_NOW"):
+        try:
+            return int(_seam("TF_NOW"))
+        except ValueError:
+            pass
+    return int(time.time())
+
+
+def state_dir():
+    return Path(os.environ.get("TF_STATE") or (Path.home() / ".claude" / "tierflow"))
+
+
+def machine_hash():
+    host = _seam("TF_INV_HOST")
+    if host is None:
+        host = socket.gethostname()
+    return hashlib.sha256(host.encode("utf-8", "replace")).hexdigest()[:12]
+
+
+def locate():
+    """(plugin dir, tests dir or None)"""
+    if _seam("TF_ACCEPT_ROOT"):
+        root = Path(_seam("TF_ACCEPT_ROOT"))
+        plugin = root / "plugins" / "tierflow"
+        return plugin, (root / "tests" if (root / "tests").is_dir() else None)
+    plugin = Path(__file__).resolve().parent.parent
+    cand = plugin.parent.parent / "tests"
+    return plugin, (cand if cand.is_dir() else None)
+
+
+def items():
+    out = []
+    for (iid, rel, cls, tool, test, kind, text) in ITEMS:
+        out.append({"id": iid, "release": rel, "class": cls, "tool": tool, "test": test, "live": kind == "live", "text": text})
+    return out
+
+
+def tool_path(plugin, tool):
+    if tool == "claude":
+        return shutil.which("claude")
+    if tool.endswith(".py"):
+        p = plugin / "hooks" / tool
+    else:
+        p = plugin / "bin" / tool
+    return str(p) if p.is_file() else None
+
+
+def clean_env(home, state):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TF_") and not k.startswith("CLAUDE")}
+    env.update({"HOME": str(home), "TF_STATE": str(state), "CI": "1", "TF_ACCEPT_ACTIVE": "1", "PYTHONDONTWRITEBYTECODE": "1"})
+    return env
+
+
+def run_test(path, sandbox):
+    home = sandbox / "home"
+    state = sandbox / "state"
+    home.mkdir(parents=True, exist_ok=True)
+    state.mkdir(parents=True, exist_ok=True)
+    runner = _seam("TF_ACCEPT_RUNNER")
+    argv = [runner, str(path)] if runner else ["bash", str(path)]
+    try:
+        p = subprocess.run(argv, env=clean_env(home, state), cwd=str(home), stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=TEST_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return False, "test timed out"
+    except OSError as e:
+        return False, "test could not start (%s)" % e.__class__.__name__
+    if p.returncode == 0:
+        return True, "test green"
+    tail = p.stdout.decode("utf-8", "replace").strip().splitlines()[-1:] or [""]
+    return False, ("test exit %d: %s" % (p.returncode, tail[0][:160])).strip()
+
+
+def check_manifests(plugin):
+    d = plugin / "units"
+    if not d.is_dir():
+        return None, "no unit manifests here"
+    bad = []
+    names = sorted(d.glob("*.json"))
+    for f in names:
+        try:
+            m = json.loads(f.read_text())
+            ms = m.get("mindsets") if isinstance(m, dict) else None
+            if not isinstance(ms, list) or not ms or not all(isinstance(x, str) and x for x in ms):
+                bad.append(f.stem)
+        except (OSError, ValueError):
+            bad.append(f.stem)
+    if not names:
+        return None, "no unit manifests here"
+    if bad:
+        return False, "no mindsets: " + ", ".join(bad)
+    return True, "%d manifests list mindsets" % len(names)
+
+
+def run_live(item, sandbox):
+    iid = item["id"]
+    cmd = _seam("TF_ACCEPT_LIVE_CMD")
+    if cmd:
+        try:
+            p = subprocess.run([cmd, iid], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=LIVE_TIMEOUT)
+        except (subprocess.TimeoutExpired, OSError):
+            return False, "live call failed"
+        return p.returncode == 0, ("live call ok" if p.returncode == 0 else "live call exit %d" % p.returncode)
+    here = Path(__file__).resolve().parent
+    home = sandbox / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    env = clean_env(home, sandbox / "state")
+    env.pop("CI", None)
+    env.pop("TF_ACCEPT_ACTIVE", None)
+    env["HOME"] = os.environ.get("HOME", str(home))  # the real model login lives in the real HOME
+    try:
+        if iid == "a113-live-model":
+            p = subprocess.run(["claude", "-p", "--model", "haiku", "--output-format", "text"], input=b"Reply with the single word ok.",
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=LIVE_TIMEOUT, env=env)
+            good = p.returncode == 0 and b"ok" in p.stdout.lower()
+        else:
+            msg = "The daemon hit an exception and the exit code was 4 in /var/log/x.log. Check the stderr payload."
+            p = subprocess.run([sys.executable, "-I", str(here / "tf-voice"), "send", "--from", "tf-accept", msg],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=LIVE_TIMEOUT,
+                               env=dict(env, TF_STATE=str(sandbox / "state")))
+            good = p.returncode == 0 and bool(p.stdout.strip())
+    except (subprocess.TimeoutExpired, OSError):
+        return False, "live call failed"
+    return good, ("live call ok" if good else "live call exit %d" % p.returncode)
+
+
+def evaluate(item, kind, plugin, tests, live, cache, sandbox):
+    """-> (result, note)"""
+    if item["class"] == "deferred":
+        return "deferred", DEFERRED_WHY
+    if kind == "live":
+        if not live:
+            return "skipped", "needs --live (spends tokens)"
+        if not seam() and not tool_path(plugin, item["tool"]) and item["tool"] != "tf-voice":
+            return "skip", "%s not installed here" % item["tool"]
+        if item["tool"] == "tf-voice" and not seam() and not (Path(__file__).resolve().parent / "tf-voice").is_file():
+            return "skip", "tf-voice not installed here"
+        good, note = run_live(item, sandbox)
+        return ("pass" if good else "fail"), note
+    if kind == "manifest":
+        good, note = check_manifests(plugin)
+        if good is None:
+            return "skip", note
+        return ("pass" if good else "fail"), note
+    if not tool_path(plugin, item["tool"]):
+        return "skip", "%s not installed here" % item["tool"]
+    if tests is None or not (tests / item["test"]).is_file():
+        return "skip", "%s not shipped here" % item["test"]
+    if item["test"] not in cache:
+        cache[item["test"]] = run_test(tests / item["test"], sandbox)
+    good, note = cache[item["test"]]
+    return ("pass" if good else "fail"), note
+
+
+def kinds():
+    return {i[0]: i[5] for i in ITEMS}
+
+
+def voice_line(text, state):
+    here = Path(__file__).resolve().parent
+    tv = here / "tf-voice"
+    if tv.is_file():
+        env = dict(os.environ, TF_STATE=str(state))
+        try:
+            p = subprocess.run([sys.executable, "-I", str(tv), "say", text], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               env=env, timeout=120)
+            out = p.stdout.decode("utf-8", "replace").strip()
+            if p.returncode == 0 and out:
+                return out.splitlines()[0] if "\n" not in out else out
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+    return text
+
+
+def cmd_list(args):
+    as_json = False
+    for a in args:
+        if a == "--json":
+            as_json = True
+        else:
+            return usage()
+    its = items()
+    if as_json:
+        print(json.dumps({"items": its}, indent=2))
+        return 0
+    for i in its:
+        print("%-16s %-8s %-5s %-16s %-22s %s%s" % (i["id"], i["class"], i["release"], i["tool"], i["test"], i["text"],
+                                                   "  [live]" if i["live"] else ""))
+    return 0
+
+
+def cmd_run(args):
+    live = False
+    only = None
+    i = 0
+    while i < len(args):
+        if args[i] == "--live":
+            live = True
+        elif args[i] == "--only" and i + 1 < len(args):
+            only = args[i + 1]
+            i += 1
+        else:
+            return usage()
+        i += 1
+    if os.environ.get("TF_ACCEPT_ACTIVE"):
+        print("tf-accept: refusing to run inside a test it started", file=sys.stderr)
+        return 6
+    its = items()
+    if only is not None:
+        its = [x for x in its if x["id"] == only]
+        if not its:
+            print("tf-accept: unknown item id", file=sys.stderr)
+            return 6
+    plugin, tests = locate()
+    kmap = kinds()
+    sandbox = Path(tempfile.mkdtemp(prefix="tf-accept-"))
+    cache = {}
+    try:
+        for it in its:
+            it["result"], it["note"] = evaluate(it, kmap[it["id"]], plugin, tests, live, cache, sandbox)
+            print("%-16s %-9s %s" % (it["id"], it["result"], it["note"]))
+    finally:
+        shutil.rmtree(sandbox, ignore_errors=True)
+    summary = {"pass": 0, "fail": 0, "skip": 0, "deferred": 0}
+    for it in its:
+        key = {"pass": "pass", "fail": "fail", "deferred": "deferred"}.get(it["result"], "skip")
+        summary[key] += 1
+    ts = now()
+    report = {"version": 1, "machine": machine_hash(), "ts": ts, "live": live, "items": its, "summary": summary}
+    state = state_dir()
+    out_dir = state / "accept"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / ("%s-%d.json" % (report["machine"], ts))
+    tmp = path.with_name(path.name + ".tmp%d" % os.getpid())
+    tmp.write_text(json.dumps(report, indent=2) + "\n")
+    os.replace(str(tmp), str(path))
+    if summary["fail"]:
+        text = "Acceptance run on this machine: %d items did not pass. Please ask the leader to look at them." % summary["fail"]
+    else:
+        text = "Acceptance run on this machine: %d items passed, %d could not run here, %d wait for later. Nothing needed." % (
+            summary["pass"], summary["skip"], summary["deferred"])
+    print(voice_line(text, state))
+    return 4 if summary["fail"] else 0
+
+
+def usage():
+    print(__doc__.split("\n\n")[0] + "\nusage: tf-accept list [--json] | run [--live] [--only ID] | runbook", file=sys.stderr)
+    return 6
+
+
+def main(argv):
+    if not argv:
+        return usage()
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "list":
+        return cmd_list(rest)
+    if cmd == "run":
+        return cmd_run(rest)
+    if cmd == "runbook" and not rest:
+        print(RUNBOOK)
+        return 0
+    return usage()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

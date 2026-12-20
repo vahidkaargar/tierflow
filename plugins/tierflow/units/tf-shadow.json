@@ -1,0 +1,14 @@
+{
+  "name": "tf-shadow",
+  "version": "1.13.0",
+  "description": "Shadow runs: tries a change beside the real one and reports the difference. Never touches the real tree.",
+  "capabilities": ["shadow.run", "shadow.report"],
+  "needs": {"units": [], "secrets": []},
+  "budget": {"tokens_day": 0, "per_call": 0},
+  "health": {"kind": "cmd", "cmd": "tf-units probe-files tf-shadow", "max_age_s": 600},
+  "human_facing": false,
+  "mindsets": ["decisions"],
+  "owner_machine": "any",
+  "files": ["bin/tf-shadow"],
+  "service": null
+}

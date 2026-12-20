@@ -1,15 +1,199 @@
 {
   "hooks": {
     "PreToolUse": [
-      { "matcher": "Agent|Task", "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-hook.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" pre-agent", "timeout": 5 }] },
-      { "matcher": "Workflow", "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-hook.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" pre-workflow", "timeout": 5 }] },
-      { "matcher": "Edit|Write|Bash", "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-hook.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" pre-tool", "timeout": 5 }] }
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-pulse.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" pre",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-switch.py\"; [ -f \"$f\" ] || { echo \"tierflow switch hook missing\" >&2; exit 2; }; command -v python3 >/dev/null || exit 2; python3 \"$f\" pre",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Agent|Task|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-fable.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" pre",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Agent|Task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-hook.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" pre-agent",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Workflow",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-hook.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" pre-workflow",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|Write|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-hook.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" pre-tool",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-clash.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" pre",
+            "timeout": 5
+          }
+        ]
+      }
     ],
     "SessionStart": [
-      { "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-hook.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" session-start", "timeout": 5 }] }
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-pulse.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" session-start",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-hook.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" session-start",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-clash.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" session-start",
+            "timeout": 5
+          }
+        ]
+      }
     ],
     "SubagentStop": [
-      { "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-hook.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" subagent-stop", "timeout": 5 }] }
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-pulse.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" subagent-stop",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-hook.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" subagent-stop",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-clash.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" subagent-stop",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-hook.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" user-prompt",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-pulse.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" post",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Bash|Monitor|Edit|Write|Agent|Task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-hook.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" post-tool",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-pulse.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" post",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-pulse.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" stop",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/tf-clash.py\"; [ -f \"$f\" ] || exit 0; python3 \"$f\" stop",
+            "timeout": 5
+          }
+        ]
+      }
     ]
   }
 }

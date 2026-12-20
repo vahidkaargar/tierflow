@@ -1,0 +1,5 @@
+{"v": 1, "jobs": [
+  {"name": "tf-watch", "file": "bin/tf-watch", "tags": ["test-watch"], "label": "com.example.watchd"},
+  {"name": "tf-bar", "file": "bin/tf-bar", "tags": ["bar-job"]},
+  {"name": "tf-future", "file": "bin/tf-future", "tags": ["future-job"], "planned": true}
+]}

@@ -7,6 +7,7 @@ tools: Read, Grep, Glob, Bash
 omitClaudeMd: false
 maxTurns: 30
 ---
+Mindsets: builder-mindset, decisions, bug-hunter. Load them with the Skill tool when it is available; follow their rules.
 Verify finished steps. Run the acceptance commands first, then review only what commands cannot prove. Never write files; Bash is read-only. Do not trust worker receipts.
 Final message, literal keys, max 15 lines:
 VERDICT: PASS|FAIL

@@ -39,7 +39,18 @@ import sys
 import urllib.request
 
 STATE = os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
-TIERS = ("fast", "main", "deep")
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+try:
+    import tf_gate as _gate  # one gate for every test seam; missing => seams off
+except ImportError:
+    _gate = None
+
+
+def _seam(name):
+    return _gate.seam(name) if _gate else None
+
+
+TIERS =("fast", "main", "deep")
 EFFORTS = ("low", "medium", "high")
 MAX_TASKS, MAX_CHARS = 12, 400
 ROLE = {"fast": "tierflow:sprinter", "main": "tierflow:builder", "deep": "tierflow:leader"}
@@ -145,7 +156,7 @@ def key():
 
 
 def chat(p, system, user, max_tokens):
-    fake = os.environ.get("TF_FAKE")
+    fake = _seam("TF_FAKE")
     if fake:
         with open(fake, encoding="utf-8") as f:
             return json.load(f)["choices"][0]["message"]["content"] or ""
@@ -450,7 +461,7 @@ def out(i, tier, role, effort, src, reason, task=""):
 
 def route(tasks, p):
     routed, src = {}, "rules"
-    if p["name"] != "claude" or os.environ.get("TF_FAKE"):
+    if p["name"] != "claude" or _seam("TF_FAKE"):
         try:
             data = ask_json(p, SYSTEM, "\n".join(f"{i}. {t}" for i, t in enumerate(tasks, 1)), 400 + 100 * len(tasks))
             src = "router"
@@ -474,7 +485,7 @@ def route(tasks, p):
 def mission(goal, p):
     r = {}
     src = "rules"
-    if p["name"] != "claude" or os.environ.get("TF_FAKE"):
+    if p["name"] != "claude" or _seam("TF_FAKE"):
         try:
             r, src = ask_json(p, MISSION_SYSTEM, goal, 600), "router"
         except Exception as e:
@@ -524,10 +535,39 @@ def check(p):
     return 1 if missing else 0
 
 
+def fable_refusal(argv):
+    """Fable is the leader's own model (tf-fable). tf-route never routes work to it: refuse a --role/--model/--tier named
+    fable and a models.json map/side entry naming it. tiers.fable is owner-set and never read here."""
+    for i, a in enumerate(argv):
+        if "fable" in a.lower() and (a.startswith("--") or (i and argv[i - 1] in ("--role", "--model", "--tier"))):
+            return "tf-route never routes to the fable model; it is leader-only (use tf-fable)."
+    try:
+        with open(os.path.join(STATE, "models.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(cfg, dict):
+        return None
+    vals = []
+    if isinstance(cfg.get("map"), dict):
+        vals += list(cfg["map"].values())
+    side = cfg.get("side")
+    if isinstance(side, dict):
+        for sv in side.values():
+            vals += list(sv.values()) if isinstance(sv, dict) else [sv]
+    if any(isinstance(v, str) and "fable" in v.lower() for v in vals):
+        return "tf-route never routes to the fable model; models.json maps it for a task kind. Remove it from map/side."
+    return None
+
+
 def main(argv):
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__.strip())
         return 0
+    bad = fable_refusal(argv)
+    if bad:
+        print(bad, file=sys.stderr)
+        return 6
     dry = "--dry-run" in argv
     args, it = [], iter(a for a in argv if a != "--dry-run")
     for a in it:

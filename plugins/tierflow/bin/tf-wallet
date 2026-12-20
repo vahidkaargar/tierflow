@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""tf-wallet: the context wallet. One small file per workflow that holds what a model needs to answer a question. Stdlib only.
+
+Usage:
+  tf-wallet build <workflow> [--repo R] [--project P]   write <repo>/.tierflow/wallet/<workflow>.md
+  tf-wallet show <workflow> [--repo R]                  print it (rc 2 when there is none)
+  tf-wallet tick [--repo R] [--json]                    rebuild every wallet whose default-branch sha moved; prints the names
+
+The wallet is at most 1,500 tokens (characters / 4) and has: the goal, one line per step with its state, the last
+decisions (one line each), the open questions (open tf-coord leads), and file:line pointers. A pointer is only written
+when the file exists in the repo and the line exists in it. Pointers come from the step files and from the hunks of
+the last 5 commits. The text goes through the shared secret mask, because Fable is sent a copy.
+Workflow = a mission id: $TF_STATE/missions/<project>/<workflow>.json (tf-mission). Decisions: tf-decisions log of the
+repo. Questions: leads.json in $TF_COORD_DIR or <repo>/.tierflow.
+First line of the file: <!-- tf-wallet v1 workflow=W sha=<default-branch sha> built=<epoch> -->. The default branch is
+origin/HEAD, else main, else master, else HEAD. The daemon calls tick() so a wallet is never older than the branch.
+Library (load with importlib SourceFileLoader): build(repo, workflow, project=None) -> path, tick(now=None, repos=None) -> [names].
+Exit: 0 ok, 2 no wallet, 6 refused or bad input. Env: TF_STATE, TF_COORD_DIR, TF_DECISIONS_LOG, TF_WALLET_REPOS.
+"""
+import argparse
+import glob
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+WF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+HEAD_RE = re.compile(r"^<!-- tf-wallet v1 workflow=(\S+) sha=(\S*) built=\S+ -->")
+MAX_TOKENS = 1500
+MAX_CHARS = MAX_TOKENS * 4
+MAX_PTRS = 20
+
+
+class Refused(Exception):
+    pass
+
+
+def state_dir():
+    return os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+
+
+def _load(name):
+    ld = importlib.machinery.SourceFileLoader("tfw_" + name.replace("-", "_"), os.path.join(HERE, name))
+    sp = importlib.util.spec_from_loader(ld.name, ld)
+    m = importlib.util.module_from_spec(sp)
+    ld.exec_module(m)
+    return m
+
+
+def mask(s):
+    return _load("tf-events").mask_secrets(s)
+
+
+def one(s, n):
+    s = " ".join(str(s).split())
+    return s if len(s) <= n else s[: n - 1].rstrip() + "..."
+
+
+def git(repo, *args):
+    p = subprocess.run(["git", "-C", repo] + list(args), capture_output=True, text=True, timeout=15)
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def find_repo(arg):
+    p = os.path.abspath(arg or os.getcwd())
+    while True:
+        if os.path.exists(os.path.join(p, ".git")):
+            return p
+        up = os.path.dirname(p)
+        if up == p:
+            return None
+        p = up
+
+
+def default_sha(repo):
+    ref = git(repo, "symbolic-ref", "-q", "refs/remotes/origin/HEAD")
+    for r in ([ref] if ref else []) + ["refs/heads/main", "refs/heads/master", "HEAD"]:
+        sha = git(repo, "rev-parse", "--verify", "-q", r + "^{commit}")
+        if sha:
+            return sha
+    return ""
+
+
+# --------------------------------------------------------------------------------------------- sources
+def read_mission(workflow, project):
+    pats = [os.path.join(state_dir(), "missions", project or "*", workflow + ".json")]
+    for path in sorted(glob.glob(pats[0])):
+        try:
+            with open(path, encoding="utf-8") as f:
+                m = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if isinstance(m, dict):
+            return m
+    raise Refused("no mission named %s in %s" % (workflow, os.path.join(state_dir(), "missions")))
+
+
+def step_lines(m):
+    steps = m.get("steps") if isinstance(m.get("steps"), dict) else {}
+    out = []
+    for k, v in steps.items():
+        v = v if isinstance(v, dict) else {}
+        note = one(v.get("note") or "", 70)
+        out.append(("- %s %s%s" % (one(k, 20), one(v.get("state") or "?", 12), (": " + note) if note else "")))
+    return out
+
+
+def decision_lines(repo):
+    try:
+        d = _load("tf-decisions")
+        rows = d.list_decisions(repo, 5)
+    except Exception:  # noqa: BLE001  a missing log is an empty section
+        rows = []
+    out = []
+    for r in rows:
+        out.append("- %s %s: %s" % (one(r.get("id", "?"), 24), one(r.get("verdict") or "?", 12), one(r.get("question") or "", 100)))
+    return out
+
+
+def question_lines(repo):
+    path = os.path.join(os.environ.get("TF_COORD_DIR") or os.path.join(repo, ".tierflow"), "leads.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            db = json.load(f)
+        leads = [x for x in db["leads"].values() if isinstance(x, dict) and x.get("state") == "open"]
+    except (OSError, ValueError, KeyError, AttributeError):
+        return []
+    leads.sort(key=lambda x: x.get("at") or 0)
+    out = []
+    for x in leads[:10]:
+        ctx = x.get("ctx") if isinstance(x.get("ctx"), list) and x["ctx"] else [""]
+        out.append("- %s %s" % (one(x.get("id", "?"), 10), one(ctx[0], 120)))
+    return out
+
+
+def valid_ptr(repo, rel, line, cache):
+    if not rel or rel.startswith("/") or ".." in rel.split("/"):
+        return False
+    path = os.path.join(repo, rel)
+    if not os.path.isfile(path):
+        return False
+    if path not in cache:
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+            cache[path] = max(1, data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0))
+        except OSError:
+            cache[path] = 0
+    return 1 <= line <= cache[path]
+
+
+def pointers(repo, m):
+    cache, out = {}, []
+
+    def add(rel, line):
+        p = "%s:%d" % (rel, line)
+        if p not in out and valid_ptr(repo, rel, line, cache):
+            out.append(p)
+
+    steps = m.get("steps") if isinstance(m.get("steps"), dict) else {}
+    for v in steps.values():
+        for f in str((v if isinstance(v, dict) else {}).get("files") or "").split(","):
+            f = f.strip()
+            add(f[2:] if f.startswith("./") else f, 1)
+    cur = None
+    for ln in git(repo, "log", "-n", "5", "--format=", "--unified=0", "-p").splitlines():
+        if ln.startswith("+++ "):
+            cur = ln[6:] if ln.startswith("+++ b/") else None
+        elif ln.startswith("@@") and cur:
+            hm = re.match(r"@@ -\S+ \+(\d+)", ln)
+            if hm:
+                add(cur, int(hm.group(1)))
+    return out[:MAX_PTRS]
+
+
+# --------------------------------------------------------------------------------------------- build
+def compose(head, goal, sections):
+    parts = [head, "# Wallet", "Goal: " + goal]
+    for title, lines in sections:
+        parts.append("## " + title)
+        parts += lines if lines else ["- none"]
+    return "\n".join(parts) + "\n"
+
+
+def build(repo, workflow, project=None):
+    """Write the wallet and return its path. Raises Refused for bad input."""
+    if not isinstance(workflow, str) or not WF_RE.match(workflow):
+        raise Refused("workflow must be a plain name (letters, digits, . _ -), 64 characters at most")
+    if not repo or not os.path.isdir(repo) or not os.path.exists(os.path.join(repo, ".git")):
+        raise Refused("not a git repository")
+    m = read_mission(workflow, project)
+    sha = default_sha(repo)
+    head = "<!-- tf-wallet v1 workflow=%s sha=%s built=%d -->" % (workflow, sha, int(time.time()))
+    goal = one(m.get("goal") or "", 200)
+    sec = {"Steps": step_lines(m), "Decisions": decision_lines(repo), "Open questions": question_lines(repo),
+           "Pointers": ["- " + p for p in pointers(repo, m)]}
+    def raw():
+        return compose(head, goal, [(k, sec[k]) for k in ("Steps", "Decisions", "Open questions", "Pointers")])
+
+    # Too long: cut whole lines, in stages, so every section keeps something. Decisions lose the oldest, the rest the last.
+    budget = MAX_CHARS - 200  # room for the mask to change a few lengths
+    for k, floor in (("Steps", 8), ("Decisions", 3), ("Open questions", 3), ("Pointers", 6), ("Steps", 3), ("Decisions", 1),
+                     ("Open questions", 1), ("Pointers", 2), ("Steps", 0), ("Decisions", 0), ("Open questions", 0), ("Pointers", 0)):
+        while len(sec[k]) > floor and len(raw()) > budget:
+            sec[k].pop(0 if k == "Decisions" else -1)
+    while len(goal) > 20 and len(raw()) > budget:
+        goal = goal[: len(goal) // 2]
+    t = head + "\n" + mask(raw()[len(head) + 1:])  # the header keeps the full sha: the mask would hide it
+    if len(t) > MAX_CHARS:
+        raise Refused("the wallet does not fit in %d tokens" % MAX_TOKENS)
+    d = os.path.join(repo, ".tierflow", "wallet")
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, workflow + ".md")
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".w-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(t)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def tick(now=None, repos=None):
+    """Rebuild every wallet whose recorded sha is not the default-branch sha. -> list of workflow names rebuilt."""
+    if repos is None:
+        repos = [p for p in os.environ.get("TF_WALLET_REPOS", "").split(os.pathsep) if p] or [find_repo(None)]
+    done = []
+    for repo in repos:
+        if not repo or not os.path.isdir(repo):
+            continue
+        sha = default_sha(repo)
+        for path in sorted(glob.glob(os.path.join(glob.escape(repo), ".tierflow", "wallet", "*.md"))):
+            wf = os.path.basename(path)[:-3]
+            if not WF_RE.match(wf):
+                continue
+            try:
+                with open(path, encoding="utf-8") as f:
+                    hm = HEAD_RE.match(f.readline())
+                if hm and hm.group(1) == wf and hm.group(2) == sha:
+                    continue
+                build(repo, wf)
+                done.append(wf)
+            except (Refused, OSError, subprocess.SubprocessError, ValueError):
+                continue  # one wallet that cannot be rebuilt (no mission any more) does not stop the others
+    return done
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="tf-wallet", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("build", "show"):
+        s = sp.add_parser(name)
+        s.add_argument("workflow")
+        s.add_argument("--repo")
+        if name == "build":
+            s.add_argument("--project")
+    s = sp.add_parser("tick")
+    s.add_argument("--repo")
+    s.add_argument("--json", action="store_true")
+    try:
+        a = ap.parse_args(argv)
+    except SystemExit as e:
+        return 6 if e.code else 0
+    try:
+        if a.cmd == "tick":
+            repo = find_repo(a.repo)
+            names = tick(None, [repo] if repo else [])
+            print(json.dumps(names) if a.json else ("\n".join(names) if names else "Nothing to rebuild."))
+            return 0
+        if not WF_RE.match(a.workflow):
+            raise Refused("workflow must be a plain name (letters, digits, . _ -), 64 characters at most")
+        repo = find_repo(a.repo)
+        if a.cmd == "build":
+            path = build(repo, a.workflow, a.project)
+            with open(path, encoding="utf-8") as f:
+                print("%s tokens=%d" % (path, -(-len(f.read()) // 4)))
+            return 0
+        if not repo:
+            raise Refused("not a git repository")
+        try:
+            with open(os.path.join(repo, ".tierflow", "wallet", a.workflow + ".md"), encoding="utf-8") as f:
+                sys.stdout.write(f.read())
+            return 0
+        except OSError:
+            print("tf-wallet: no wallet for %s" % a.workflow, file=sys.stderr)
+            return 2
+    except Refused as e:
+        print("tf-wallet: %s. Nothing changed." % e, file=sys.stderr)
+        return 6
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

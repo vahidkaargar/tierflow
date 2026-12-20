@@ -1,0 +1,20 @@
+> app@1.0.0 test
+> node --test test/
+TAP version 13
+# Subtest: parse config
+ok 1 - parse config
+  ---
+  duration_ms: 3.1
+  ...
+# Subtest: handles retry on 503
+not ok 669 - handles retry on 503
+  ---
+  duration_ms 92691
+  location: '/work/app/test/retry.test.js:88:5'
+  failureType: 'testCodeFailure'
+  error: 'expected 3 got 2'
+  ...
+1..700
+# pass 699
+# fail 1
+STEP=npm-test RC=1

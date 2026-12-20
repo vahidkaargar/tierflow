@@ -1,0 +1,4 @@
+{"items":[
+ {"id":"a1","kind":"hook","name":"autotest-hook","scope":"user","source":"~/.claude/settings.json","does":"autotest watcher: reruns tests on every file change","touches":{"files":"unknown"},"triggers":[{"type":"event","value":"PostToolUse"},{"type":"matcher","value":"Edit|Write"}],"can_deny":false},
+ {"id":"a3","kind":"hook","name":"my-statusline","scope":"user","source":"~/.claude/settings.json","does":"custom statusline with git branch","touches":{},"triggers":[{"type":"session","value":"statusLine"}],"can_deny":false}
+]}

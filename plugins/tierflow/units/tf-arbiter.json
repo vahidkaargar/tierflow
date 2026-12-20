@@ -1,0 +1,15 @@
+{
+  "name": "tf-arbiter",
+  "version": "1.13.0",
+  "description": "Answers is-this-right, which-option and is-this-step-done so no person is asked. Health = rules-only hand-off check on a fixture.",
+  "capabilities": ["arbiter.ask", "arbiter.decide", "arbiter.verify", "arbiter.settle", "arbiter.check", "arbiter.coach"],
+  "needs": {"units": [], "secrets": []},
+  "budget": {"tokens_day": 400000, "per_call": 100000},
+  "health": {"kind": "cmd", "cmd": "tf-units probe-arbiter", "max_age_s": 600},
+  "human_facing": false,
+  "mindsets": ["decisions"],
+  "owner_machine": "any",
+  "files": ["bin/tf-arbiter"],
+  "service": null,
+  "ok_rc": [0, 4]
+}

@@ -3,12 +3,20 @@
 
 Usage:
   tf-doctor probe [--json] [--save]   this side: TierFlow version, python, node, npm, uv, gh, git, docker
-                                      (and whether it runs), cores, memory, boot id. --save writes
-                                      $TF_STATE/env-probe.json
+                                      (and whether it runs), cores, memory, boot id, optional
+                                      tools (true/false), MCP server names and plugin names (names only).
+                                      --save writes $TF_STATE/env-probe.json
   tf-doctor parity                    one line per tool: ok, drift <local> vs <cloud>, or missing <side>,
                                       from the local probe, .tierflow/capabilities.json and the newest cloud
                                       probe in a receipt (.tierflow/receipts/**.json or $TF_STATE/cloud-probes/).
                                       rc 0 all ok, 1 drift or missing
+  tf-doctor index [--repo R] [--json] [--save]
+                                      are codebase-memory-mcp and graphify installed, registered (files only, no
+                                      network) and indexed for R (default: this repo)? Index path, commit, languages,
+                                      stale vs HEAD, languages the index misses. One line per problem with its fix.
+                                      --save writes $TF_STATE/index-status/<repo>.json. rc 0 ok, 4 problems, 6 usage
+  tf-doctor arch [--repo R] [--write] short architecture summary (<= 60 lines): layout, entry points, tests, index.
+                                      --write saves .tierflow/ARCHITECTURE.md (whitelisted, can be committed)
   tf-doctor init                      write .tierflow/capabilities.json, worker-rules.md, bootstrap.sh and the
                                       .gitignore whitelist when absent. Never overwrites, commits nothing
   tf-doctor tests --files a,b         the mapped test commands for changed files (capabilities test_map)
@@ -17,19 +25,23 @@ Usage:
 The capability file is committed in the repository: it names what each side has (no values, no secrets).
 """
 import argparse
+import calendar
 import glob
 import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
+import time
+import urllib.parse
 
 STATE = os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
 HERE = os.path.dirname(os.path.realpath(__file__))
 PLUGIN = os.path.dirname(HERE)
 GITIGNORE = "\n".join(["*", "!.gitignore", "!capabilities.json", "!worker-rules.md", "!fast-verify.md", "!bootstrap.sh",
-                       "!receipts/", "!receipts/**"]) + "\n"
+                       "!receipts/", "!receipts/**", "!ARCHITECTURE.md"]) + "\n"
 DEFAULT_CAPS = {
     "version": 1,
     "local": {"docker": True, "services": [], "gpu": False, "heavy_slots": 1},
@@ -39,6 +51,7 @@ DEFAULT_CAPS = {
     "fast_checks": [],
     "test_map": {},
 }
+OPTIONAL_TOOLS = ("jev", "jade", "gh", "docker", "tailscale", "ssh", "rsync", "jq", "rg", "uv", "make", "shellcheck")
 TOOLS = ("python", "node", "npm", "uv", "gh", "git", "docker")
 
 
@@ -121,6 +134,38 @@ def kit_version():
         return None
 
 
+def _json_file(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def mcp_names():
+    """Sorted MCP server NAMES from ~/.claude.json (top level + current project block). Values are never kept."""
+    d = _json_file(os.path.join(os.path.expanduser("~"), ".claude.json"))
+    names = set()
+    if isinstance(d, dict):
+        blocks = [d]
+        proj = d.get("projects")
+        if isinstance(proj, dict) and isinstance(proj.get(os.getcwd()), dict):
+            blocks.append(proj[os.getcwd()])
+        for b in blocks:
+            m = b.get("mcpServers")
+            if isinstance(m, dict):
+                names.update(k for k in m if isinstance(k, str))
+    return sorted(names)
+
+
+def plugin_names():
+    """Sorted plugin names: the keys of installed_plugins.json (or its plugins map). No directory listing."""
+    d = _json_file(os.path.join(os.path.expanduser("~"), ".claude", "plugins", "installed_plugins.json"))
+    if isinstance(d, dict) and isinstance(d.get("plugins"), dict):
+        d = d["plugins"]
+    return sorted(k for k in d if isinstance(k, str)) if isinstance(d, dict) else []
+
+
 def probe():
     out = {"tierflow": kit_version(), "python": ".".join(map(str, sys.version_info[:3]))}
     for t, cmd in (("node", ["node", "--version"]), ("npm", ["npm", "--version"]), ("uv", ["uv", "--version"]),
@@ -138,7 +183,19 @@ def probe():
             out["boot_id"] = f.read().strip()
     except OSError:
         out["boot_id"] = None
+    out["tools"] = {t: bool(shutil.which(t)) for t in OPTIONAL_TOOLS}
+    out["mcp"] = mcp_names()
+    out["plugins"] = plugin_names()
+    out["index"] = index_summary(root())
     return out
+
+
+def _fmt(k, v):
+    if k == "tools":
+        return "tools=" + (",".join(t for t, ok in v.items() if ok) or "-")
+    if isinstance(v, list):
+        return f"{k}=" + (",".join(v) or "-")
+    return f"{k}={v if v is not None else chr(45)}"
 
 
 def cloud_probe(top):
@@ -242,6 +299,405 @@ def mapped_tests(files, c=None):
     return [cmd.replace("{files}", " ".join(fs)) for cmd, fs in cmds.items()]
 
 
+# ---- index coverage (G1, G2) and architecture summary (G4) ------------------------------------------------------------
+
+REQUIRED_SERVERS = ("codebase-memory-mcp", "graphify")
+INDEX_HINTS = {
+    "codebase-memory-mcp": {
+        "install": "install codebase-memory-mcp (its release page), then: claude mcp add codebase-memory-mcp -- codebase-memory-mcp",
+        "register": "claude mcp add codebase-memory-mcp -- codebase-memory-mcp",
+        "index": "codebase-memory-mcp cli index_repository --repo-path {repo}",
+    },
+    "graphify": {
+        "install": "pipx install graphifyy",
+        "register": "claude mcp add graphify -- python3 -m graphify.serve {repo}/graphify-out/graph.json",
+        "index": "graphify update {repo}",
+    },
+}
+LANG_BY_EXT = {
+    ".py": "python", ".ts": "typescript", ".tsx": "typescript", ".js": "javascript", ".jsx": "javascript",
+    ".mjs": "javascript", ".cjs": "javascript", ".go": "go", ".rs": "rust", ".java": "java", ".kt": "kotlin",
+    ".rb": "ruby", ".php": "php", ".c": "c", ".h": "c", ".cc": "cpp", ".cpp": "cpp", ".hpp": "cpp", ".cs": "csharp",
+    ".swift": "swift", ".lua": "lua", ".dart": "dart", ".scala": "scala", ".ex": "elixir", ".exs": "elixir",
+}
+SHELL_EXT = (".sh", ".bash")
+
+
+def _git(args, cwd, timeout=8):
+    try:
+        p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return p.stdout if p.returncode == 0 else None
+
+
+def tracked_files(repo):
+    """Tracked file paths (git ls-files); a plain walk without dot-dirs when the folder is not a git repository."""
+    o = _git(["ls-files", "-z"], repo, 15)
+    if o is not None:
+        return [x for x in o.split("\0") if x]
+    out = []
+    for dp, dns, fns in os.walk(repo):
+        dns[:] = [d for d in dns if not d.startswith(".") and d not in ("node_modules", "__pycache__", "venv")]
+        out.extend(os.path.relpath(os.path.join(dp, f), repo) for f in fns)
+        if len(out) > 50000:
+            break
+    return out
+
+
+def lang_counts(paths):
+    """{language: file count} from file extensions (code languages only)."""
+    c = {}
+    for p in paths:
+        lang = LANG_BY_EXT.get(os.path.splitext(p)[1].lower())
+        if lang:
+            c[lang] = c.get(lang, 0) + 1
+    return c
+
+
+def top_langs(counts, n=6):
+    return [k for k, _ in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:n]]
+
+
+def _server_names(d, flat=False):
+    if not isinstance(d, dict):
+        return set()
+    m = d.get("mcpServers")
+    if isinstance(m, dict):
+        return {k for k in m if isinstance(k, str)}
+    if flat and d and all(isinstance(v, dict) for v in d.values()):
+        return {k for k in d if isinstance(k, str)}
+    return set()
+
+
+def registered_servers(repo):
+    """Names of MCP servers declared in files: ~/.claude.json (top + this repo), <repo>/.mcp.json, installed plugins."""
+    home = os.path.expanduser("~")
+    names = set()
+    d = _json_file(os.path.join(home, ".claude.json"))
+    if isinstance(d, dict):
+        names |= _server_names(d)
+        proj = d.get("projects")
+        if isinstance(proj, dict):
+            names |= _server_names(proj.get(repo))
+    names |= _server_names(_json_file(os.path.join(repo, ".mcp.json")), flat=True)
+    ip = _json_file(os.path.join(home, ".claude", "plugins", "installed_plugins.json"))
+    if isinstance(ip, dict) and isinstance(ip.get("plugins"), dict):
+        ip = ip["plugins"]
+    for entries in (ip.values() if isinstance(ip, dict) else []):
+        for e in entries if isinstance(entries, list) else []:
+            base = e.get("installPath") if isinstance(e, dict) else None
+            if not isinstance(base, str) or not base:
+                continue
+            names |= _server_names(_json_file(os.path.join(base, ".mcp.json")), flat=True)
+            for rel in (os.path.join(".claude-plugin", "plugin.json"), "plugin.json"):
+                names |= _server_names(_json_file(os.path.join(base, rel)))
+    return names
+
+
+def has_server(names, want):
+    return any(k == want or k.split(":")[-1] == want for k in names)
+
+
+def _iso_from_mtime(path):
+    try:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(os.path.getmtime(path)))
+    except OSError:
+        return None
+
+
+def cbm_index(repo):
+    """Coverage of the codebase-memory-mcp index for repo, read straight from its SQLite file (read-only), or None."""
+    name = repo.strip("/").replace("/", "-")
+    db = os.path.join(os.path.expanduser("~"), ".cache", "codebase-memory-mcp", name + ".db")
+    if not os.path.isfile(db):
+        return None
+    try:
+        con = sqlite3.connect("file:" + urllib.parse.quote(db) + "?mode=ro", uri=True, timeout=1)
+    except sqlite3.Error:
+        return None
+    try:
+        row = con.execute("SELECT name, indexed_at, root_path FROM projects WHERE name=?", (name,)).fetchone()
+        if row is None:
+            row = con.execute("SELECT name, indexed_at, root_path FROM projects LIMIT 1").fetchone()
+        if row is None:
+            return None
+        commit = None
+        try:
+            r = con.execute("SELECT indexed_checkout_sha FROM index_checkout WHERE project=?", (row[0],)).fetchone()
+            commit = r[0] if r and r[0] else None
+        except sqlite3.Error:
+            pass
+        files = [r[0] for r in con.execute("SELECT rel_path FROM file_hashes WHERE project=?", (row[0],))]
+    except sqlite3.Error:
+        return None
+    finally:
+        con.close()
+    counts = lang_counts(files)
+    return {"tool": "codebase-memory-mcp", "path": row[2], "commit": commit, "indexed_at": row[1],
+            "languages": top_langs(counts), "_all_langs": sorted(counts)}
+
+
+def _tail_commit(path):
+    """built_at_commit from graph.json by reading only its head and tail (the file can be large)."""
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            head = f.read(8192).decode("utf-8", "replace")
+            f.seek(max(0, size - 8192))
+            tail = f.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    m = re.findall(r'"built_at_commit"\s*:\s*"([0-9a-fA-F]{7,64})"', tail) or re.findall(r'"built_at_commit"\s*:\s*"([0-9a-fA-F]{7,64})"', head)
+    return m[-1] if m else None
+
+
+def graphify_index(repo):
+    gdir = os.path.join(repo, "graphify-out")
+    graph = os.path.join(gdir, "graph.json")
+    if not os.path.isfile(graph):
+        return None
+    manifest = _json_file(os.path.join(gdir, "manifest.json"))
+    counts = lang_counts(k for k in manifest if isinstance(k, str)) if isinstance(manifest, dict) else {}
+    return {"tool": "graphify", "path": gdir, "commit": _tail_commit(graph), "indexed_at": _iso_from_mtime(graph),
+            "languages": top_langs(counts), "_all_langs": sorted(counts)}
+
+
+def index_status(repo):
+    """Dict: head, repo_langs, tools {name: {installed, registered, index}}, problems [one line each, with the fix]."""
+    repo = os.path.realpath(repo)
+    head = (_git(["rev-parse", "HEAD"], repo) or "").strip() or None
+    paths = tracked_files(repo)
+    repo_langs = lang_counts(paths)
+    names = registered_servers(repo)
+    head_time = None
+    if head:
+        try:
+            head_time = int((_git(["log", "-1", "--format=%ct"], repo) or "").strip())
+        except ValueError:
+            head_time = None
+    res = {"repo": repo, "head": head, "repo_langs": sorted(repo_langs), "tools": {}, "problems": []}
+    for tool in REQUIRED_SERVERS:
+        hint = {k: v.format(repo=repo) for k, v in INDEX_HINTS[tool].items()}
+        local_bin = os.path.join(os.path.expanduser("~"), ".local", "bin", tool)
+        installed = bool(shutil.which(tool)) or os.access(local_bin, os.X_OK)
+        reg = has_server(names, tool)
+        idx = cbm_index(repo) if tool == "codebase-memory-mcp" else graphify_index(repo)
+        ent = {"installed": installed, "registered": reg, "index": None}
+        if not installed:
+            res["problems"].append(f"{tool} not installed: {hint['install']}")
+        if not reg:
+            res["problems"].append(f"{tool} not registered as an MCP server (scouts cannot call it): {hint['register']}, then start a new session")
+        if idx is None:
+            res["problems"].append(f"{tool} has no index for {repo}: run {hint['index']}")
+        else:
+            stale = False
+            if idx["commit"] and head:
+                stale = not (head.startswith(idx["commit"]) or idx["commit"].startswith(head))
+            elif head_time is not None and idx.get("indexed_at"):
+                try:
+                    stale = calendar.timegm(time.strptime(idx["indexed_at"][:19], "%Y-%m-%dT%H:%M:%S")) < head_time
+                except ValueError:
+                    stale = False
+            allv = set(idx.pop("_all_langs"))
+            missing = sorted(set(repo_langs) - allv) if allv or idx["languages"] else []
+            idx["stale"] = stale
+            idx["missing_langs"] = missing
+            ent["index"] = idx
+            if stale:
+                c = (idx["commit"] or "unknown")[:7]
+                res["problems"].append(f"{tool} index stale ({c} vs {(head or 'unknown')[:7]}): run {hint['index']}")
+            if missing:
+                res["problems"].append(f"{tool} index misses languages in this repo: {','.join(missing)} (indexed: "
+                                       f"{','.join(idx['languages']) or 'none'}): run {hint['index']}; scouts must grep these")
+        res["tools"][tool] = ent
+    return res
+
+
+def index_summary(repo):
+    """Short per-tool state for the probe: ok | stale | partial | no-index | unregistered | not-installed. Never raises."""
+    try:
+        st = index_status(repo)
+    except Exception:  # noqa: BLE001 - the probe must not fail because of an index read
+        return {}
+    out = {}
+    for tool, e in st["tools"].items():
+        i = e["index"]
+        if not e["installed"]:
+            out[tool] = "not-installed"
+        elif not e["registered"]:
+            out[tool] = "unregistered"
+        elif i is None:
+            out[tool] = "no-index"
+        elif i["stale"]:
+            out[tool] = "stale"
+        elif i["missing_langs"]:
+            out[tool] = "partial"
+        else:
+            out[tool] = "ok"
+    return out
+
+
+def slug(path):
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", path.strip("/")) or "root"
+
+
+def cmd_index(repo, as_json, save):
+    if not os.path.isdir(repo):
+        print(f"tf-doctor: not a directory: {repo}", file=sys.stderr)
+        return 6
+    st = index_status(repo)
+    if save:
+        dest_dir = os.path.join(STATE, "index-status")
+        os.makedirs(dest_dir, exist_ok=True)
+        dest = os.path.join(dest_dir, slug(st["repo"]) + ".json")
+        tmp = f"{dest}.{os.getpid()}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(st, f, indent=1)
+            os.replace(tmp, dest)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    if as_json:
+        print(json.dumps(st, sort_keys=True))
+    elif st["problems"]:
+        print("\n".join(st["problems"]))
+    else:
+        print("index ok: " + ", ".join(f"{t} {e['index']['commit'] and e['index']['commit'][:7] or 'no-commit'} "
+                                       f"[{','.join(e['index']['languages'])}]" for t, e in st["tools"].items()))
+    return 4 if st["problems"] else 0
+
+
+def _toml_scripts(path):
+    """Names under [project.scripts] in a pyproject.toml."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except OSError:
+        return []
+    try:
+        import tomllib
+        d = tomllib.loads(raw.decode("utf-8", "replace"))
+        s = d.get("project", {}).get("scripts", {})
+        return sorted(s) if isinstance(s, dict) else []
+    except Exception:  # noqa: BLE001 - old Python or bad TOML: read the section by hand
+        m = re.search(r"(?ms)^\[project\.scripts\]\s*\n(.*?)(?=^\[|\Z)", raw.decode("utf-8", "replace"))
+        return re.findall(r"(?m)^\s*([\w.-]+)\s*=", m.group(1)) if m else []
+
+
+def arch_text(repo):
+    """The ARCHITECTURE.md text for repo, at most 60 lines."""
+    repo = os.path.realpath(repo)
+    paths = tracked_files(repo)
+    head = (_git(["rev-parse", "--short", "HEAD"], repo) or "").strip() or "no commit"
+    L = [f"# Architecture: {os.path.basename(repo)}",
+         f"Generated by `tf-doctor arch` at {head}. Facts from tracked files only; refresh with `tf-doctor arch --write`.", "",
+         "## Top-level layout"]
+    groups = {}
+    for p in paths:
+        top = p.split("/")[0] if "/" in p else "."
+        groups.setdefault(top, []).append(p)
+    rows = sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+    for top, fs in rows[:14]:
+        lc = lang_counts(fs)
+        main = top_langs(lc, 1)
+        L.append(f"- {top + '/' if top != '.' else '(root files)'}: {len(fs)} files" + (f", mostly {main[0]}" if main else ""))
+    if len(rows) > 14:
+        L.append(f"- ... {len(rows) - 14} more top-level entries")
+    total = lang_counts(paths)
+    L.append("- languages: " + (", ".join(f"{k} {total[k]}" for k in top_langs(total)) or "none detected"))
+    L += ["", "## Entry points"]
+    entries = []
+    pj = _json_file(os.path.join(repo, "package.json"))
+    if isinstance(pj, dict):
+        b = pj.get("bin")
+        bn = sorted(b) if isinstance(b, dict) else ([str(pj.get("name") or "bin")] if isinstance(b, str) else [])
+        if bn:
+            entries.append("package.json bin: " + ", ".join(bn[:8]))
+        sc = pj.get("scripts")
+        if isinstance(sc, dict) and sc:
+            entries.append("package.json scripts: " + ", ".join(sorted(sc)[:10]))
+    py = _toml_scripts(os.path.join(repo, "pyproject.toml"))
+    if py:
+        entries.append("pyproject scripts: " + ", ".join(py[:8]))
+    targets = []
+    try:
+        with open(os.path.join(repo, "Makefile"), encoding="utf-8", errors="replace") as f:
+            targets = [t for t in re.findall(r"(?m)^([A-Za-z0-9_.-]+)\s*:(?!=)", f.read()) if not t.startswith(".")]
+    except OSError:
+        pass
+    if targets:
+        entries.append("Makefile targets: " + ", ".join(dict.fromkeys(targets))[:200])
+    bins = sorted({p for p in paths if re.match(r"(?:[^/]+/)*bin/[^/]+$", p)})
+    if bins:
+        entries.append("bin/: " + ", ".join(os.path.basename(x) for x in bins[:10]) + (f" (+{len(bins) - 10})" if len(bins) > 10 else ""))
+    L += [f"- {e}" for e in entries] or ["- none found"]
+    L += ["", "## Tests"]
+    tests = []
+    if isinstance(pj, dict) and isinstance(pj.get("scripts"), dict) and "test" in pj["scripts"]:
+        tests.append("npm test")
+    if "test" in targets:
+        tests.append("make test")
+    if any(os.path.exists(os.path.join(repo, f)) for f in ("pytest.ini", "tox.ini", "conftest.py")) or \
+            any(p.endswith(".py") and re.search(r"(^|/)test_[^/]*\.py$", p) for p in paths):
+        tests.append("pytest")
+    runner = [p for p in paths if re.match(r"tests?/run\.sh$", p)]
+    tests += [f"bash {p}" for p in runner]
+    tdirs = sorted({p.split("/")[0] for p in paths if re.match(r"(tests?|spec|__tests__)/", p)})
+    if tdirs:
+        tests.append("test dirs: " + ", ".join(d + "/" for d in tdirs))
+    mapped = caps(repo).get("test_map") or {}
+    tests += [f"test_map {k} -> {v}" for k, v in list(mapped.items())[:5]]
+    L += [f"- {t}" for t in tests] or ["- none found"]
+    L += ["", "## Code index"]
+    try:
+        st = index_status(repo)
+        for tool, e in st["tools"].items():
+            i = e["index"]
+            if i is None:
+                L.append(f"- {tool}: no index" + ("" if e["registered"] else " (not registered)"))
+            else:
+                flags = ("stale " if i["stale"] else "") + (f"missing {','.join(i['missing_langs'])}" if i["missing_langs"] else "")
+                L.append(f"- {tool}: {(i['commit'] or 'no-commit')[:7]}, langs {','.join(i['languages']) or '-'}" + (f" ({flags.strip()})" if flags else ""))
+    except Exception:  # noqa: BLE001
+        L.append("- unknown")
+    return "\n".join(L[:60]) + "\n"
+
+
+def cmd_arch(repo, write):
+    if not os.path.isdir(repo):
+        print(f"tf-doctor: not a directory: {repo}", file=sys.stderr)
+        return 6
+    text = arch_text(repo)
+    if not write:
+        sys.stdout.write(text)
+        return 0
+    d = os.path.join(repo, ".tierflow")
+    os.makedirs(d, exist_ok=True)
+    ensure_gitignore(d)
+    gi = os.path.join(d, ".gitignore")
+    try:
+        with open(gi, encoding="utf-8") as f:
+            cur = f.read()
+        if "!ARCHITECTURE.md" not in cur.split("\n") and cur.strip().startswith("*"):
+            with open(gi, "a", encoding="utf-8") as f:
+                f.write(("" if cur.endswith("\n") else "\n") + "!ARCHITECTURE.md\n")
+    except OSError:
+        pass
+    dest = os.path.join(d, "ARCHITECTURE.md")
+    tmp = f"{dest}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, dest)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    print(f"wrote {os.path.relpath(dest, repo)} ({text.count(chr(10))} lines)")
+    return 0
+
+
 def main(argv):
     ap = argparse.ArgumentParser(prog="tf-doctor", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
@@ -249,6 +705,13 @@ def main(argv):
     s.add_argument("--json", action="store_true")
     s.add_argument("--save", action="store_true")
     sp.add_parser("parity")
+    s = sp.add_parser("index")
+    s.add_argument("--repo")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--save", action="store_true")
+    s = sp.add_parser("arch")
+    s.add_argument("--repo")
+    s.add_argument("--write", action="store_true")
     sp.add_parser("init")
     sp.add_parser("caps")
     s = sp.add_parser("tests")
@@ -258,12 +721,23 @@ def main(argv):
         p = probe()
         if a.save:
             os.makedirs(STATE, exist_ok=True)
-            with open(os.path.join(STATE, "env-probe.json"), "w", encoding="utf-8") as f:
-                json.dump(p, f, indent=1)
-        print(json.dumps(p, sort_keys=True) if a.json else " ".join(f"{k}={v if v is not None else '-'}" for k, v in p.items()))
+            dest = os.path.join(STATE, "env-probe.json")
+            tmp = f"{dest}.{os.getpid()}.tmp"
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(p, f, indent=1)
+                os.replace(tmp, dest)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+        print(json.dumps(p, sort_keys=True) if a.json else " ".join(_fmt(k, v) for k, v in p.items()))
         return 0
     if a.cmd == "parity":
         return cmd_parity()
+    if a.cmd == "index":
+        return cmd_index(os.path.abspath(a.repo) if a.repo else root(), a.json, a.save)
+    if a.cmd == "arch":
+        return cmd_arch(os.path.abspath(a.repo) if a.repo else root(), a.write)
     if a.cmd == "init":
         return cmd_init()
     if a.cmd == "caps":

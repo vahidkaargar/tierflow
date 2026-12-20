@@ -1,0 +1,7 @@
+{"items":[
+ {"id":"m1","kind":"launchd","name":"mirror","scope":"user","source":"x.plist","does":"mirrors outbox into inbox","touches":{"files":["@W@/inbox/x"]},"triggers":[{"type":"watchpath","value":"@W@/outbox"}],"can_deny":false},
+ {"id":"m2","kind":"launchd","name":"oneway","scope":"user","source":"y.plist","does":"reads the outbox","touches":{"files":["@W@/elsewhere/y"]},"triggers":[{"type":"watchpath","value":"@W@/outbox"}],"can_deny":false}
+],
+"tierflow":[
+ {"name":"tf-loopy","tags":[],"triggers":[{"type":"watchpath","value":"@W@/inbox"}],"touches":{"files":["@W@/outbox/z"]}}
+]}

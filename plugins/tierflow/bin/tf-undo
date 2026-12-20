@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""tf-undo: one front door to undo a self-change. Python 3.9+, stdlib only. No store of its own.
+
+Every self-change already writes a CHANGELOG line with an id. This tool reads those logs and calls the tool that owns the id:
+  registry  $TF_STATE/registry/CHANGELOG.jsonl         -> tf-registry rollback <name>
+  tune      $TF_STATE/tuning/changes.jsonl             -> tf-tune rollback <id>
+  pattern   $TF_STATE/watch/patterns/CHANGELOG.jsonl   -> tf-watch-flake patterns rollback <id>
+  improve   $TF_STATE/improve/CHANGELOG.jsonl          -> tf-improve undo <id>
+Usage:
+  tf-undo list [--week]     every logged change, oldest first
+  tf-undo show <id>         the log row(s) and which tool owns them
+  tf-undo <id>              undo it through the owning tool
+Never undoes switch, switch-ledger or decision-log ids: those are the owner's record (rc 6).
+Exit: 0 ok, 3 unknown id, 6 usage / refused / ambiguous, 8 owning tool not installed yet, 9 owning tool failed.
+Seams: TF_NOW, TF_REGISTRY_BIN, TF_TUNE_BIN, TF_FLAKE_BIN, TF_IMPROVE_BIN, TF_COORD_DIR. The decision log path is tf-decisions.log_path().
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+
+def _seam(name):
+    """tf_gate.seam(name): test mode only (TF_TEST + marker + throwaway state). tf_gate missing = seams off."""
+    try:
+        for p in (os.path.join(HERE, "tf_gate.py"), os.path.join(HERE, "..", "bin", "tf_gate.py")):
+            if os.path.isfile(p):
+                ld = importlib.machinery.SourceFileLoader("tf_gate_seam", p)
+                m = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld))
+                ld.exec_module(m)
+                return m.seam(name)
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def decision_log(repo=None):
+    """The one decision-log path (tf-decisions.log_path). None when tf-decisions cannot be loaded."""
+    try:
+        ld = importlib.machinery.SourceFileLoader("tf_decisions_undo", os.path.join(HERE, "tf-decisions"))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld))
+        ld.exec_module(mod)
+        return mod.log_path(repo)
+    except Exception:  # noqa: BLE001
+        return None
+WEEK = 7 * 86400
+REFUSED_PREFIX = re.compile(r"^(sw|switch|ledger|dec|decision)[-_:]", re.I)
+ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,80}$")
+
+
+def state():
+    return os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+
+
+def now():
+    try:
+        return float(os.environ["TF_NOW"])
+    except (KeyError, ValueError):
+        return time.time()
+
+
+def coord_dir():
+    return os.environ.get("TF_COORD_DIR") or os.path.join(os.getcwd(), ".tierflow")
+
+
+def stores():
+    s = state()
+    return [
+        ("registry", os.path.join(s, "registry", "CHANGELOG.jsonl"), "TF_REGISTRY_BIN", "tf-registry"),
+        ("tune", os.path.join(s, "tuning", "changes.jsonl"), "TF_TUNE_BIN", "tf-tune"),
+        ("pattern", os.path.join(s, "watch", "patterns", "CHANGELOG.jsonl"), "TF_FLAKE_BIN", "tf-watch-flake"),
+        ("improve", os.path.join(s, "improve", "CHANGELOG.jsonl"), "TF_IMPROVE_BIN", "tf-improve"),
+    ]
+
+
+def rows(path):
+    out = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for ln in f:
+                try:
+                    r = json.loads(ln)
+                except ValueError:
+                    continue
+                if isinstance(r, dict) and r.get("id") is not None:
+                    out.append(r)
+    except OSError:
+        pass
+    return out
+
+
+def refused_ids():
+    ids = set()
+    for p in (os.path.join(state(), "switches", "ledger.jsonl"),
+              decision_log() or os.devnull):
+        ids.update(str(r["id"]) for r in rows(p))
+    return ids
+
+
+def err(msg, rc):
+    print("tf-undo: " + msg, file=sys.stderr)
+    return rc
+
+
+def when(r):
+    try:
+        return time.strftime("%Y-%m-%d", time.localtime(float(r.get("ts", 0))))
+    except (ValueError, OverflowError, OSError):
+        return "?"
+
+
+def summary(r):
+    return str(r.get("op") or r.get("key") or r.get("name") or "")[:60]
+
+
+def cmd_list(week):
+    cut = now() - WEEK if week else None
+    allrows = []
+    for src, path, _, _ in stores():
+        for r in rows(path):
+            try:
+                ts = float(r.get("ts", 0))
+            except (TypeError, ValueError):
+                ts = 0.0
+            if cut is None or ts >= cut:
+                allrows.append((ts, src, r))
+    allrows.sort(key=lambda x: (x[0], x[1], str(x[2]["id"])))
+    for _, src, r in allrows:
+        print("%s %s %s %s" % (r["id"], src, when(r), summary(r)))
+    return 0 if allrows else 3
+
+
+def find(uid):
+    return [(src, path, env, name, r) for src, path, env, name in stores() for r in rows(path) if str(r["id"]) == uid]
+
+
+def cmd_show(uid):
+    hits = find(uid)
+    if not hits:
+        return err("no change with id %s" % uid, 3)
+    for src, _, _, name, r in hits:
+        print("source: %s (undo with %s)" % (src, name))
+        print(json.dumps(r, sort_keys=True))
+    return 0
+
+
+def cmd_undo(uid):
+    if REFUSED_PREFIX.match(uid) or uid in refused_ids():
+        return err("%s is a switch, ledger or decision record: not undone from here" % uid, 6)
+    hits = find(uid)
+    if not hits:
+        return err("no change with id %s" % uid, 3)
+    owners = sorted({h[0] for h in hits})
+    if len(owners) > 1:
+        return err("id %s appears in %s: undo it with the owning tool" % (uid, ", ".join(owners)), 6)
+    src, _, env, name, r = hits[-1]
+    path = _seam(env) or os.path.join(HERE, name)
+    if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+        return err("%s is not installed here (%s), so %s cannot be undone yet" % (name, src, uid), 8)
+    if src == "registry":
+        if not r.get("name"):
+            return err("registry row %s has no name" % uid, 6)
+        args = ["rollback", str(r["name"])]
+    elif src == "tune":
+        args = ["rollback", uid]
+    elif src == "pattern":
+        args = ["patterns", "rollback", uid]
+    else:
+        args = ["undo", uid]
+    try:
+        rc = subprocess.run([path] + args).returncode
+    except OSError as e:
+        return err("cannot run %s: %s" % (name, e), 8)
+    if rc != 0:
+        return err("%s %s failed (rc %d)" % (name, " ".join(args), rc), 9)
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 6 if not argv else 0
+    c = argv[0]
+    if c == "list":
+        if any(x not in ("--week",) for x in argv[1:]):
+            return err("list [--week]", 6)
+        return cmd_list("--week" in argv[1:])
+    if c in ("show", "undo"):
+        argv = argv[1:] if c == "undo" else argv
+    if c == "show":
+        if len(argv) != 2 or not ID_RE.match(argv[1]):
+            return err("show <id>", 6)
+        return cmd_show(argv[1])
+    if len(argv) != 1 or not ID_RE.match(argv[0]):
+        return err("usage: tf-undo list [--week] | show <id> | <id>", 6)
+    return cmd_undo(argv[0])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

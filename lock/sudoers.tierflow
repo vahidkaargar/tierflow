@@ -1,0 +1,6 @@
+# TierFlow 1.15 real lock. Installed by lock/install-lock.sh to /etc/sudoers.d/tierflow (mode 0440).
+# @OWNER@ is filled in by the installer from SUDO_USER. This file grants nothing new: no NOPASSWD, no new user, no new command rights.
+# It only makes sudo ask for the password every time, so a cached ticket cannot be reused by an agent (for example `sudo -n sh`).
+Cmnd_Alias TF_LOCKCTL = /usr/local/libexec/tierflow/tf-lockctl
+Defaults!TF_LOCKCTL timestamp_timeout=0
+Defaults:@OWNER@ timestamp_timeout=0

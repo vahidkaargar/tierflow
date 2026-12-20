@@ -1,0 +1,651 @@
+#!/usr/bin/env python3
+"""tf-watch-flake: flaky-test learning for tf-watch. When a watched job logs a failed test, this tool re-runs that one
+test 5 times, one after another, in its own detached git worktree at the commit the job started from, and records
+a verdict: real (5/5 fail), flaky (k/5 fail) or passes (0/5). A flaky or passing verdict teaches a learned advice
+pattern ("known flaky"). Stdlib only. No model call, no network.
+
+It is a module for the tf-watch daemon (tick) and a small CLI.
+
+Usage:
+  tf-watch-flake run <qid>             run one queued item (the daemon starts this detached; one at a time)
+  tf-watch-flake mark <finding> right|wrong
+                                       tell the engine a finding was right or wrong (finding = seq number from
+                                       findings.jsonl, or a task id for its latest finding)
+  tf-watch-flake patterns log [id]     show the pattern change log (watch/patterns/CHANGELOG.jsonl)
+  tf-watch-flake patterns rollback <id>
+                                       undo the last change of one pattern
+  tf-watch-flake status                queue and last results
+Daemon seam: tick(core, now_). core = the loaded tf-watch module (FINDINGS path and load_task are used).
+Env: TF_STATE (default ~/.claude/tierflow). Load gate: `tf-budget load --heavy` (rc 0 = LAUNCH).
+Files under $TF_STATE/watch/flake: queue.jsonl, state.json, lock, results.jsonl, wt/<qid> (own worktrees only).
+Rules: learned patterns only tighten (advice, never an action). Weight = clamp(base + 0.1*confirmed - 0.2*false, 0, 2)
+  (base 1 for a shipped pattern, 0.5 for a learned one). A trial pattern with 5 confirmed and 80% precision becomes
+  active; a trial with 3 false is off; an active pattern with weight below 0.5 goes back to trial.
+Exit: 0 ok, 3 nothing found, 6 usage.
+"""
+import contextlib
+import copy
+import fcntl
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+RUNS = 5
+NICE = 10
+TIMEOUT_DEFAULT = 120
+TIMEOUT_MIN = 10
+TIMEOUT_MAX = 600
+START_STALE = 60          # a "starting" item whose run never took the lock is queued again after this many s
+RUNNERS = ("pytest", "node", "vitest", "jest")
+QID_RE = re.compile(r"^[0-9a-f]{12}$")
+SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+FIND_RE = re.compile(r"^(?:\S+: )?(?P<runner>\w+) test failed: (?P<name>.+?) \((?P<loc>[^()]*)\)"
+                     r"(?:, (?P<dur>[0-9.]+)s)?; run it alone")
+LEARNED = "learned-flake.json"
+RUN_PATH = "/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin"
+
+
+def _state():
+    return os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+
+
+def _watch():
+    return os.path.join(_state(), "watch")
+
+
+def _flake():
+    return os.path.join(_watch(), "flake")
+
+
+def _mkflake():
+    os.makedirs(_flake(), mode=0o700, exist_ok=True)
+
+
+_ADV = []
+
+
+def _adv():
+    """tf-watch-advise as a module (read-only use: _locked, load_patterns, _read_json, _write_json)."""
+    if not _ADV:
+        loader = importlib.machinery.SourceFileLoader("tf_watch_advise_flake", os.path.join(HERE, "tf-watch-advise"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        _ADV.append(mod)
+    return _ADV[0]
+
+
+def weight(confirmed, false, base=1.0):
+    return round(max(0.0, min(2.0, base + 0.1 * confirmed - 0.2 * false)), 6)
+
+
+def sig8(name):
+    return hashlib.sha256(str(name).encode("utf-8", "replace")).hexdigest()[:8]
+
+
+def _emit(rec):
+    """tf.flake event through the event library when it is installed. Never raises."""
+    p = os.path.join(HERE, "tf-events")
+    if not os.path.isfile(p):
+        return
+    try:
+        loader = importlib.machinery.SourceFileLoader("tf_events_flake", p)
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        mod.append(rec)
+    except Exception:
+        pass
+
+
+def _git(repo, *args, timeout=60):
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
+    try:
+        r = subprocess.run(["git", "-C", repo] + list(args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=timeout, env=env)
+        return r.returncode, r.stdout.decode("utf-8", "replace").strip()
+    except (OSError, subprocess.SubprocessError):
+        return 127, ""
+
+
+@contextlib.contextmanager
+def _slock():
+    _mkflake()
+    fd = os.open(os.path.join(_flake(), "state.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _load_state():
+    st = _adv()._read_json(os.path.join(_flake(), "state.json"), {})
+    if not isinstance(st.get("items"), dict):
+        st["items"] = {}
+    st.setdefault("off", 0)
+    return st
+
+
+def _save_state(st):
+    _adv()._write_json(os.path.join(_flake(), "state.json"), st)
+
+
+def _set_status(qid, status, now_=None):
+    with _slock():
+        st = _load_state()
+        it = st["items"].setdefault(qid, {})
+        it["status"] = status
+        it["at"] = time.time() if now_ is None else now_
+        _save_state(st)
+
+
+def _qrow(qid):
+    try:
+        with open(os.path.join(_flake(), "queue.jsonl"), encoding="utf-8") as f:
+            for ln in f:
+                try:
+                    r = json.loads(ln)
+                except ValueError:
+                    continue
+                if isinstance(r, dict) and r.get("qid") == qid:
+                    return r
+    except OSError:
+        pass
+    return None
+
+
+def _lock_path():
+    return os.path.join(_flake(), "lock")
+
+
+def _lock_held():
+    """True when a run holds the flake lock. Peek only: the lock is released again at once."""
+    _mkflake()
+    fd = os.open(_lock_path(), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+
+
+# ---- queue ----
+
+def _commit(task, cwd):
+    """The commit the job started from: task head, else the last commit before startedAt."""
+    head = task.get("head")
+    if isinstance(head, str) and SHA_RE.match(head):
+        rc, out = _git(cwd, "rev-parse", "--verify", "--quiet", head + "^{commit}")
+        if rc == 0 and out:
+            return out
+    started = task.get("startedAt")
+    if isinstance(started, bool) or not isinstance(started, (int, float)):
+        return None
+    iso = time.strftime("%Y-%m-%dT%H:%M:%S +0000", time.gmtime(started))
+    rc, out = _git(cwd, "rev-list", "-1", "--before=" + iso, "HEAD")
+    return out if rc == 0 and SHA_RE.match(out) else None
+
+
+def _enqueue(row, task, st, now_):
+    m = FIND_RE.match(str(row.get("line") or ""))
+    if not m or m.group("runner") not in RUNNERS:
+        return
+    cwd = task.get("cwd")
+    if not isinstance(cwd, str) or not os.path.isdir(cwd):
+        return
+    commit = _commit(task, cwd)
+    if not commit:
+        return
+    name = m.group("name")
+    qid = hashlib.sha1(("%s\0%s\0%s" % (cwd, name, commit)).encode("utf-8", "replace")).hexdigest()[:12]
+    if qid in st["items"]:
+        return
+    q = {"qid": qid, "ts": now_, "project": cwd, "test": name, "runner": m.group("runner"),
+         "loc": m.group("loc"), "commit": commit, "sid": row.get("sid"), "tid": row.get("id"), "seq": row.get("seq"),
+         "dur": float(m.group("dur")) if m.group("dur") else None}
+    fd = os.open(os.path.join(_flake(), "queue.jsonl"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.write(fd, (json.dumps(q, separators=(",", ":")) + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+    st["items"][qid] = {"status": "queued", "at": now_}
+
+
+def _ingest(core, now_, st):
+    path = getattr(core, "FINDINGS", None) or os.path.join(_watch(), "findings.jsonl")
+    load_task = getattr(core, "load_task", None)
+    try:
+        size = os.stat(path).st_size
+        if size < st["off"]:
+            st["off"] = 0
+        with open(path, "rb") as f:
+            f.seek(st["off"])
+            data = f.read(1 << 20)
+    except OSError:
+        return
+    end = data.rfind(b"\n") + 1
+    for ln in data[:end].decode("utf-8", "replace").splitlines():
+        try:
+            row = json.loads(ln)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or row.get("pattern") != "test-fail" or load_task is None:
+            continue
+        task = load_task(str(row.get("id") or ""))
+        if isinstance(task, dict):
+            _enqueue(row, task, st, now_)
+    st["off"] += end
+
+
+def _load_ok():
+    try:
+        r = subprocess.run([sys.executable, os.path.join(HERE, "tf-budget"), "load", "--heavy"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=20)
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def tick(core, now_=None):
+    """Daemon seam: queue new test-fail findings; when no run is active and the machine is idle, start one."""
+    now_ = time.time() if now_ is None else float(now_)
+    _mkflake()
+    lost = []
+    with _slock():
+        st = _load_state()
+        _ingest(core, now_, st)
+        held = _lock_held()
+        busy = held
+        for qid, it in st["items"].items():
+            s = it.get("status")
+            if s == "starting" and now_ - it.get("at", 0) > START_STALE:
+                it["status"], it["at"] = "queued", now_
+            elif s == "starting":
+                busy = True
+            elif s == "running" and not held:      # the run died without finishing
+                it["status"], it["at"] = "lost", now_
+                lost.append(qid)
+        pick = None
+        if not busy:
+            pick = next((q for q, it in st["items"].items() if it.get("status") == "queued"), None)
+            if pick is not None and _load_ok():
+                st["items"][pick].update(status="starting", at=now_)
+            else:
+                pick = None
+        _save_state(st)
+    for qid in lost:
+        row = _qrow(qid)
+        if row:
+            _cleanup(row["project"], os.path.join(_flake(), "wt", qid))
+    if pick:
+        subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "run", pick], cwd=_flake(),
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True, close_fds=True)
+
+
+# ---- run ----
+
+def _cleanup(repo, wt):
+    """Remove one worktree of ours. Refuses any path outside $TF_STATE/watch/flake/wt."""
+    base = os.path.realpath(os.path.join(_flake(), "wt"))
+    real = os.path.realpath(wt)
+    if not real.startswith(base + os.sep):
+        return
+    if os.path.isdir(repo):
+        _git(repo, "worktree", "remove", "--force", wt)
+        _git(repo, "worktree", "prune")
+    if os.path.lexists(wt):
+        shutil.rmtree(wt, ignore_errors=True)
+
+
+def _esc(name):
+    return re.sub(r"[.*+?^${}()|\[\]\\/]", lambda m: "\\" + m.group(0), name)
+
+
+def _which(prog, path):
+    return shutil.which(prog, path=path) or shutil.which(prog)
+
+
+def _build(row, rundir):
+    """argv of the one-test command, or None for a runner we only advise on."""
+    runner, name = row["runner"], row["test"]
+    f = re.sub(r":\d+(?::\d+)?$", "", str(row.get("loc") or ""))
+    if not f or f == "?" or os.path.isabs(f) or ".." in f.split("/") or not os.path.isfile(os.path.join(rundir, f)):
+        f = None
+    if runner == "pytest":
+        py = sys.executable
+        if f and f.endswith(".py"):
+            return [py, "-m", "pytest", "-x", "-q", "%s::%s" % (f, name)]
+        return [py, "-m", "pytest", "-x", "-q", "-k", name]
+    if runner == "node":
+        node = _which("node", RUN_PATH)
+        return [node, "--test", "--test-name-pattern=" + _esc(name)] + ([f] if f else []) if node else None
+    if runner in ("vitest", "jest"):
+        npx = _which("npx", RUN_PATH)
+        if not npx:
+            return None
+        pre = [npx, "vitest", "run"] if runner == "vitest" else [npx, "jest"]
+        return pre + ["-t", _esc(name)] + ([f] if f else [])
+    return None
+
+
+def _one(cmd, rundir, env, timeout, out_path):
+    """(rc, output) of one run. A timeout is rc 124 and counts as a failure."""
+    with open(out_path, "wb") as fh:
+        p = subprocess.Popen(cmd, cwd=rundir, env=env, stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT,
+                             start_new_session=True, preexec_fn=lambda: os.nice(NICE))
+        try:
+            rc = p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+            rc = 124
+    try:
+        with open(out_path, "rb") as fh:
+            out = fh.read(2 << 20).decode("utf-8", "replace")
+    except OSError:
+        out = ""
+    return rc, out
+
+
+def _append(path, rec):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.write(fd, (json.dumps(rec, separators=(",", ":")) + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+def _do_run(row):
+    repo, qid = row["project"], row["qid"]
+    wt = os.path.join(_flake(), "wt", qid)
+    out_path = os.path.join(_flake(), "out-%s.log" % qid)
+    verdict, fails, valid = "error", 0, 0
+    try:
+        os.makedirs(os.path.dirname(wt), mode=0o700, exist_ok=True)
+        rc, _ = _git(repo, "worktree", "add", "--detach", wt, row["commit"])
+        if rc == 0:
+            rc2, top = _git(repo, "rev-parse", "--show-toplevel")
+            rel = os.path.relpath(os.path.realpath(repo), os.path.realpath(top)) if rc2 == 0 and top else "."
+            rundir = os.path.normpath(os.path.join(wt, rel))
+            cmd = _build(row, rundir)
+            if cmd:
+                home = os.environ.get("HOME") or _flake()
+                env = {"PATH": RUN_PATH, "HOME": home, "CI": "1"}
+                dur = row.get("dur")
+                timeout = TIMEOUT_DEFAULT if not dur else min(TIMEOUT_MAX, max(TIMEOUT_MIN, 2 * dur))
+                for _ in range(RUNS):
+                    rc, out = _one(cmd, rundir, env, timeout, out_path)
+                    if row["runner"] == "pytest" and rc in (4, 5):
+                        continue                      # test not found: no information
+                    if row["runner"] != "pytest" and rc == 0 and row["test"] not in out:
+                        continue                      # pattern matched nothing: no information
+                    valid += 1
+                    fails += 1 if rc != 0 else 0
+                if valid == 0:
+                    verdict = "unknown"
+                elif fails == valid:
+                    verdict = "real"
+                elif fails == 0:
+                    verdict = "passes"
+                else:
+                    verdict = "flaky"
+    finally:
+        _cleanup(repo, wt)
+        with contextlib.suppress(OSError):
+            os.unlink(out_path)
+    now_ = time.time()
+    res = {"ts": now_, "qid": qid, "project": repo, "test": row["test"], "runner": row["runner"],
+           "commit": row["commit"], "verdict": verdict, "fails": fails, "runs": valid, "k": "%d/%d" % (fails, valid)}
+    _append(os.path.join(_flake(), "results.jsonl"), res)
+    _emit({"event": "tf.flake", "ts": now_, "session_id": row.get("sid"), "project": os.path.basename(repo),
+           "verdict": verdict, "retry_count": valid, "failed": fails > 0,
+           "status": "ok" if verdict != "error" else "error"})
+    if verdict in ("flaky", "passes"):
+        _learn(row["test"], fails, valid, right=True)
+    elif verdict == "real":
+        _learn(row["test"], fails, valid, right=False)
+    return 0 if verdict != "error" else 1
+
+
+def cmd_run(qid):
+    if not QID_RE.match(qid or ""):
+        return 6
+    row = _qrow(qid)
+    if row is None:
+        return 3
+    _mkflake()
+    fd = os.open(_lock_path(), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            _set_status(qid, "queued")
+            return 3
+        _set_status(qid, "running")
+        rc = 1
+        try:
+            rc = _do_run(row)
+        finally:
+            _set_status(qid, "done" if rc == 0 else "failed")
+        return rc
+    finally:
+        os.close(fd)
+
+
+# ---- learning ----
+
+def _apply(pid, bump=None, create=None):
+    """Update stats, weight and mode of one pattern under the shared advise lock. Returns the override entry, or None
+    when the lock was not got or the pattern is unknown."""
+    adv = _adv()
+    with adv._locked() as got:
+        if not got:
+            return None
+        pats = adv.load_patterns()
+        pdir = os.path.join(adv._watch(), "patterns")
+        lf = os.path.join(pdir, LEARNED)
+        entries = adv._read_json(lf, [])
+        ent = next((e for e in entries if isinstance(e, dict) and e.get("id") == pid), None)
+        before = copy.deepcopy(ent)
+        shipped = bool(pats.get(pid, {}).get("_shipped"))
+        if ent is None:
+            if create:
+                ent = dict(create)
+            elif shipped:
+                ent = {"id": pid}
+            else:
+                return None
+            entries.append(ent)
+        elif create and create.get("advice"):
+            ent["advice"] = create["advice"]
+        sp = os.path.join(adv._watch(), "pattern-stats.json")
+        stats = adv._read_json(sp, {})
+        s = stats.setdefault(pid, {})
+        for k in ("hits", "confirmed", "false", "acted"):
+            s.setdefault(k, 0)
+        if bump in ("confirmed", "false"):
+            s[bump] += 1
+        c, f = s["confirmed"], s["false"]
+        ent["weight"] = weight(c, f, 1.0 if shipped else 0.5)
+        mode = ent.get("mode") or pats.get(pid, {}).get("mode") or "active"
+        new = mode
+        prec = c / float(c + f) if c + f else 0.0
+        if mode == "trial" and f >= 3:
+            new = "off"
+        elif mode == "trial" and c >= 5 and prec >= 0.8:
+            new = "active"
+        elif mode == "active" and ent["weight"] < 0.5:
+            new = "trial"
+        if new != mode or not shipped or "mode" in ent:
+            ent["mode"] = new
+        adv._write_json(sp, stats)
+        if ent != before:
+            adv._write_json(lf, entries)
+            op = "create" if before is None else ("mark-" + bump if bump else "update")
+            _append(os.path.join(pdir, "CHANGELOG.jsonl"),
+                    {"ts": time.time(), "id": pid, "op": op, "before": before, "after": ent})
+        return ent
+
+
+def _learn(name, fails, runs, right):
+    pid = "flaky-" + sig8(name)
+    if right:
+        create = {"id": pid, "kind": "log", "match": _esc(name)[:290],
+                  "advice": "known flaky (%d/%d): re-run it alone before fixing" % (fails, RUNS),
+                  "mode": "trial", "weight": 0.5}
+        known = pid in _adv().load_patterns()
+        _apply(pid, bump="confirmed" if known else None, create=create)
+    elif pid in _adv().load_patterns():
+        _apply(pid, bump="false")
+
+
+def _find_finding(ident):
+    best = None
+    try:
+        with open(os.path.join(_watch(), "findings.jsonl"), encoding="utf-8") as f:
+            for ln in f:
+                try:
+                    r = json.loads(ln)
+                except ValueError:
+                    continue
+                if not isinstance(r, dict):
+                    continue
+                if ident.isdigit():
+                    if r.get("seq") == int(ident):
+                        return r
+                elif r.get("id") == ident:
+                    best = r
+    except OSError:
+        pass
+    return best
+
+
+def cmd_mark(ident, verdict):
+    if verdict not in ("right", "wrong") or not ident:
+        return 6
+    row = _find_finding(ident)
+    if row is None or not isinstance(row.get("pattern"), str):
+        print("no such finding: %s" % ident)
+        return 3
+    ent = _apply(row["pattern"], bump="confirmed" if verdict == "right" else "false")
+    if ent is None:
+        print("pattern %s is unknown or busy" % row["pattern"])
+        return 3
+    print("%s marked %s: weight %s, mode %s" % (row["pattern"], verdict, ent.get("weight"), ent.get("mode")))
+    return 0
+
+
+def _changelog():
+    rows = []
+    try:
+        with open(os.path.join(_watch(), "patterns", "CHANGELOG.jsonl"), encoding="utf-8") as f:
+            for ln in f:
+                try:
+                    r = json.loads(ln)
+                except ValueError:
+                    continue
+                if isinstance(r, dict):
+                    rows.append(r)
+    except OSError:
+        pass
+    return rows
+
+
+def cmd_patterns(args):
+    if args and args[0] == "log":
+        rows = [r for r in _changelog() if len(args) < 2 or r.get("id") == args[1]]
+        for r in rows:
+            a = r.get("after") or {}
+            print("%s %s %s mode=%s weight=%s" % (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r.get("ts", 0))),
+                                                 r.get("id"), r.get("op"), a.get("mode"), a.get("weight")))
+        return 0 if rows else 3
+    if len(args) == 2 and args[0] == "rollback":
+        pid = args[1]
+        stack = []
+        for r in _changelog():
+            if r.get("id") != pid:
+                continue
+            if r.get("op") == "rollback":
+                if stack:
+                    stack.pop()
+            else:
+                stack.append(r)
+        if not stack:
+            print("nothing to roll back for %s" % pid)
+            return 3
+        target = stack[-1]
+        adv = _adv()
+        with adv._locked() as got:
+            if not got:
+                print("busy, try again")
+                return 3
+            pdir = os.path.join(adv._watch(), "patterns")
+            lf = os.path.join(pdir, LEARNED)
+            entries = [e for e in adv._read_json(lf, []) if not (isinstance(e, dict) and e.get("id") == pid)]
+            cur = next((e for e in adv._read_json(lf, []) if isinstance(e, dict) and e.get("id") == pid), None)
+            if target.get("before") is not None:
+                entries.append(target["before"])
+            adv._write_json(lf, entries)
+            _append(os.path.join(pdir, "CHANGELOG.jsonl"),
+                    {"ts": time.time(), "id": pid, "op": "rollback", "before": cur, "after": target.get("before")})
+        print("rolled back %s to %s" % (pid, (target.get("before") or {}).get("mode", "removed")))
+        return 0
+    return 6
+
+
+def cmd_status():
+    with _slock():
+        st = _load_state()
+    counts = {}
+    for it in st["items"].values():
+        counts[it.get("status", "?")] = counts.get(it.get("status", "?"), 0) + 1
+    print("queue: " + (", ".join("%s %d" % kv for kv in sorted(counts.items())) or "empty"))
+    try:
+        with open(os.path.join(_flake(), "results.jsonl"), encoding="utf-8") as f:
+            last = f.read().splitlines()[-5:]
+    except OSError:
+        last = []
+    for ln in last:
+        try:
+            r = json.loads(ln)
+            print("%s %s %s" % (r.get("verdict"), r.get("k"), r.get("test")))
+        except ValueError:
+            continue
+    return 0
+
+
+def main(argv):
+    if not argv:
+        print(__doc__)
+        return 6
+    c, rest = argv[0], argv[1:]
+    if c == "run" and len(rest) == 1:
+        return cmd_run(rest[0])
+    if c == "mark" and len(rest) == 2:
+        return cmd_mark(rest[0], rest[1])
+    if c == "patterns":
+        return cmd_patterns(rest)
+    if c == "status" and not rest:
+        return cmd_status()
+    print(__doc__)
+    return 6
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

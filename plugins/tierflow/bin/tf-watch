@@ -1,0 +1,2943 @@
+#!/usr/bin/env python3
+"""tf-watch: one place that tracks background tasks (commands, external processes, harness tasks). Stdlib only.
+
+This file is the core: store, proc layer, pure rules R1-R7, source scanners (harness, registry.json), and the
+run / register / done / status commands. The daemon loop, kill, heartbeat, notice rotation, wait and check are
+built on top of the functions here (scan_once, evaluate, track, append_notice, ...).
+
+Usage:
+  tf-watch run [--id X] [--sid S] [--safe-kill] [--deadline SEC] [--silence SEC] -- cmd...
+                                    run cmd as a child in its own session; tee output to logs/<id>.log; on exit write
+                                    the exit record and one notice; exit with the child's code (128+N for signal N)
+  tf-watch register --pid P [--log F] [--id X] [--sid S] [--deadline SEC] [--silence SEC] [--safe-kill]
+                                    track a process that already runs; records its start time (pidStart)
+  tf-watch done <id> --rc N         close a task by hand (state done for rc 0, else failed); one notice
+  tf-watch status [--json] [--sid S] [id]
+                                    one compact line per task (stored tasks, registry.json, harness tasks);
+                                    with an id: the full record as JSON
+  tf-watch status --orphans [--json]
+                                    left-over Claude Code processes (reparented or session gone, > 2 h old); never stops them
+  tf-watch daemon                   the always-on service loop (run by tf-watch-svc; one per machine, daemon.lock)
+  tf-watch wait <id> [--max S]      block (default 120, max 540) until the task ends: rc 0 done, 10 failed,
+                                    11 stuck/lost/killed, 12 cap reached, 6 usage/unknown; never kills
+  tf-watch check                    health gate: rc 0 ok, 3 not installed, 4 broken (one line per problem), 6 usage
+  tf-watch reap <pid>... [--yes]    stop listed orphans / stuck watchers / job leftovers (prints without --yes)
+  tf-watch advise [--sid S] [--json]   forwarded to tf-watch-advise
+
+Env: TF_STATE (default ~/.claude/tierflow); store is $TF_STATE/watch/. CLAUDE_SESSION_ID / TF_SESSION /
+  CLAUDE_CODE_SESSION_ID give the default --sid. Test-only (need TF_TEST=1): TF_WATCH_PROC (fake process table,
+  JSON file {"<pid>": {alive, zombie, start, cpu}}), TF_WATCH_NOW (fake clock, seconds),
+  TF_WATCH_HARNESS_ROOT (tmp dir that holds claude-<uid>/), TF_WATCH_SESSIONS_DIR (live-session files; without it
+  tests do not look at sessions), TF_WATCH_HOST (host name for the registry filter), TF_WATCH_BIN_DIR, TF_WATCH_MONO, TF_WATCH_LOOP_SEC,
+  TF_WATCH_REAP_SCOPE (only that session id is ever reaped), TF_WATCH_TUNE_RUN, TF_WATCH_CHECK_UNIT, TF_WATCH_HOOKS_JSON.
+Exit: 0 ok, 6 usage or unknown id or refused, 127/126 command not found/not executable (run); run returns the
+  child's code.
+"""
+import argparse
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import secrets
+import select
+import signal
+import socket
+import stat as _stat
+import subprocess
+import sys
+import threading
+import time
+
+STATE = os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+WATCH = os.path.join(STATE, "watch")
+TASKS = os.path.join(WATCH, "tasks")
+LOGS = os.path.join(WATCH, "logs")
+NOTICES = os.path.join(WATCH, "notices.jsonl")
+NOTICES_LOCK = os.path.join(WATCH, "notices.lock")
+REGISTRY = os.path.join(WATCH, "registry.json")
+
+ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+TERMINAL = ("done", "failed", "killed", "lost", "gone")
+DEFAULT_SILENCE = 600          # R5 default seconds
+HARNESS_AGENT_SILENCE = 900    # R7 agent
+HARNESS_BASH_SILENCE = 1800    # R7 bash/monitor
+TAIL = 4096                    # harness files: read only the last 4 KB
+HARNESS_KEEP = 86400           # drop finished harness tasks after 24 h
+
+
+def die(msg, rc=6):
+    print("tf-watch: " + msg, file=sys.stderr)
+    sys.exit(rc)
+
+
+def _test():
+    return os.environ.get("TF_TEST") == "1"
+
+
+def now():
+    if _test() and os.environ.get("TF_WATCH_NOW"):  # test-only seam
+        try:
+            return float(os.environ["TF_WATCH_NOW"])
+        except ValueError:
+            pass
+    return time.time()
+
+
+# ---- store ----
+
+def _mkdir(p):
+    os.makedirs(p, mode=0o700, exist_ok=True)
+
+
+def write_json_atomic(path, obj, mode=0o600):
+    _mkdir(os.path.dirname(path))
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def task_path(tid):
+    return os.path.join(TASKS, tid + ".json")
+
+
+def valid_id(tid):
+    return isinstance(tid, str) and bool(ID_RE.match(tid))
+
+
+def make_task(**kw):
+    t = {"id": None, "source": "run", "sid": None, "cmd0": "", "pid": None, "pgid": None, "pidStart": None,
+         "safeKill": False, "deadline": None, "expectSilence": None, "startedAt": None, "lastOutput": None,
+         "log": None, "state": "running", "stateAt": None, "exit": None, "killed": None, "cpuT": None,
+         "note": "", "cwd": None, "head": None, "cpuFlat": 0, "deadSince": None, "deadScans": 0, "zombieSince": None}
+    t.update(kw)
+    return t
+
+
+def save_task(t):
+    if not valid_id(t.get("id")):
+        raise ValueError("bad task id")
+    write_json_atomic(task_path(t["id"]), t)
+
+
+def load_task(tid):
+    if not valid_id(tid):
+        return None
+    try:
+        with open(task_path(tid), encoding="utf-8") as f:
+            t = json.load(f)
+        return t if isinstance(t, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def update_task(tid, **fields):
+    t = load_task(tid)
+    if t is None:
+        return None
+    t.update(fields)
+    save_task(t)
+    return t
+
+
+def list_tasks():
+    out = []
+    try:
+        names = os.listdir(TASKS)
+    except OSError:
+        return out
+    for nm in names:
+        if not nm.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(TASKS, nm), encoding="utf-8") as f:
+                t = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if isinstance(t, dict) and t.get("id"):
+            out.append(t)
+    out.sort(key=lambda t: (t.get("startedAt") or 0, t["id"]))
+    return out
+
+
+def new_id():
+    for _ in range(20):
+        tid = "w" + secrets.token_hex(3)
+        if not os.path.exists(task_path(tid)):
+            return tid
+    die("cannot generate a free id")
+
+
+def default_sid():
+    for k in ("CLAUDE_SESSION_ID", "TF_SESSION", "CLAUDE_CODE_SESSION_ID"):
+        if os.environ.get(k):
+            return os.environ[k]
+    return None
+
+
+# ---- notices ----
+
+def lock_retry(path, timeout=5.0):
+    """Open + flock path exclusively, retrying until timeout. Returns the fd, or None."""
+    _mkdir(os.path.dirname(path))
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    end = time.monotonic() + timeout
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            if time.monotonic() >= end:
+                os.close(fd)
+                return None
+            time.sleep(0.02)
+
+
+def _last_seq(path):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - TAIL))
+            data = f.read()
+    except OSError:
+        return 0
+    for line in reversed(data.decode("utf-8", "replace").splitlines()):
+        try:
+            return int(json.loads(line).get("seq", 0))
+        except (ValueError, AttributeError, TypeError):
+            continue
+    return 0
+
+
+def append_notice(tid, sid, state, rc, reason, ts=None):
+    """Append one notice line under notices.lock. Returns the seq, or None if the lock timed out."""
+    fd = lock_retry(NOTICES_LOCK)
+    if fd is None:
+        print("tf-watch: notices lock busy, notice skipped", file=sys.stderr)
+        return None
+    try:
+        seq = _last_seq(NOTICES) + 1
+        line = json.dumps({"seq": seq, "ts": ts if ts is not None else now(), "id": tid, "sid": sid,
+                           "state": state, "rc": rc, "reason": reason}, separators=(",", ":")) + "\n"
+        nfd = os.open(NOTICES, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(nfd, line.encode("utf-8"))
+        finally:
+            os.close(nfd)
+        return seq
+    finally:
+        os.close(fd)  # closing releases the flock
+
+
+# ---- proc layer ----
+
+def _fake_table():
+    p = os.environ.get("TF_WATCH_PROC")
+    if _test() and p:  # test-only seam
+        try:
+            with open(p, encoding="utf-8") as f:
+                d = json.load(f)
+            return d if isinstance(d, dict) else {}
+        except (OSError, ValueError):
+            return {}
+    return None
+
+
+_LINUX = os.path.isdir("/proc/self")
+
+
+def _linux_stat(pid):
+    """Fields after the comm, 0-based from field 3 (state): [0]=state [2]=pgrp [11]=utime [12]=stime [19]=starttime."""
+    try:
+        with open("/proc/%d/stat" % pid, encoding="utf-8", errors="replace") as f:
+            s = f.read()
+        return s[s.rindex(")") + 2:].split()
+    except (OSError, ValueError):
+        return None
+
+
+def _ps(args):
+    try:
+        env = dict(os.environ, LC_ALL="C")
+        r = subprocess.run(["ps"] + args, capture_output=True, text=True, timeout=5, env=env)
+        return r.stdout if r.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def read_start(pid):
+    """Process start marker: Linux /proc/<pid>/stat field 22; macOS `ps -o lstart=`. None if unknown."""
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    if _LINUX:
+        f = _linux_stat(pid)
+        return f[19] if f and len(f) > 19 else None
+    out = _ps(["-o", "lstart=", "-p", str(pid)]).strip()
+    return out or None
+
+
+def _cpu_secs(text):
+    """ps time [[dd-]hh:]mm:ss[.cc] -> seconds"""
+    try:
+        days = 0
+        if "-" in text:
+            d, text = text.split("-", 1)
+            days = int(d)
+        parts = [float(x) for x in text.split(":")]
+        sec = 0.0
+        for p in parts:
+            sec = sec * 60 + p
+        return days * 86400 + sec
+    except ValueError:
+        return 0.0
+
+
+def pgroup_cpu(pgid):
+    """Total CPU seconds of all processes in the process group. None if unknown."""
+    if not isinstance(pgid, int) or pgid <= 1:
+        return None
+    if _LINUX:
+        try:
+            clk = float(os.sysconf("SC_CLK_TCK"))
+            total, seen = 0.0, False
+            for nm in os.listdir("/proc"):
+                if nm.isdigit():
+                    f = _linux_stat(int(nm))
+                    if f and len(f) > 12 and f[2] == str(pgid):
+                        total += (int(f[11]) + int(f[12])) / clk
+                        seen = True
+            return total if seen else None
+        except (OSError, ValueError):
+            return None
+    total, seen = 0.0, False
+    for line in _ps(["-A", "-o", "pgid=,time="]).splitlines():
+        p = line.split()
+        if len(p) == 2 and p[0] == str(pgid):
+            total += _cpu_secs(p[1])
+            seen = True
+    return total if seen else None
+
+
+def proc_info(task):
+    """{alive, zombie, start, cpu} for the task's pid. No side effects."""
+    pid = task.get("pid")
+    dead = {"alive": False, "zombie": False, "start": None, "cpu": None}
+    if not isinstance(pid, int) or pid <= 0:
+        return dead
+    tbl = _fake_table()
+    if tbl is not None:
+        e = tbl.get(str(pid))
+        if not isinstance(e, dict):
+            return dead
+        return {"alive": bool(e.get("alive", True)), "zombie": bool(e.get("zombie", False)),
+                "start": e.get("start"), "cpu": e.get("cpu")}
+    if _LINUX:
+        f = _linux_stat(pid)
+        if not f or f[0] == "X":
+            return dead
+        info = {"alive": True, "zombie": f[0] == "Z", "start": f[19] if len(f) > 19 else None, "cpu": None}
+    else:
+        out = _ps(["-o", "stat=,lstart=", "-p", str(pid)]).strip()
+        if not out:
+            return dead
+        stat, _, start = out.partition(" ")
+        info = {"alive": True, "zombie": stat.startswith("Z"), "start": start.strip() or None, "cpu": None}
+    if not info["zombie"]:
+        info["cpu"] = pgroup_cpu(task.get("pgid"))
+    return info
+
+
+def pid_matches(task, proc):
+    """True if proc is alive and (when both start markers are known) is the same process we recorded."""
+    if not proc or not proc.get("alive"):
+        return False
+    want, got = task.get("pidStart"), proc.get("start")
+    if want is not None and got is not None and str(want) != str(got):
+        return False
+    return True
+
+
+def pid_exists(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    tbl = _fake_table()
+    if tbl is not None:
+        e = tbl.get(str(pid))
+        return isinstance(e, dict) and bool(e.get("alive", True))
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _darwin_env(pid):
+    """macOS: environment entries (bytes) of a same-user process via sysctl KERN_PROCARGS2 (stdlib ctypes, no root).
+    None when unreadable. macOS hides the environment of Apple platform binaries (sleep, sh ...); `ps -E` shows none."""
+    try:
+        import ctypes
+        import ctypes.util
+        libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+        mib = (ctypes.c_int * 3)(1, 49, int(pid))  # CTL_KERN, KERN_PROCARGS2
+        size = ctypes.c_size_t(0)
+        if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value < 8:
+            return None
+        buf = ctypes.create_string_buffer(size.value)
+        if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+            return None
+        raw = buf.raw[:size.value]
+        argc = int.from_bytes(raw[:4], "little")
+        parts = raw[4:].split(b"\0")
+        i = 0
+        while i < len(parts) and parts[i] == b"":  # exec path, then NUL padding
+            i += 1
+        i += 1
+        while i < len(parts) and parts[i] == b"":
+            i += 1
+        i += argc
+        env = []
+        for item in parts[i:]:
+            if not item:
+                break
+            env.append(item)
+        return env
+    except Exception:
+        return None
+
+
+def proc_env(pid):
+    """{"claudecode": bool, "sid": str|None} from the process environment, or None when unreadable.
+    Linux: /proc/<pid>/environ. macOS: best effort via `ps -E`."""
+    tbl = _fake_table()
+    if tbl is not None:
+        e = tbl.get(str(pid))
+        if not isinstance(e, dict):
+            return None
+        return {"claudecode": bool(e.get("claudecode")), "sid": e.get("sid")}
+    if _LINUX:
+        try:
+            with open("/proc/%d/environ" % pid, "rb") as f:
+                data = f.read()
+        except OSError:
+            return None
+        out = {"claudecode": False, "sid": None}
+        for item in data.split(b"\0"):
+            if item.startswith(b"CLAUDECODE="):
+                out["claudecode"] = item[len(b"CLAUDECODE="):] == b"1"
+            elif item.startswith(b"CLAUDE_CODE_SESSION_ID="):
+                out["sid"] = item[len(b"CLAUDE_CODE_SESSION_ID="):].decode("utf-8", "replace") or None
+        return out
+    items = _darwin_env(pid)
+    if items is None:  # env not readable (Apple platform binaries hide it): callers must treat the process as unknown
+        return None
+    out = {"claudecode": False, "sid": None}
+    for item in items:
+        if item.startswith(b"CLAUDECODE="):
+            out["claudecode"] = item[len(b"CLAUDECODE="):] == b"1"
+        elif item.startswith(b"CLAUDE_CODE_SESSION_ID="):
+            out["sid"] = item[len(b"CLAUDE_CODE_SESSION_ID="):].decode("utf-8", "replace") or None
+    return out
+
+
+def _boot_time():
+    try:
+        with open("/proc/stat", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("btime "):
+                    return float(line.split()[1])
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def list_procs(now_=None):
+    """Processes that carry CLAUDECODE=1: [{pid, ppid, parent, sid, start, start_ts, args, cwd, cpu}]."""
+    if now_ is None:
+        now_ = now()
+    out = []
+    tbl = _fake_table()
+    if tbl is not None:
+        for k, e in tbl.items():
+            if isinstance(e, dict) and e.get("claudecode") and e.get("alive", True) and str(k).isdigit():
+                out.append({"pid": int(k), "ppid": e.get("ppid"), "parent": e.get("parent"), "sid": e.get("sid"),
+                            "start": e.get("start"), "start_ts": e.get("started") or 0, "args": e.get("args") or "",
+                            "cwd": e.get("cwd"), "cpu": e.get("cpu")})
+        return out
+    me = os.getpid()
+    if _LINUX:
+        btime, clk = _boot_time(), float(os.sysconf("SC_CLK_TCK"))
+        try:
+            names = os.listdir("/proc")
+        except OSError:
+            return out
+        for nm in names:
+            if not nm.isdigit() or int(nm) == me:
+                continue
+            pid = int(nm)
+            f = _linux_stat(pid)
+            if not f or len(f) < 20 or f[0] in ("Z", "X"):
+                continue
+            env = proc_env(pid)
+            if not env or not env["claudecode"]:
+                continue
+            try:
+                with open("/proc/%d/cmdline" % pid, "rb") as fh:
+                    args = fh.read().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+            except OSError:
+                args = ""
+            try:
+                cwd = os.readlink("/proc/%d/cwd" % pid)
+            except OSError:
+                cwd = None
+            parent = None
+            try:
+                with open("/proc/%s/comm" % f[1], encoding="utf-8", errors="replace") as fh:
+                    parent = fh.read().strip()
+            except OSError:
+                pass
+            out.append({"pid": pid, "ppid": int(f[1]), "parent": parent, "sid": env["sid"], "start": f[19],
+                        "start_ts": (btime + int(f[19]) / clk) if btime else 0, "args": args, "cwd": cwd,
+                        "cpu": (int(f[11]) + int(f[12])) / clk})
+        return out
+    # macOS best effort: one ps call for the columns, then the environment per process via sysctl (_darwin_env)
+    names, rows = {}, []
+    for line in _ps(["-A", "-ww", "-o", "pid=,ppid=,etime=,time=,command="]).splitlines():
+        p = line.split(None, 4)
+        if len(p) < 5 or not p[0].isdigit() or not p[1].isdigit():
+            continue
+        names[int(p[0])] = os.path.basename(p[4].split()[0])
+        rows.append(p)
+    for p in rows:
+        pid = int(p[0])
+        if pid == me:
+            continue
+        env = proc_env(pid)
+        if not env or not env["claudecode"]:
+            continue
+        out.append({"pid": pid, "ppid": int(p[1]), "parent": names.get(int(p[1])), "sid": env["sid"],
+                    "start": None, "start_ts": now_ - _cpu_secs(p[2]), "args": p[4], "cwd": None,
+                    "cpu": _cpu_secs(p[3])})
+    return out
+
+
+def claude_sessions_dir(env=None):
+    """Claude Code keeps one file per live session in <config dir>/sessions; the config dir is CLAUDE_CONFIG_DIR."""
+    env = os.environ if env is None else env
+    base = env.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    return os.path.join(base, "sessions")
+
+
+def sessions_dir():
+    if _test():  # test-only seam: without it tests never read the real sessions
+        return os.environ.get("TF_WATCH_SESSIONS_DIR") or None
+    return claude_sessions_dir()
+
+
+def live_sessions():
+    """(set of session ids whose Claude Code process is alive, readable). A session is alive iff its pid exists.
+    readable is False when the directory or ANY session file cannot be understood: then nobody may conclude that a
+    session is gone."""
+    d = sessions_dir()
+    if not d or not os.path.isdir(d):
+        return set(), False
+    live = set()
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return set(), False
+    ok = True
+    for nm in names:
+        if not nm.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(d, nm), encoding="utf-8") as f:
+                rec = json.load(f)
+        except (OSError, ValueError):
+            ok = False
+            continue
+        if not isinstance(rec, dict):
+            ok = False
+            continue
+        pid = rec.get("pid")
+        if pid is None and nm[:-5].isdigit():
+            pid = int(nm[:-5])
+        sid = rec.get("sessionId")
+        if not isinstance(pid, int) or isinstance(pid, bool) or not isinstance(sid, str) or not sid:
+            ok = False
+            continue
+        if pid_exists(pid):
+            live.add(sid)
+    return live, ok
+
+
+def build_ctx(tasks, now_=None):
+    """Facts the session rules R9/R10 need, gathered once per scan."""
+    live, ok = live_sessions()
+    need = ok and any(t.get("source") == "harness" and t.get("kind") == "bash" and not t.get("exit") for t in tasks)
+    return {"live_sids": live, "sessions_ok": ok, "procs": list_procs(now_) if need else []}
+
+
+def _ppid_table():
+    """{pid: (ppid, lowercase name)} for every process (not only CLAUDECODE=1 ones); {} when unknown."""
+    out = {}
+    tbl = _fake_table()
+    if tbl is not None:
+        for k, e in tbl.items():
+            if isinstance(e, dict) and str(k).isdigit() and isinstance(e.get("ppid"), int):
+                nm = e.get("name") or os.path.basename((e.get("args") or "").split(" ")[0])
+                out[int(k)] = (e["ppid"], str(nm).lower())
+        return out
+    if _LINUX:
+        try:
+            names = os.listdir("/proc")
+        except OSError:
+            return out
+        for nm in names:
+            f = _linux_stat(int(nm)) if nm.isdigit() else None
+            if not f or len(f) < 20:
+                continue
+            try:
+                with open("/proc/%s/comm" % nm, encoding="utf-8", errors="replace") as fh:
+                    comm = fh.read().strip()
+            except OSError:
+                comm = ""
+            out[int(nm)] = (int(f[1]), comm.lower())
+        return out
+    for line in _ps(["-A", "-ww", "-o", "pid=,ppid=,comm="]).splitlines():
+        r = line.split(None, 2)
+        if len(r) == 3 and r[0].isdigit() and r[1].isdigit():
+            out[int(r[0])] = (int(r[1]), os.path.basename(r[2]).lower())
+    return out
+
+
+def _session_pids():
+    """Pids named by the live Claude Code session files (best effort, never raises)."""
+    d = sessions_dir()
+    out = set()
+    try:
+        for nm in os.listdir(d) if d and os.path.isdir(d) else []:
+            if not nm.endswith(".json"):
+                continue
+            try:
+                with open(os.path.join(d, nm), encoding="utf-8") as f:
+                    pid = json.load(f).get("pid")
+            except (OSError, ValueError, AttributeError):
+                pid = None
+            if pid is None and nm[:-5].isdigit():
+                pid = int(nm[:-5])
+            if isinstance(pid, int) and not isinstance(pid, bool) and pid > 1 and pid_exists(pid):
+                out.add(pid)
+    except OSError:
+        pass
+    return out
+
+
+def make_under_claude():
+    """Callable p -> True when a live Claude Code session process is among p's first 6 ancestors (stop at pid 1).
+    The process table is read once, on first use."""
+    cache = {}
+
+    def under(p):
+        if "t" not in cache:
+            cache["t"], cache["live"] = _ppid_table(), _session_pids()
+        cur = p.get("ppid")
+        for _ in range(6):
+            if not isinstance(cur, int) or cur <= 1:
+                return False
+            if cur in cache["live"]:
+                return True
+            ent = cache["t"].get(cur)
+            if ent is None:
+                return False
+            if "claude" in ent[1]:
+                return True
+            cur = ent[0]
+        return False
+    return under
+
+
+def orphan_reason(p, live, sessions_ok, now_, under_claude=None):
+    """R11 (pure, static part): why this CLAUDECODE=1 process looks left over, or None. under_claude(p) is true when
+    a live Claude Code session process is an ancestor: such a process is never an orphan, whatever its name or sid."""
+    if now_ - (p.get("start_ts") or now_) <= 7200:
+        return None
+    if "claude" in (p.get("parent") or "").lower():  # still parented by a Claude Code process: never an orphan
+        return None
+    if under_claude is not None and under_claude(p):
+        return None
+    if sessions_ok and p.get("sid") and p["sid"] not in live:
+        return "session gone"
+    reparented = p.get("ppid") == 1 or p.get("parent") in ("systemd", "launchd", "init")
+    if reparented and "mcp" not in (p.get("args") or "").lower():
+        return "reparented"
+    return None
+
+
+def orphan_scan(now_=None, procs=None, save=True):
+    """One look at left-over processes. Tracks CPU between scans in watch/orphans.json (idle = scans with ~zero
+    CPU change). Returns [{pid, age, cmd0, sid, sid8, cwd, reason, idle, orphan}]; orphan = idle >= 3. Never signals."""
+    if now_ is None:
+        now_ = now()
+    live, ok = live_sessions()
+    if procs is None:
+        procs = list_procs(now_)
+    path = os.path.join(WATCH, "orphans.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            prev = json.load(f)
+        if not isinstance(prev, dict):
+            prev = {}
+    except (OSError, ValueError):
+        prev = {}
+    cur, out = {}, []
+    under = make_under_claude()
+    for p in procs:
+        why = orphan_reason(p, live, ok, now_, under)
+        if not why:
+            continue
+        old = prev.get(str(p["pid"]))
+        idle = 0
+        c = p.get("cpu")
+        if isinstance(old, dict) and old.get("start") == p.get("start") and c is not None \
+                and old.get("cpu") is not None:
+            idle = ((old.get("idle") or 0) + 1) if c - old["cpu"] < 0.05 else 0
+        cur[str(p["pid"])] = {"start": p.get("start"), "cpu": c, "idle": idle}
+        args = (p.get("args") or "").split()
+        out.append({"pid": p["pid"], "age": now_ - p["start_ts"],
+                    "cmd0": os.path.basename(args[0])[:40] if args else "",
+                    "sid": p.get("sid"), "sid8": (p.get("sid") or "-")[:8], "cwd": p.get("cwd"), "reason": why,
+                    "idle": idle, "orphan": idle >= 3})
+    if save:
+        try:
+            write_json_atomic(path, cur)
+        except OSError:
+            pass
+    return out
+
+
+# ---- rules (pure) ----
+
+def silence_limit(task):
+    """Seconds of silence that count as stuck; 0 = off."""
+    es = task.get("expectSilence")
+    src = task.get("source")
+    if src == "harness":
+        if es is not None:
+            return es
+        return HARNESS_AGENT_SILENCE if task.get("kind") == "agent" else HARNESS_BASH_SILENCE
+    if src == "registry":
+        return es or 0  # external supervisor: only when explicitly set
+    return DEFAULT_SILENCE if es is None else es
+
+
+def _last_activity(task):
+    return task.get("lastOutput") or task.get("startedAt") or 0
+
+
+def _has_pid(task):
+    return isinstance(task.get("pid"), int) and task.get("pid") > 0
+
+
+def _is_dead(task, proc):
+    return _has_pid(task) and proc is not None and not pid_matches(task, proc)
+
+
+def _later_proc(task, ctx):
+    """R10 helper: a live process of the same session started after the task file was created, MCP servers aside."""
+    t0 = task.get("startedAt") or 0
+    for p in ctx.get("procs") or []:
+        if p.get("sid") == task.get("sid") and (p.get("start_ts") or 0) > t0 and \
+                "mcp" not in (p.get("args") or "").lower():
+            return True
+    return False
+
+
+def track(task, proc, now_):
+    """Tracking fields to merge into the task after one scan. Pure."""
+    u = {}
+    if proc is None or not _has_pid(task):
+        return u
+    if _is_dead(task, proc):
+        u["deadSince"] = task.get("deadSince") or now_
+        u["deadScans"] = (task.get("deadScans") or 0) + 1
+        u["zombieSince"] = None
+        return u
+    u["deadSince"], u["deadScans"] = None, 0
+    u["zombieSince"] = (task.get("zombieSince") or now_) if proc.get("zombie") else None
+    c = proc.get("cpu")
+    if c is not None:
+        prev = task.get("cpuT")
+        u["cpuFlat"] = (task.get("cpuFlat") or 0) + 1 if prev is not None and c <= prev + 1e-9 else 0
+        u["cpuT"] = c
+    return u
+
+
+def evaluate(task, proc, now_, ctx=None):
+    """(new_state, reason, kill_eligible). Pure: no side effects, no clock, no I/O.
+    Uses the tracking fields (deadSince, deadScans, zombieSince) that track() maintains.
+    ctx (optional, from build_ctx) = {live_sids, sessions_ok, procs}: enables R9 and R10."""
+    st = task.get("state") or "running"
+    if st in TERMINAL:
+        return st, None, False
+    ex = task.get("exit")
+    if isinstance(ex, dict):  # R1
+        if ex.get("signal") == "killed" or st == "kill_pending":
+            return "killed", "exit", False
+        if ex.get("code") == 0 and not ex.get("signal") and not ex.get("timedOut"):
+            return "done", "exit", False
+        return "failed", "exit", False
+    if st == "kill_pending":
+        return st, None, False
+    if _has_pid(task) and proc is not None:
+        if _is_dead(task, proc):  # R2
+            ds = task.get("deadSince")
+            if (task.get("deadScans") or 0) >= 2 or (ds is not None and now_ - ds > 10):
+                return "lost", "pid gone", False
+            return st, None, False
+        zs = task.get("zombieSince")
+        if proc.get("zombie") and zs is not None and now_ - zs > 60:  # R3
+            return "lost", "zombie", False
+    src = task.get("source")
+    if ctx and ctx.get("sessions_ok") and task.get("sid") and src in ("harness", "run", "register"):
+        live = ctx.get("live_sids") or set()
+        own_alive = _has_pid(task) and proc is not None and pid_matches(task, proc)
+        if task["sid"] not in live and not own_alive:  # R9
+            return "lost", "session ended, no exit record", False
+        if src == "harness" and task.get("kind") == "bash" and task["sid"] in live and \
+                now_ - _last_activity(task) > 600 and not _later_proc(task, ctx):  # R10
+            return "lost", "ended, notice never written", False
+    if st == "stuck":
+        return st, None, False
+    lim = silence_limit(task)
+    silent = lim > 0 and now_ - _last_activity(task) > lim
+    if src == "harness":  # R7: alert only
+        return ("stuck", "silent", False) if silent else (st, None, False)
+    kill = bool(task.get("safeKill")) and src in ("run", "register")
+    dl = task.get("deadline")
+    if dl and now_ > dl:  # R4
+        return "stuck", "deadline", kill
+    if silent:  # R5
+        return "stuck", "silent", kill
+    return st, None, False
+
+
+def confidence(task, now_):
+    """R6: "high" when the pgroup CPU has been flat for 3 scans and silence is past half the R5 limit."""
+    lim = silence_limit(task)
+    if lim > 0 and (task.get("cpuFlat") or 0) >= 3 and now_ - _last_activity(task) > lim / 2.0:
+        return "high"
+    return "normal"
+
+
+def realert_due(task, now_):
+    """A still-stuck (silent) task alerts again only at 2x the silence limit."""
+    lim = silence_limit(task)
+    return task.get("state") == "stuck" and lim > 0 and now_ - _last_activity(task) >= 2 * lim
+
+
+def owes_notice(t, new):
+    """Does a move to state `new` owe the user a notice? gone is silent; a task killed by us gets its one notice
+    from killed_notices()."""
+    if new == "gone" or (new == "killed" and isinstance(t.get("killed"), dict)):
+        return False
+    return new in TERMINAL or new == "stuck"
+
+
+def scan_once(now_=None, hold=None, failed=None):
+    """One pass over stored, non-terminal tasks. Saves tracking + new state; returns the transitions:
+    [{id, old, new, reason, kill, confidence, task}]. No signals sent, no notices written (daemon does that).
+    A transition that owes a notice is saved with pendingNotice, which the daemon clears once the notice is written.
+    One task that cannot be scanned is logged and skipped; it never drops the others. failed (optional list) gets
+    the ids of the tasks whose scan raised."""
+    if now_ is None:
+        now_ = now()
+    out = []
+    tasks = list_tasks()
+    ctx = build_ctx(tasks, now_)
+    for t in tasks:
+        try:
+            tr = _scan_task(t, now_, hold, ctx)
+        except Exception as e:  # noqa: BLE001
+            print("tf-watchd: scan of task %s failed: %s: %s" % (t.get("id"), type(e).__name__, e), file=sys.stderr)
+            if failed is not None:
+                failed.append(str(t.get("id")))
+            continue
+        if tr is not None:
+            out.append(tr)
+    return out
+
+
+def _scan_task(t, now_, hold, ctx):
+    st = t.get("state") or "running"
+    if st in TERMINAL:
+        return None
+    proc = proc_info(t) if _has_pid(t) else None
+    t2 = dict(t)
+    lg = t.get("log")
+    if lg:
+        try:
+            m = os.stat(lg).st_mtime
+            if m > (t2.get("lastOutput") or 0):
+                t2["lastOutput"] = m
+        except OSError:
+            pass
+    t2.update(track(t2, proc, now_))
+    new, reason, kill = evaluate(t2, proc, now_, ctx)
+    if new != st and hold is not None and hold(t2, new, reason):
+        new, reason, kill = st, None, False  # daemon: not confirmed yet
+    if new != st:
+        t2["state"], t2["stateAt"] = new, now_
+        if owes_notice(t2, new):
+            t2["pendingNotice"] = {"new": new, "reason": reason}
+    if t2 != t:
+        if load_task(t["id"]) != t:
+            return None  # changed under us (run wrapper, another writer): redo next scan
+        save_task(t2)
+    if new != st:
+        return {"id": t["id"], "old": st, "new": new, "reason": reason, "kill": kill,
+                "confidence": confidence(t2, now_), "task": t2}
+    return None
+
+
+# ---- sources: harness ----
+
+def _harness_dirs():
+    root = os.environ.get("TF_WATCH_HARNESS_ROOT")
+    if _test() and root:  # test-only seam
+        roots = [root]
+    else:
+        roots = []
+        for r in (os.environ.get("TMPDIR"), "/tmp", "/private/tmp"):
+            if r and r not in roots:
+                roots.append(r)
+    seen, out = set(), []
+    uid = os.getuid()
+    for r in roots:
+        d = os.path.join(r, "claude-%d" % uid)
+        if os.path.isdir(d):
+            rp = os.path.realpath(d)
+            if rp not in seen:
+                seen.add(rp)
+                out.append(d)
+    return out
+
+
+def harness_dir_found():
+    return bool(_harness_dirs())
+
+
+def _reg_stat(path):
+    """os.stat of a regular file, else None (a FIFO, socket or device must never be opened: open() can block)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st if _stat.S_ISREG(st.st_mode) else None
+
+
+def _tail(path):
+    if _reg_stat(path) is None:
+        return ""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return ""
+    try:
+        if not _stat.S_ISREG(os.fstat(fd).st_mode):
+            return ""
+        f = os.fdopen(fd, "rb")
+    except OSError:
+        os.close(fd)
+        return ""
+    try:
+        with f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - TAIL))
+            return f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+_EXIT_RE = re.compile(r"^\[exited with code (-?\d+)\]$")
+_HID_RE = re.compile(r"^(a[0-9a-f]{16}|b[A-Za-z0-9]{8})$")
+
+
+def _agent_note(jsonl):
+    lines = [ln for ln in _tail(jsonl).splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    last = lines[-1]
+    try:
+        rec = json.loads(last)
+    except ValueError:
+        return ""
+    if not isinstance(rec, dict):
+        return ""
+    if "api-request" in last:
+        return "waiting on model"
+    msg = rec.get("message")
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if rec.get("type") == "assistant" and isinstance(content, list) and \
+            any(isinstance(c, dict) and c.get("type") == "tool_use" for c in content):
+        return "in tool"
+    return ""
+
+
+def _harness_rec(path, now_):
+    base = os.path.basename(path)
+    tid = base[:-len(".output")]
+    if not _HID_RE.match(tid):
+        return None
+    parts = path.split(os.sep)
+    if len(parts) < 4 or not parts[-3]:
+        return None
+    sid = parts[-3]
+    try:
+        lst = os.lstat(path)
+    except OSError:
+        return None
+    kind = "agent" if tid[0] == "a" else "bash"
+    started = getattr(lst, "st_birthtime", None) or lst.st_ctime
+    exit_ = None
+    end_ts = None
+    note = ""
+    if kind == "agent" and os.path.islink(path):
+        target = os.path.realpath(path)
+        st = _reg_stat(target)
+        if st is None:
+            return None  # dangling or not a regular file: skip
+        last_out = st.st_mtime
+        meta = (target[:-len(".jsonl")] if target.endswith(".jsonl") else target) + ".meta.json"
+        try:
+            if _reg_stat(meta) is None:
+                raise OSError("meta is not a regular file")
+            with open(meta, encoding="utf-8") as f:
+                m = json.load(f)
+            if isinstance(m, dict) and m.get("finished") is True:
+                end_ts = os.stat(meta).st_mtime
+                if m.get("stoppedByUser") is True:
+                    exit_ = {"code": None, "signal": "killed", "timedOut": False, "at": end_ts}
+                else:
+                    exit_ = {"code": 0, "signal": None, "timedOut": False, "at": end_ts}
+        except (OSError, ValueError):
+            pass
+        if exit_ is None:
+            note = _agent_note(target)
+    else:
+        st = _reg_stat(path)
+        if st is None:
+            return None
+        last_out = st.st_mtime
+        lines = [ln for ln in _tail(path).splitlines() if ln.strip()]
+        last = lines[-1].strip() if lines else ""
+        mm = _EXIT_RE.match(last)
+        if mm:
+            exit_ = {"code": int(mm.group(1)), "signal": None, "timedOut": False, "at": last_out}
+        elif last == "[killed]":
+            exit_ = {"code": None, "signal": "killed", "timedOut": False, "at": last_out}
+        end_ts = last_out if exit_ else None
+    if end_ts is not None and now_ - end_ts > HARNESS_KEEP:
+        return None
+    return make_task(id=tid, source="harness", sid=sid, kind=kind, cmd0=kind, startedAt=started,
+                     lastOutput=last_out, log=path, exit=exit_, note=note)
+
+
+def scan_harness(now_=None):
+    """Claude Code harness tasks found on disk, as task dicts (state "running"; evaluate() applies R1/R7).
+    Tolerant: anything unexpected is skipped."""
+    if now_ is None:
+        now_ = now()
+    out, seen = [], set()
+    for cd in _harness_dirs():
+        try:
+            slugs = os.listdir(cd)
+        except OSError:
+            continue
+        for slug in slugs:
+            sdir = os.path.join(cd, slug)
+            try:
+                sids = os.listdir(sdir)
+            except OSError:
+                continue
+            for sid in sids:
+                tdir = os.path.join(sdir, sid, "tasks")
+                try:
+                    files = os.listdir(tdir)
+                except OSError:
+                    continue
+                for fn in files:
+                    if not fn.endswith(".output"):
+                        continue
+                    rec = _harness_rec(os.path.join(tdir, fn), now_)
+                    if rec and rec["id"] not in seen:
+                        seen.add(rec["id"])
+                        out.append(rec)
+    return out
+
+
+# ---- sources: registry.json (read-only) ----
+
+def _ts(v):
+    """registry timestamps are ms; accept seconds too."""
+    f = float(v)
+    return f / 1000.0 if f > 1e11 else f
+
+
+def this_host():
+    h = os.environ.get("TF_WATCH_HOST") if _test() else None  # test-only seam
+    return h or socket.gethostname()
+
+
+def _same_host(h):
+    if not h:
+        return True
+    mine = this_host()
+    return h == mine or h.split(".")[0] == mine.split(".")[0]
+
+
+def ingest_registry():
+    """Tasks from the external supervisor's registry.json as task dicts. Opens the file read-only; never writes.
+    Real shape: {"tasks": {id: {task, pid, start (clock ticks), host, supervisor, cmd, ...}}}; the older names
+    (startedAt, lastOutput, exit, log, deadline, expectSilence) are read too. Entries of another host are ignored."""
+    try:
+        with open(REGISTRY, encoding="utf-8") as f:
+            reg = json.load(f)
+        reg_mtime = os.stat(REGISTRY).st_mtime
+    except (OSError, ValueError):
+        return []
+    tasks = reg.get("tasks", reg) if isinstance(reg, dict) else {}
+    if not isinstance(tasks, dict):
+        return []
+    out = []
+    for name, t in tasks.items():
+        if not isinstance(t, dict):
+            continue
+        pid = t.get("pid")
+        pid = pid if isinstance(pid, int) and not isinstance(pid, bool) else None
+        if not t.get("startedAt") and not (pid and t.get("start")):
+            continue
+        if not _same_host(t.get("host")):
+            continue
+        try:
+            started = _ts(t["startedAt"]) if t.get("startedAt") else reg_mtime
+            lo = _ts(t["lastOutput"]) if t.get("lastOutput") else None
+            ex = t.get("exit") if isinstance(t.get("exit"), dict) else None
+            if ex:
+                ex = {"code": ex.get("code"), "signal": ex.get("signal"), "timedOut": bool(ex.get("timedOut")),
+                      "at": _ts(ex["at"]) if ex.get("at") else None}
+            dl = _ts(t["deadline"]) if t.get("deadline") else None
+            es = float(t["expectSilence"]) if t.get("expectSilence") else None
+        except (TypeError, ValueError):
+            continue
+        tid = re.sub(r"[^A-Za-z0-9._-]", "_", str(name))[:64]
+        if not valid_id(tid):
+            continue
+        cmd = t.get("cmd")
+        first = cmd.split() if isinstance(cmd, str) else cmd if isinstance(cmd, list) else []
+        label = os.path.basename(str(first[0])) if first else str(t.get("task") or t.get("cmd0") or "")
+        start = t.get("start")
+        out.append(make_task(id=tid, source="registry", sid=t.get("sid"), cmd0=label[:40], pid=pid, pgid=None,
+                             pidStart=str(start) if start is not None else None, safeKill=False, deadline=dl,
+                             expectSilence=es, startedAt=started, lastOutput=lo,
+                             log=t.get("log") if isinstance(t.get("log"), str) else None, exit=ex))
+    return out
+
+
+# ---- views ----
+
+def display_state(t, now_, ctx=None):
+    """State of a task for display; does not store anything. Stored tasks show their stored state."""
+    if t.get("_stored"):
+        return t.get("state") or "running"
+    proc = proc_info(t) if _has_pid(t) else None
+    t2 = dict(t)
+    if proc is not None and _is_dead(t2, proc):
+        t2.update({"deadSince": 0, "deadScans": 2})  # one look is all a display gets: judge the pid by itself
+    return evaluate(t2, proc, now_, ctx)[0]
+
+
+def all_tasks(now_):
+    rows = []
+    ids = set()
+    for t in list_tasks():
+        t["_stored"] = True
+        rows.append(t)
+        ids.add(t["id"])
+    for t in ingest_registry() + scan_harness(now_):
+        if t["id"] not in ids:
+            ids.add(t["id"])
+            rows.append(t)
+    ctx = build_ctx(rows, now_)
+    for t in rows:
+        t["state"] = display_state(t, now_, ctx)
+        t.pop("_stored", None)
+        t.pop("argv", None)
+    return rows
+
+
+def fmt_age(sec):
+    if sec is None:
+        return "-"
+    sec = max(0, int(sec))
+    if sec < 60:
+        return "%ds" % sec
+    if sec < 3600:
+        return "%dm" % (sec // 60)
+    if sec < 86400:
+        return "%dh" % (sec // 3600)
+    return "%dd" % (sec // 86400)
+
+
+def cmd_orphans(a):
+    now_ = now()
+    rows = orphan_scan(now_)
+    if a.json:
+        print(json.dumps(rows))
+        return 0
+    for r in rows:
+        print("pid=%d age=%s cmd0=%s sid8=%s cwd=%s why=%s idle=%d/3%s" % (
+            r["pid"], fmt_age(r["age"]), r["cmd0"] or "-", r["sid8"], r["cwd"] or "-", r["reason"], r["idle"],
+            " ORPHAN" if r["orphan"] else ""))
+    return 0
+
+
+def cmd_status(a):
+    if a.orphans:
+        return cmd_orphans(a)
+    now_ = now()
+    rows = all_tasks(now_)
+    if a.id:
+        hit = [t for t in rows if t["id"] == a.id]
+        if not hit:
+            die("unknown task: " + a.id)
+        print(json.dumps(hit[0], indent=2, sort_keys=True))
+        return 0
+    if a.sid:
+        rows = [t for t in rows if t.get("sid") == a.sid]
+    if a.json:
+        print(json.dumps(rows))
+        return 0
+    for t in rows:
+        ex = t.get("exit") if isinstance(t.get("exit"), dict) else None
+        rc = "" if not ex or ex.get("code") is None else " rc=%s" % ex["code"]
+        lo = t.get("lastOutput")
+        print("%s %s %s %s age=%s out=%s%s" % (
+            t["id"].ljust(14), t["state"].ljust(12), (t.get("sid") or "-")[:8].ljust(8),
+            (t.get("cmd0") or "-")[:16].ljust(16), fmt_age(now_ - t["startedAt"]) if t.get("startedAt") else "-",
+            fmt_age(now_ - lo) if lo else "-", rc))
+    return 0
+
+
+# ---- commands ----
+
+def _pos_float(v, name):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        die("%s wants a number" % name)
+    if f < 0:
+        die("%s must not be negative" % name)
+    return int(f) if f == int(f) else f
+
+
+def _check_new_id(tid):
+    if tid is None:
+        return new_id()
+    if not valid_id(tid):
+        die("bad id (use letters, digits, . _ -; max 64): %r" % tid)
+    if os.path.exists(task_path(tid)):
+        die("id already exists: " + tid)
+    return tid
+
+
+def _finish(tid, code, sig, rule_notice=True):
+    """Write an exit record and (when the task was running or stuck) one notice. Returns the new state."""
+    cur = load_task(tid)
+    if cur is None:
+        return None
+    t_end = now()
+    ex = {"code": code, "signal": sig, "timedOut": False, "at": t_end}
+    cur["exit"] = ex
+    old = cur.get("state") or "running"
+    new, reason, _ = evaluate(cur, None, t_end)
+    cur["state"], cur["stateAt"] = new, t_end
+    save_task(cur)
+    if rule_notice and old in ("running", "stuck"):
+        append_notice(tid, cur.get("sid"), new, code, reason or "exit", t_end)
+    return new
+
+
+def _cwd():
+    try:
+        return os.getcwd()
+    except OSError:
+        return None
+
+
+def _head():
+    """git HEAD of the current folder (2 s cap), or None. The flake re-runner checks out this commit."""
+    try:
+        r = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, timeout=2,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    h = r.stdout.strip() if r.returncode == 0 else ""
+    return h if re.match(r"^[0-9a-f]{7,64}$", h) else None
+
+
+def cmd_run(a, cmd):
+    if not cmd:
+        die("run: no command (use: tf-watch run [opts] -- cmd...)")
+    tid = _check_new_id(a.id)
+    sid = a.sid or default_sid()
+    _mkdir(LOGS)
+    log = os.path.join(LOGS, tid + ".log")
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                start_new_session=True)
+    except FileNotFoundError:
+        print("tf-watch: command not found: " + os.path.basename(cmd[0]), file=sys.stderr)
+        return 127
+    except PermissionError:
+        print("tf-watch: cannot execute: " + os.path.basename(cmd[0]), file=sys.stderr)
+        return 126
+    t0 = now()
+    pgid = proc.pid
+    try:
+        pgid = os.getpgid(proc.pid)
+    except OSError:
+        pass
+    task = make_task(
+        id=tid, source="run", sid=sid, cmd0=os.path.basename(cmd[0])[:40], argv=list(cmd), pid=proc.pid, pgid=pgid,
+        pidStart=read_start(proc.pid), safeKill=bool(a.safe_kill),
+        deadline=(t0 + _pos_float(a.deadline, "--deadline")) if a.deadline is not None else None,
+        expectSilence=_pos_float(a.silence, "--silence") if a.silence is not None else None,
+        startedAt=t0, lastOutput=t0, log=log, stateAt=t0, cwd=_cwd(), head=_head())
+    fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    save_task(task)
+
+    def fwd(signum, _frame):  # Ctrl-C / TERM to this wrapper reaches the child's group
+        try:
+            os.killpg(pgid, signum)
+        except OSError:
+            pass
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, fwd)
+
+    out_fd = proc.stdout.fileno()
+    last_save = t0
+    sink_ok = True
+
+    def pump():
+        nonlocal last_save, sink_ok
+        chunk = os.read(out_fd, 65536)
+        if not chunk:
+            return False
+        os.write(fd, chunk)
+        if sink_ok:
+            try:
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.flush()
+            except (OSError, ValueError):
+                sink_ok = False
+        tn = time.time()
+        if tn - last_save >= 2:
+            last_save = tn
+            update_task(tid, lastOutput=tn)
+        return True
+
+    while True:
+        try:
+            r, _, _ = select.select([out_fd], [], [], 1.0)
+        except InterruptedError:
+            continue
+        if r:
+            if not pump():
+                break
+        elif proc.poll() is not None:  # child gone but a grandchild may keep the pipe open: drain and stop
+            while select.select([out_fd], [], [], 0)[0]:
+                if not pump():
+                    break
+            break
+    rc = proc.wait()
+    os.close(fd)
+    if rc < 0:
+        sig = signal.Signals(-rc).name if -rc in [s.value for s in signal.Signals] else str(-rc)
+        code, rc = 128 - rc, 128 - rc
+    else:
+        sig, code = None, rc
+    leaked = []
+    for p_ in _proc_index(now()):
+        if p_["pgrp"] == pgid and pgid > 1 and p_["pid"] != os.getpid():
+            try:
+                with open("/proc/%d/comm" % p_["pid"], encoding="utf-8", errors="replace") as fh:
+                    leaked.append({"pid": p_["pid"], "cmd": fh.read().strip()[:40]})
+            except OSError:  # macOS: no /proc, ask ps for the command name
+                nm = os.path.basename(_ps(["-o", "comm=", "-p", str(p_["pid"])]).strip())
+                leaked.append({"pid": p_["pid"], "cmd": nm[:40]})
+    update_task(tid, lastOutput=time.time(), leaked=leaked)
+    _finish(tid, code, sig)
+    return rc
+
+
+def cmd_register(a):
+    pid = a.pid
+    if pid <= 1:
+        die("register: bad pid")
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        die("register: no such process: %d" % pid)
+    except PermissionError:
+        pass
+    start = read_start(pid)
+    tid = _check_new_id(a.id)
+    pgid = None
+    try:
+        pgid = os.getpgid(pid)
+    except OSError:
+        pass
+    safe = bool(a.safe_kill)
+    if safe and start is None:
+        print("tf-watch: pidStart unknown, safeKill stays off", file=sys.stderr)
+        safe = False
+    t0 = now()
+    task = make_task(
+        id=tid, source="register", sid=a.sid or default_sid(), cmd0="", pid=pid, pgid=pgid, pidStart=start,
+        safeKill=safe,
+        deadline=(t0 + _pos_float(a.deadline, "--deadline")) if a.deadline is not None else None,
+        expectSilence=_pos_float(a.silence, "--silence") if a.silence is not None else None,
+        startedAt=t0, lastOutput=t0, log=a.log, stateAt=t0, cwd=_cwd(), head=_head())
+    _lbl = _ps(["-o", "comm=", "-p", str(pid)]).strip() if not _LINUX else ""
+    if _LINUX:
+        try:
+            with open("/proc/%d/comm" % pid, encoding="utf-8", errors="replace") as f:
+                _lbl = f.read().strip()
+        except OSError:
+            pass
+    task["cmd0"] = os.path.basename(_lbl)[:40]
+    save_task(task)
+    print(tid)
+    return 0
+
+
+def cmd_done(a):
+    cur = load_task(a.id)
+    if cur is None:
+        die("unknown task: " + str(a.id))
+    if (cur.get("state") or "running") in TERMINAL:
+        die("task already %s: %s" % (cur["state"], a.id))
+    t_end = now()
+    cur["exit"] = {"code": a.rc, "signal": None, "timedOut": False, "at": t_end, "manual": True}
+    new, reason, _ = evaluate(cur, None, t_end)
+    cur["state"], cur["stateAt"] = new, t_end
+    save_task(cur)
+    append_notice(a.id, cur.get("sid"), new, a.rc, "manual", t_end)
+    print("%s %s" % (a.id, new))
+    return 0
+
+
+# ---- daemon: modules, process helpers, safe stops ----
+
+GRACE = 10                 # seconds between SIGTERM and SIGKILL
+TASK_FAIL_MAX = 3          # loops in a row in which one task scan raised: check fails (the watchdog still pings)
+FAIL_STREAK_MAX = 3        # loops in a row with a failed section: no watchdog ping, check fails
+ACTION_CAP = 50            # signals sent per day
+TRIAGE_TIMEOUT = 25        # seconds for one tf-watch-triage call (R8)
+TRIAGE_LOOP_MAX = 2        # calls per daemon loop
+TRIAGE_GAP = 30 * 60       # one triage call per task per 30 min
+TRIAGE_KEEP = 3600         # a stored verdict annotates a stuck notice for 1 hour
+JUMP_SECS = 30             # wall-clock jump (suspend/resume) that resets the stuck confirmation
+INIT_NAMES = ("systemd", "launchd", "init")
+HANDOFF = os.path.join(WATCH, "handoff")
+HEARTBEAT = os.path.join(WATCH, "heartbeat")
+DAEMON_LOCK = os.path.join(WATCH, "daemon.lock")
+INSTALLED = os.path.join(WATCH, "installed")
+ACTIONS_LOG = os.path.join(WATCH, "actions.jsonl")
+FINDINGS = os.path.join(WATCH, "findings.jsonl")
+FINDINGS_LOCK = os.path.join(WATCH, "findings.lock")
+REAPING = os.path.join(WATCH, "reaping.json")
+_STOP = []
+_MODS = {}
+
+
+def bin_dir():
+    d = os.environ.get("TF_WATCH_BIN_DIR") if _test() else None  # test-only seam
+    return d or os.path.dirname(os.path.realpath(__file__))
+
+
+def _mod(name, fname):
+    """Optional sibling module (loaded like tf-coord's _load). None when missing or broken."""
+    p = os.path.join(bin_dir(), fname)
+    if p in _MODS:
+        return _MODS[p]
+    m = None
+    if os.path.isfile(p):
+        try:
+            loader = importlib.machinery.SourceFileLoader(name, p)
+            spec = importlib.util.spec_from_loader(name, loader)
+            m = importlib.util.module_from_spec(spec)
+            loader.exec_module(m)
+        except Exception as e:  # noqa: BLE001
+            m = None
+            print("tf-watchd: module %s failed to load: %s: %s" % (fname, type(e).__name__, e), file=sys.stderr)
+    _MODS[p] = m
+    return m
+
+
+def module_states():
+    """{advise, triage, guard, flake: ok|failed} for the heartbeat; a module that is missing or cannot be imported is
+    failed. guard and flake are 1.10 additions: absent from a bin folder that never had them, they are left out
+    (a kit with only advise and triage reports exactly those two); present but broken is failed."""
+    out = {}
+    for k, n, f, opt in _MODULE_TABLE:
+        if opt and not os.path.isfile(os.path.join(bin_dir(), f)):
+            continue
+        out[k] = "ok" if _mod(n, f) is not None else "failed"
+    return out
+
+
+# heartbeat module keys: (key, python name, file, optional). The 1.11+ keys are optional: a missing file leaves the key
+# out, a file that cannot be imported is failed. research shares tf-fleet (its research-tick command).
+_MODULE_TABLE = (("advise", "tf_watch_advise", "tf-watch-advise", False),
+                 ("triage", "tf_watch_triage", "tf-watch-triage", False),
+                 ("guard", "tf_watch_guard", "tf-watch-guard", True),
+                 ("flake", "tf_watch_flake", "tf-watch-flake", True),
+                 ("outcomes", "tf_outcomes", "tf-outcomes", True),
+                 ("lease", "tf_lease", "tf-lease", True),
+                 ("wallet", "tf_wallet", "tf-wallet", True),
+                 ("fleet", "tf_fleet", "tf-fleet", True),
+                 ("research", "tf_fleet", "tf-fleet", True),
+                 ("inventory", "tf_inventory", "tf-inventory", True),
+                 ("improve", "tf_improve", "tf-improve", True))
+
+
+def module_fallback():
+    """module_states() could not run at all: every module that exists (always advise, triage, guard, flake) is failed."""
+    return {k: "failed" for k, _n, f, opt in _MODULE_TABLE
+            if k in ("advise", "triage", "guard", "flake") or os.path.isfile(os.path.join(bin_dir(), f))}
+
+
+def _core():
+    """This module as the object the sibling modules call back into (also when it was loaded without a registered name)."""
+    m = sys.modules.get(__name__)
+    if m is None or not hasattr(m, "append_finding"):
+        import types
+        m = types.SimpleNamespace(**globals())
+    return m
+
+
+def guard_step(now_):
+    """Daemon pass: stall, hang, loop and drift rules (tf-watch-guard)."""
+    g = _mod("tf_watch_guard", "tf-watch-guard")
+    return g.step(_core(), now_) if g is not None else None
+
+
+def flake_tick(now_):
+    """Daemon pass: queue test-fail findings and start one flake re-run when the machine is idle (tf-watch-flake)."""
+    f = _mod("tf_watch_flake", "tf-watch-flake")
+    return f.tick(_core(), now_) if f is not None else None
+
+
+# ---- 1.11+ daemon sections. Each one loads its tool with _mod, is gated by its own cadence file under
+# $TF_STATE/watch/ticks/<name> ({"last": ts}), and never raises: a broken tool is logged and the loop goes on.
+
+def _tick_due(name, every, now_):
+    """True (and the cadence file is stamped) when `every` seconds passed since the last run. The stamp is written
+    before the run, so a tool that fails is not retried in a tight loop. A stamp from the future (clock set back) is due."""
+    p = os.path.join(WATCH, "ticks", name)
+    last = _load_json(p, {}).get("last")
+    if isinstance(last, (int, float)) and not isinstance(last, bool) and 0 <= now_ - last < every:
+        return False
+    try:
+        _mkdir(os.path.dirname(p))
+        write_json_atomic(p, {"last": now_})
+    except OSError:
+        pass
+    return True
+
+
+def _safe_tick(name, fn, *a):
+    try:
+        return fn(*a)
+    except (Exception, SystemExit) as e:  # noqa: BLE001  one tool must not stop the others or the loop
+        print("tf-watchd: %s failed: %s: %s" % (name, type(e).__name__, e), file=sys.stderr)
+        return None
+
+
+def _quiet(fn, *a):
+    """Run a CLI-style function with its printed output dropped."""
+    import contextlib
+    import io
+    with contextlib.redirect_stdout(io.StringIO()):
+        return fn(*a)
+
+
+def _services_machine():
+    """False on a laptop (machine.json role laptop) unless it opted in to the background services
+    (machine.json "services": true, set when the service was installed with --services)."""
+    m = _load_json(os.path.join(STATE, "machine.json"), {})
+    return m.get("role") != "laptop" or m.get("services") is True
+
+
+def lease_tick(now_):
+    """tf-lease tick: re-queue expired leases and answered pauses. Every loop."""
+    if not _tick_due("lease", 0, now_):
+        return None
+    m = _mod("tf_lease", "tf-lease")
+    return _safe_tick("lease_tick", m.tick, now_) if m is not None else None
+
+
+def outcomes_tick(now_):
+    """tf-outcomes tick(now, repo): judge open decisions older than 24 h. Hourly."""
+    if not _tick_due("outcomes", 3600, now_):
+        return None
+    m = _mod("tf_outcomes", "tf-outcomes")
+    return _safe_tick("outcomes_tick", m.tick, now_, None) if m is not None else None
+
+
+def wallet_tick(now_):
+    """tf-wallet tick(now, repos): rebuild wallets whose recorded sha is stale. Every 5 minutes."""
+    if not _tick_due("wallet", 300, now_):
+        return None
+    m = _mod("tf_wallet", "tf-wallet")
+    return _safe_tick("wallet_tick", m.tick, now_) if m is not None else None
+
+
+def fleet_tick(now_):
+    """tf-fleet tick: release and re-queue silent remote runs. Every loop, only with a fleet.json; not on a laptop
+    that did not opt in to the services."""
+    if not os.path.isfile(os.path.join(STATE, "fleet.json")) or not _services_machine():
+        return None
+    if not _tick_due("fleet", 0, now_):
+        return None
+    m = _mod("tf_fleet", "tf-fleet")
+    return _safe_tick("fleet_tick", m.tick, now_) if m is not None else None
+
+
+def research_tick(now_):
+    """tf-fleet research-tick: each new research.jsonl line becomes a backlog item. Every 10 minutes; not on a laptop
+    that did not opt in."""
+    if not _services_machine() or not _tick_due("research", 600, now_):
+        return None
+    m = _mod("tf_fleet", "tf-fleet")
+    return _safe_tick("research_tick", _quiet, m.main, ["research-tick"]) if m is not None else None
+
+
+def inventory_tick(now_):
+    """tf-inventory check; only when it reports a change (rc 10) run scan and then tf-classify. Every 10 minutes; not on
+    a laptop that did not opt in."""
+    if not _services_machine() or not _tick_due("inventory", 600, now_):
+        return None
+    inv = _mod("tf_inventory", "tf-inventory")
+    if inv is None:
+        return None
+    rc = _safe_tick("inventory_tick", inv.check, None)
+    if rc != getattr(inv, "CHANGED_RC", 10):
+        return None
+    _safe_tick("inventory_tick", inv.run_scan, now_, False, None, True)
+    cl = _mod("tf_classify", "tf-classify")
+    if cl is not None:
+        _safe_tick("inventory_tick", _quiet, cl.run, False)
+    return "scanned"
+
+
+def improve_tick(now_):
+    """tf-improve tick(core, now): the self-improvement pass; it gates its own slots. Every loop."""
+    if not _tick_due("improve", 0, now_):
+        return None
+    m = _mod("tf_improve", "tf-improve")
+    return _safe_tick("improve_tick", m.tick, _core(), now_) if m is not None else None
+
+
+_CMD_WRAPPERS = {"env": ("-u", "-C", "-S"), "sudo": ("-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T"),
+                 "nice": ("-n",), "nohup": ()}
+
+
+def cmd0_of(cmd):
+    """Program name of a shell command line: leading NAME=value words and env/sudo/nice/nohup wrappers (with their
+    options) are skipped, so a secret in an assignment never becomes the label."""
+    toks = (cmd or "").split()
+    i = 0
+    while i < len(toks):
+        tk = toks[i].strip("\"'")
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tk):
+            i += 1
+            continue
+        w_ = os.path.basename(tk)
+        if w_ in _CMD_WRAPPERS:
+            i += 1
+            while i < len(toks) and toks[i].startswith("-"):
+                i += 2 if toks[i] in _CMD_WRAPPERS[w_] else 1
+            continue
+        return w_[:40]
+    return ""
+
+
+def _alert(event, tid, sid, cmd0, reason):
+    tri = _mod("tf_watch_triage", "tf-watch-triage")
+    if tri is None:
+        return
+    try:
+        tri.alert({"event": event, "id": tid, "sid": sid, "cmd0": cmd0, "reason": reason})
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def triage_unclear(t, now_):
+    """R8 candidate: running task, silent past half its limit, and not yet clearly stuck (R6 high confidence)."""
+    lim = silence_limit(t)
+    if t.get("state") not in (None, "running") or lim <= 0 or not _has_pid(t) or t.get("source") not in ("run", "register"):
+        return False
+    silent = now_ - _last_activity(t)
+    if silent <= lim / 2.0 or silent > lim or (t.get("cpuFlat") or 0) >= 3:
+        return False
+    if t.get("expectSilence") is None:
+        return silent >= 0.9 * lim or (t.get("cpuFlat") or 0) == 0
+    return (t.get("cpuFlat") or 0) == 0
+
+
+def triage_ask(t, now_):
+    """Call tf-watch-triage (subprocess, hard timeout). Returns its verdict dict or None. Advice only."""
+    c = _py_cmd("tf-watch-triage", "triage")
+    if not c:
+        return None
+    log = _tail(t["log"]).splitlines()[-40:] if t.get("log") else []
+    req = {"id": t["id"], "cmd0": t.get("cmd0") or "", "ageS": int(now_ - (t.get("startedAt") or now_)),
+           "silentS": int(now_ - _last_activity(t)), "cpuDelta": "moving" if not t.get("cpuFlat") else "flat",
+           "lastOutput": str(t.get("lastOutput")), "log": log}
+    try:
+        r = subprocess.run(c, input=json.dumps(req).encode(), capture_output=True, timeout=TRIAGE_TIMEOUT)
+        v = json.loads(r.stdout.decode("utf-8", "replace") or "{}")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return v if isinstance(v, dict) and v.get("verdict") in ("wait", "stuck", "ok", "unknown") else None
+
+
+def triage_text(tid, now_):
+    """Text to append to a stuck notice from a stored triage verdict; "" when none or unknown."""
+    t = load_task(tid) or {}
+    tr = t.get("triage") if isinstance(t.get("triage"), dict) else {}
+    if tr.get("verdict") not in ("wait", "stuck", "ok") or now_ - (tr.get("at") or 0) > TRIAGE_KEEP:
+        return ""
+    why = str(tr.get("reason") or "")[:120]
+    head = "AI triage: looks stuck" if tr["verdict"] == "stuck" else "AI triage: probably still working"
+    return "; %s%s" % (head, " (%s)" % why if why else "")
+
+
+def mono():
+    if _test():  # test-only seam: fake monotonic clock; follows TF_WATCH_NOW when only that is set
+        m = os.environ.get("TF_WATCH_MONO")
+        if m:
+            try:
+                return float(m)
+            except ValueError:
+                pass
+        if os.environ.get("TF_WATCH_NOW"):
+            return now()
+    return time.monotonic()
+
+
+def real_proc(pid):
+    """(alive, start marker) from the real process table (never the test fake). Zombies count as dead."""
+    if not isinstance(pid, int) or pid <= 0:
+        return False, None
+    if _LINUX:
+        f = _linux_stat(pid)
+        if not f or f[0] in ("Z", "X"):
+            return False, None
+        return True, (f[19] if len(f) > 19 else None)
+    out = _ps(["-o", "stat=,lstart=", "-p", str(pid)]).strip()
+    if not out:
+        return False, None
+    stat, _, start = out.partition(" ")
+    if stat.startswith("Z"):
+        return False, None
+    return True, (start.strip() or None)
+
+
+def _proc_index(now_):
+    """Live non-zombie processes: [{pid, pgrp, sess, start, start_ts}] from the real table."""
+    out = []
+    if _LINUX:
+        btime, clk = _boot_time(), float(os.sysconf("SC_CLK_TCK"))
+        try:
+            names = os.listdir("/proc")
+        except OSError:
+            return out
+        for nm in names:
+            if not nm.isdigit():
+                continue
+            f = _linux_stat(int(nm))
+            if not f or len(f) < 20 or f[0] in ("Z", "X"):
+                continue
+            out.append({"pid": int(nm), "pgrp": int(f[2]), "sess": int(f[3]), "start": f[19],
+                        "start_ts": (btime + int(f[19]) / clk) if btime else 0})
+        return out
+    for line in _ps(["-A", "-o", "pid=,pgid=,etime=,stat="]).splitlines():
+        p = line.split()
+        if len(p) < 4 or not p[0].isdigit() or not p[1].isdigit() or p[3].startswith("Z"):
+            continue
+        out.append({"pid": int(p[0]), "pgrp": int(p[1]), "sess": None, "start": None,
+                    "start_ts": time.time() - _cpu_secs(p[2])})  # etime is real elapsed time: never the seam clock now_
+    return out
+
+
+def group_pids(pgid):
+    return [p["pid"] for p in _proc_index(now()) if p["pgrp"] == pgid]
+
+
+def _wait_gone(pid, secs):
+    end = time.monotonic() + secs
+    while time.monotonic() < end:
+        if not real_proc(pid)[0]:
+            return True
+        time.sleep(0.05)
+    return not real_proc(pid)[0]
+
+
+def project_of(cwd):
+    """Project name for the hand-off file: basename of the git root of cwd, else basename of cwd."""
+    if not isinstance(cwd, str) or not cwd:
+        return None
+    d = os.path.abspath(cwd)
+    cur = d
+    while True:
+        if os.path.exists(os.path.join(cur, ".git")):
+            return os.path.basename(cur) or None
+        par = os.path.dirname(cur)
+        if par == cur:
+            break
+        cur = par
+    return os.path.basename(d) or None
+
+
+def _project_for(t):
+    p = project_of(t.get("cwd"))
+    if not p and t.get("source") == "harness" and "/tasks/" in (t.get("log") or ""):
+        parts = t["log"].split(os.sep)  # claude-<uid>/<cwd-slug>/<sid>/tasks/<id>.output
+        if len(parts) >= 4:
+            p = parts[-4].split("-")[-1]
+    return re.sub(r"[^A-Za-z0-9._-]", "_", p)[:64] if p else None
+
+
+def handoff_add(t, new, why, now_):
+    proj = _project_for(t)
+    if not proj:
+        return
+    _mkdir(HANDOFF)
+    ex = t.get("exit") if isinstance(t.get("exit"), dict) else {}
+    line = "- %s %s rc=%s: %s (session %s ended)\n" % (t["id"], new, ex.get("code"), why,
+                                                      (t.get("sid") or "-")[:8])
+    fd = os.open(os.path.join(HANDOFF, proj + ".md"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.write(fd, line.encode("utf-8", "replace"))
+    finally:
+        os.close(fd)
+
+
+def _rows(path):
+    out = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for ln in f:
+                try:
+                    r = json.loads(ln)
+                except ValueError:
+                    continue
+                if isinstance(r, dict):
+                    out.append(r)
+    except OSError:
+        pass
+    return out
+
+
+def actions_today(now_):
+    day = int(now_ // 86400)
+    return sum(1 for r in _rows(ACTIONS_LOG)
+               if r.get("result") == "term" and isinstance(r.get("ts"), (int, float)) and int(r["ts"] // 86400) == day)
+
+
+def log_action(rule, pids, evidence, result, ts):
+    _mkdir(WATCH)
+    line = json.dumps({"ts": ts, "rule": rule, "pids": pids, "evidence": evidence, "result": result},
+                      separators=(",", ":")) + "\n"
+    fd = os.open(ACTIONS_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.write(fd, line.encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+def _reparented(p):
+    return p.get("ppid") == 1 or p.get("parent") in INIT_NAMES
+
+
+def _tail_file(args):
+    """The file a `tail -f/-F` command line follows (first file argument), else None. Same parser as
+    tf-watch-advise.tail_target, kept here so the stop rules never depend on an optional module."""
+    toks = (args or "").split()
+    if not toks or os.path.basename(toks[0]) != "tail":
+        return None
+    follow, files, skip = False, [], False
+    for tk in toks[1:]:
+        if skip:
+            skip = False
+        elif tk in ("-n", "-c", "-s", "--lines", "--bytes", "--pid", "--max-unchanged-stats"):
+            skip = True
+        elif tk.startswith("--"):
+            follow = follow or tk in ("--follow", "--follow=name", "--follow=descriptor")
+        elif tk.startswith("-") and len(tk) > 1:
+            follow = follow or bool(re.match(r"^-[A-Za-z]*[fF]", tk))
+        else:
+            files.append(tk.strip("\"'"))
+    return files[0] if follow and files else None
+
+
+_READERS = ("grep", "egrep", "fgrep", "cat", "tail", "head", "awk", "sed", "test", "[", "wc", "stat")
+
+
+def _until_files(args):
+    """Paths read by the condition of an `until ...; do ... sleep ...` loop run by a shell, else []."""
+    toks = (args or "").split()
+    if not toks or os.path.basename(toks[0]) not in ("bash", "sh", "zsh", "dash"):
+        return []
+    m = re.search(r"\buntil\b(.*?);\s*do\b(.*)", args or "")
+    if not m or "sleep" not in m.group(2):
+        return []
+    cond = m.group(1).split()
+    if not any(os.path.basename(c) in _READERS for c in cond):
+        return []
+    return [c.strip("\"'") for c in cond if c.strip("\"'").startswith("/")]
+
+
+def _is_watcher(p):
+    """tail -F / tail -f of a file, or an until-loop whose condition reads a file."""
+    a = p.get("args") or ""
+    return _tail_file(a) is not None or bool(_until_files(a))
+
+
+def _log_stale(p, now_):
+    a = p.get("args") or ""
+    f = _tail_file(a)
+    cands = [f] if f else _until_files(a)
+    for c in cands:
+        try:
+            st = os.stat(c)
+        except OSError:
+            continue
+        if not _stat.S_ISREG(st.st_mode) or st.st_mode & 0o111:  # a log is a regular, non-executable file
+            continue
+        return now_ - st.st_mtime > 2 * HARNESS_BASH_SILENCE
+    return False
+
+
+def _procs_for_stops(now_):
+    if _test():  # test-only seam: tests only ever look at processes of one named test session
+        sc = os.environ.get("TF_WATCH_REAP_SCOPE")
+        if not sc:
+            return []
+        return [p for p in list_procs(now_) if p.get("sid") == sc]
+    return list_procs(now_)
+
+
+def leftover_targets(now_):
+    """Processes that appeared in a finished `tf-watch run` job's group/session and outlived the job."""
+    cands = []
+    for t in list_tasks():
+        ex = t.get("exit")
+        if t.get("source") == "run" and (t.get("state") or "") in TERMINAL and isinstance(ex, dict) and \
+                isinstance(t.get("pgid"), int) and t["pgid"] > 1 and 30 <= now_ - (ex.get("at") or 0) <= 86400:
+            cands.append(t)
+    out = []
+    if not cands:
+        return out
+    idx = _proc_index(now_)
+    for t in cands:
+        pg, at = t["pgid"], t["exit"].get("at") or 0
+        for p in idx:
+            if (p["pgrp"] == pg or p["sess"] == pg) and p["pid"] != os.getpid() and p["pgrp"] != os.getpgrp() and \
+                    (t.get("startedAt") or 0) - 5 <= p["start_ts"] <= at + 5:
+                try:
+                    with open("/proc/%d/comm" % p["pid"], encoding="utf-8", errors="replace") as f:
+                        c0 = f.read().strip()
+                except OSError:  # macOS: no /proc
+                    c0 = os.path.basename(_ps(["-o", "comm=", "-p", str(p["pid"])]).strip())
+                out.append({"pid": p["pid"], "start": p["start"] or read_start(p["pid"]), "rule": "leftover",
+                            "sid": t.get("sid"), "cmd0": c0, "evidence": "left over by job " + t["id"]})
+    return out
+
+
+def stop_targets(now_, manual=False, procs=None, rows=None):
+    """The fixed list of things that may be stopped: [{pid, start, rule, sid, cmd0, evidence}].
+    (a) orphan: reparented process of a gone session; (b) leftover of a finished run job; (c) tail: stuck
+    tail -F / until-loop. manual=True (reap --yes by hand) accepts every listed orphan row."""
+    if procs is None:
+        procs = _procs_for_stops(now_)
+    live, ok = live_sessions()
+    byp = {p["pid"]: p for p in procs}
+    if rows is None:
+        rows = orphan_scan(now_, procs=procs, save=False)
+    out = []
+    for r in rows:
+        p = byp.get(r["pid"])
+        if p and _reparented(p) and (manual or (r["reason"] == "session gone" and r["orphan"])):
+            out.append({"pid": p["pid"], "start": p.get("start") or read_start(p["pid"]), "rule": "orphan",
+                        "sid": p.get("sid"), "cmd0": r["cmd0"], "evidence": "%s, age %s" % (r["reason"], fmt_age(r["age"]))})
+    for p in procs:
+        if _is_watcher(p) and _reparented(p):
+            gone = bool(ok and p.get("sid") and p["sid"] not in live)
+            if gone or _log_stale(p, now_):
+                args = (p.get("args") or "").split()
+                out.append({"pid": p["pid"], "start": p.get("start") or read_start(p["pid"]), "rule": "tail",
+                            "sid": p.get("sid"), "cmd0": os.path.basename(args[0])[:40],
+                            "evidence": "session gone" if gone else "target log stale"})
+    out.extend(leftover_targets(now_))
+    return out
+
+
+def _load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            v = json.load(f)
+        return v if isinstance(v, type(default)) else default
+    except (OSError, ValueError):
+        return default
+
+
+def do_stop(target, rule, manual=False, expect_start=None, now_=None):
+    """Send the first signal of a safe stop. target = task dict (R4/R5 kill of a safeKill run/register job, whole
+    group) or pid int (orphan | tail | leftover, one process, must be on the fixed target list). True if signalled.
+    Never signals from the test fake table, own pgid, pgid <= 1, harness/registry tasks, or past the daily cap."""
+    if _fake_table() is not None:
+        return False
+    if now_ is None:
+        now_ = now()
+    if isinstance(target, dict):
+        return _stop_task(target, rule, now_)
+    if isinstance(target, int) and not isinstance(target, bool):
+        return _stop_pid(target, rule, manual, expect_start, now_)
+    return False
+
+
+def _stop_task(t, rule, now_):
+    pid, pg = t.get("pid"), t.get("pgid")
+    if not t.get("safeKill") or t.get("source") not in ("run", "register"):
+        return False
+    if not (isinstance(pid, int) and pid > 1 and pg == pid and pg != os.getpgrp() and t.get("pidStart") is not None):
+        return False
+    alive, start = real_proc(pid)
+    if not alive or str(start) != str(t["pidStart"]):
+        return False
+    if actions_today(now_) >= ACTION_CAP:
+        return False
+    try:
+        os.killpg(pg, signal.SIGTERM)
+    except OSError:
+        return False
+    cur = load_task(t["id"]) or dict(t)
+    cur["state"], cur["stateAt"] = "kill_pending", now_
+    # atReal is the real wall clock at TERM time (now_ may be the test clock): kill_step uses it to tell the group
+    # members that existed at TERM time from processes that joined the pgid later
+    cur["killed"] = {"at": now_, "atReal": time.time(), "sig": "TERM", "rule": rule, "noticed": False}
+    try:
+        save_task(cur)
+    except (OSError, ValueError):
+        pass
+    log_action(rule, [pid], "pgid %d" % pg, "term", now_)
+    return True
+
+
+def _stop_pid(pid, rule, manual, expect_start, now_):
+    if pid <= 1 or pid == os.getpid():
+        return False
+    try:
+        if os.getpgid(pid) == os.getpgrp():
+            return False
+    except OSError:
+        return False
+    tg = None
+    for c in stop_targets(now_, manual):
+        if c["pid"] == pid and c["rule"] == rule:
+            tg = c
+            break
+    if tg is None:
+        return False
+    alive, start = real_proc(pid)
+    if not alive or str(start) != str(tg["start"]):
+        return False
+    if expect_start is not None and str(expect_start) != str(start):
+        return False
+    if actions_today(now_) >= ACTION_CAP:
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return False
+    rp = _load_json(REAPING, {})
+    rp[str(pid)] = {"start": start, "at": now_, "rule": rule}
+    write_json_atomic(REAPING, rp)
+    log_action(rule, [pid], tg["evidence"], "term", now_)
+    nid = "pid%d" % pid
+    append_notice(nid, tg.get("sid"), "reaped", None, "%s: %s, stopped %s" % (rule, tg["evidence"], tg["cmd0"]), now_)
+    _alert("reaped", nid, tg.get("sid"), tg["cmd0"], "%s: %s" % (rule, tg["evidence"]))
+    return True
+
+
+def _kill_targets(t, k):
+    """{pid: start marker} of the processes a kill_pending task may still be SIGKILLed through: the leader when its
+    start marker still matches pidStart, plus group members that started at or before the TERM (killed.atReal). A
+    process that joined the pgid later (pid reuse) is never one of them. Without atReal members cannot be told
+    apart, so only the verified leader counts."""
+    out = {}
+    pid, pg = t.get("pid"), t.get("pgid")
+    alive, start = real_proc(pid)
+    if alive and t.get("pidStart") is not None and str(start) == str(t["pidStart"]):
+        out[pid] = start
+    at = k.get("atReal")
+    if isinstance(at, (int, float)) and not isinstance(at, bool) and isinstance(pg, int) and pg > 1 and \
+            pg != os.getpgrp():
+        for p in _proc_index(now()):
+            if p["pgrp"] != pg or p["pid"] == os.getpid() or p["pid"] in out or p["start_ts"] > at + 1.5:
+                continue
+            marker = p["start"] or real_proc(p["pid"])[1]
+            if marker is not None:
+                out[p["pid"]] = marker
+    return out
+
+
+def _kill_verified(pid, marker):
+    """SIGKILL one process, only if it is still the process that was listed."""
+    alive, start = real_proc(pid)
+    if not alive or str(start) != str(marker):
+        return False
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        return False
+    return True
+
+
+def kill_step(now_):
+    """Second half of every safe stop: SIGKILL after the grace, then close the task (state killed). Signals verified
+    pids one by one; never a whole process group (the pgid may belong to someone else by now, also after a restart
+    or reboot)."""
+    for t in list_tasks():
+        if t.get("state") != "kill_pending":
+            continue
+        k = t.get("killed") if isinstance(t.get("killed"), dict) else {}
+        pid = t.get("pid")
+        targets = _kill_targets(t, k)
+        if targets and not k.get("killedAt"):
+            if now_ - (k.get("at") or now_) < GRACE:
+                continue
+            for tp, marker in sorted(targets.items()):
+                _kill_verified(tp, marker)
+            k["sig"], k["killedAt"] = "KILL", now_
+            update_task(t["id"], killed=k)
+            log_action(k.get("rule") or "?", sorted(targets), "grace over", "kill", now_)
+            if pid in targets:
+                _wait_gone(pid, 1.0)
+            targets = _kill_targets(t, k)
+        if targets:
+            continue
+        cur = load_task(t["id"])
+        if cur is None or cur.get("state") != "kill_pending":
+            continue
+        if not isinstance(cur.get("exit"), dict):
+            cur["exit"] = {"code": None, "signal": "killed", "timedOut": False, "at": now_}
+        cur["state"], cur["stateAt"] = "killed", now_
+        save_task(cur)
+    rp = _load_json(REAPING, {})
+    if rp:
+        keep = {}
+        for spid, e in rp.items():
+            alive, start = real_proc(int(spid))
+            if not alive or str(start) != str(e.get("start")):
+                continue
+            if now_ - (e.get("at") or now_) >= GRACE:
+                try:
+                    os.kill(int(spid), signal.SIGKILL)
+                except OSError:
+                    pass
+                log_action(e.get("rule") or "?", [int(spid)], "grace over", "kill", now_)
+                continue
+            keep[spid] = e
+        if keep != rp:
+            write_json_atomic(REAPING, keep)
+
+
+def killed_notices(now_):
+    """One notice (and alert) per killed task, whoever recorded the end (this daemon or the run wrapper)."""
+    for t in list_tasks():
+        k = t.get("killed")
+        if isinstance(k, dict) and not k.get("noticed") and t.get("state") == "killed":
+            why = "%s (%s)" % (k.get("rule") or "stop", k.get("sig") or "TERM")
+            if append_notice(t["id"], t.get("sid"), "killed", None, why, now_) is None:
+                continue  # lock busy: stay un-noticed, try again next loop
+            k["noticed"] = True
+            if update_task(t["id"], killed=k) is None:
+                continue
+            _alert("killed", t["id"], t.get("sid"), t.get("cmd0"), why)
+            _handoff_if_dead(t, "killed", why, now_)
+
+
+def _handoff_if_dead(t, new, why, now_):
+    live, ok = live_sessions()
+    if ok and t.get("sid") and t["sid"] not in live and new in TERMINAL:
+        try:
+            handoff_add(t, new, why, now_)
+        except OSError:
+            pass
+
+
+# ---- daemon: notices/findings files, rotation ----
+
+def rotate_jsonl(path, lockpath, now_, max_lines=500, max_age=7 * 86400):
+    """Keep at most max_lines lines no older than max_age; always keep the last line so seq continues."""
+    fd = lock_retry(lockpath)
+    if fd is None:
+        return False
+    try:
+        try:
+            with open(path, "rb") as f:
+                lines = [ln for ln in f.read().decode("utf-8", "replace").splitlines() if ln.strip()]
+        except OSError:
+            return False
+        keep = []
+        for ln in lines:
+            try:
+                ts = float(json.loads(ln).get("ts") or 0)
+            except (ValueError, AttributeError, TypeError):
+                continue
+            if now_ - ts <= max_age:
+                keep.append(ln)
+        keep = keep[-max_lines:]
+        if not keep and lines:
+            keep = lines[-1:]
+        elif lines and lines[-1] not in keep[-1:]:
+            keep = (keep + lines[-1:])[-max_lines:]
+        if keep == lines:
+            return False
+        tmp = "%s.tmp.%d" % (path, os.getpid())
+        nfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(nfd, "w", encoding="utf-8") as f:
+            f.write("\n".join(keep) + "\n")
+        os.replace(tmp, path)
+        return True
+    finally:
+        os.close(fd)
+
+
+def append_finding(tid, sid, pattern, severity, line, ts):
+    fd = lock_retry(FINDINGS_LOCK)
+    if fd is None:
+        return None
+    try:
+        seq = _last_seq(FINDINGS) + 1
+        row = json.dumps({"seq": seq, "ts": ts, "id": tid, "sid": sid, "pattern": pattern, "severity": severity,
+                          "line": line}, separators=(",", ":")) + "\n"
+        nfd = os.open(FINDINGS, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(nfd, row.encode("utf-8"))
+        finally:
+            os.close(nfd)
+        return seq
+    finally:
+        os.close(fd)
+
+
+# ---- daemon: loop ----
+
+def acquire_daemon_lock():
+    _mkdir(WATCH)
+    fd = os.open(DAEMON_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def sd_notify(msg):
+    p = os.environ.get("NOTIFY_SOCKET")
+    if not p:
+        return
+    if p[0] == "@":
+        p = "\0" + p[1:]
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            s.sendto(msg.encode("ascii"), p)
+        finally:
+            s.close()
+    except OSError:
+        pass
+
+
+def _version():
+    try:
+        p = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", ".claude-plugin", "plugin.json")
+        with open(p, encoding="utf-8") as f:
+            return str(json.load(f).get("version") or "?")
+    except (OSError, ValueError, AttributeError):
+        return "?"
+
+
+def _py_cmd(fname, *args):
+    p = os.path.join(bin_dir(), fname)
+    return [sys.executable, "-I", p] + list(args) if os.path.isfile(p) else None
+
+
+def _run_tuning():
+    cmds = [c for c in (_py_cmd("tf-doctor", "probe", "--save"), _py_cmd("tf-metrics", "ingest-watch"),
+                        _py_cmd("tf-tune", "tick", "--quiet")) if c]
+    rec = os.environ.get("TF_WATCH_TUNE_RUN") if _test() else None  # test-only seam: record, do not run
+    if rec:
+        with open(rec, "a", encoding="utf-8") as f:
+            for c in cmds:
+                f.write(json.dumps(c) + "\n")
+        return
+
+    def work():
+        for c in cmds:
+            try:
+                subprocess.run(c, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=120)
+            except (OSError, subprocess.SubprocessError):
+                pass
+    threading.Thread(target=work, daemon=True).start()
+
+
+class Daemon:
+    def __init__(self):
+        self.conf = {}
+        self.last_now = self.last_mono = None
+        self.interval = 15.0
+        self.last_stop = self.last_rot = self.last_purge = self.last_budget = None
+        self.tail_seen = set()
+        self.wait_load = False
+        self.force = False
+        self.ver = _version()
+        self.fails = 0        # sections that raised in the current loop
+        self.fail_streak = 0  # consecutive loops with at least one failed section
+        self.task_fails = {}  # task id -> consecutive loops whose scan of that task raised
+
+    def section(self, fn, *a):
+        try:
+            return fn(*a)
+        except Exception as e:  # noqa: BLE001  one broken section must not stop the loop or the heartbeat
+            self.fails += 1
+            print("tf-watchd: %s failed: %s: %s" % (fn.__name__, type(e).__name__, e), file=sys.stderr)
+            return None
+
+    # -- clock jump
+    def wake(self, now_, jump):
+        self.conf.clear()
+        for t in list_tasks():
+            if (t.get("state") or "running") in TERMINAL or t.get("state") == "kill_pending":
+                continue
+            upd = {"lastOutput": now_}
+            if t.get("deadline"):
+                upd["deadline"] = t["deadline"] + jump
+            update_task(t["id"], **upd)
+
+    # -- harness / registry tasks into the store
+    def ingest(self, now_):
+        stored = {t["id"]: t for t in list_tasks()}
+        fresh = {}
+        for t in scan_harness(now_) + ingest_registry():
+            fresh.setdefault(t["id"], t)
+        for tid, f in fresh.items():
+            s = stored.get(tid)
+            if s is None:
+                ex = f.get("exit")
+                if isinstance(ex, dict) and now_ - (ex.get("at") or now_) > 600:  # old news: store, do not announce
+                    f["state"], f["stateAt"] = evaluate(f, None, now_)[0], ex.get("at") or now_
+                save_task(f)
+            elif s.get("source") == f.get("source") and (s.get("state") or "running") not in TERMINAL:
+                upd = {}
+                if isinstance(f.get("exit"), dict) and not s.get("exit"):
+                    upd["exit"] = f["exit"]
+                lo = max(s.get("lastOutput") or 0, f.get("lastOutput") or 0)
+                if lo != (s.get("lastOutput") or 0):
+                    upd["lastOutput"] = lo
+                if f.get("note") != s.get("note"):
+                    upd["note"] = f.get("note")
+                if upd:
+                    update_task(tid, **upd)
+        for tid, s in stored.items():
+            if s.get("source") in ("harness", "registry") and tid not in fresh and \
+                    (s.get("state") or "running") not in TERMINAL:
+                update_task(tid, state="gone", stateAt=now_)  # file deleted / dangling / left the registry: silent
+
+    def purge(self, now_):
+        for t in list_tasks():
+            if (t.get("state") or "") in TERMINAL and now_ - (t.get("stateAt") or now_) > 7 * 86400:
+                try:
+                    os.unlink(task_path(t["id"]))
+                except OSError:
+                    pass
+
+    # -- transitions
+    def why(self, tr, now_):
+        t, new, r = tr["task"], tr["new"], tr["reason"]
+        if new == "stuck":
+            base = "past deadline" if r == "deadline" else "silent %s" % fmt_age(now_ - _last_activity(t))
+            return base + triage_text(t["id"], now_)
+        if new in ("done", "failed"):
+            ex = t.get("exit") if isinstance(t.get("exit"), dict) else {}
+            return "exit rc %s" % ex.get("code") if ex.get("code") is not None else "exit %s" % (ex.get("signal") or "")
+        return r or new
+
+    def notify(self, trs, now_):
+        """Write the notice of every transition, new ones and ones left pending by an earlier loop. pendingNotice is
+        cleared only after append_notice returned a seq; a busy lock leaves it for the next loop."""
+        todo, seen = list(trs), {tr["task"]["id"] for tr in trs}
+        for t in list_tasks():
+            pn = t.get("pendingNotice")
+            if isinstance(pn, dict) and t["id"] not in seen:
+                todo.append({"id": t["id"], "old": None, "new": pn.get("new") or t.get("state"),
+                             "reason": pn.get("reason"), "task": t})
+        for tr in todo:
+            new, t = tr["new"], tr["task"]
+            if not owes_notice(t, new):
+                if t.get("pendingNotice"):
+                    update_task(t["id"], pendingNotice=None)
+                continue
+            ex = t.get("exit") if isinstance(t.get("exit"), dict) else {}
+            why = self.why(tr, now_)
+            if append_notice(t["id"], t.get("sid"), new, ex.get("code"), why, now_) is None:
+                continue
+            if t.get("pendingNotice"):
+                update_task(t["id"], pendingNotice=None)
+            if new in ("stuck", "lost", "killed"):
+                _alert(new, t["id"], t.get("sid"), t.get("cmd0"), why)
+            if new in TERMINAL:
+                _handoff_if_dead(t, new, why, now_)
+
+    def triage(self, now_):
+        """R8: at most TRIAGE_LOOP_MAX calls per loop; the verdict only annotates the later stuck notice, it never stops anything."""
+        if not os.environ.get("TF_WATCH_LLM_URL", "").strip():
+            return  # AI triage is off by default
+        calls = 0
+        for t in list_tasks():
+            if not triage_unclear(t, now_):
+                continue
+            old = t.get("triage") if isinstance(t.get("triage"), dict) else {}
+            if now_ - (old.get("at") or 0) < TRIAGE_GAP:
+                continue
+            v = triage_ask(t, now_)
+            rec = {"verdict": (v or {}).get("verdict", "unknown"), "reason": (v or {}).get("reason", ""), "at": now_}
+            update_task(t["id"], triage=rec)
+            calls += 1
+            if calls >= TRIAGE_LOOP_MAX:
+                return
+
+    def realerts(self, now_):
+        for t in list_tasks():
+            if t.get("state") == "stuck" and not t.get("realerted") and realert_due(t, now_) and \
+                    now_ - (t.get("stateAt") or now_) >= silence_limit(t):
+                update_task(t["id"], realerted=True)
+                why = "still silent %s" % fmt_age(now_ - _last_activity(t))
+                append_notice(t["id"], t.get("sid"), "stuck", None, why, now_)
+                _alert("stuck", t["id"], t.get("sid"), t.get("cmd0"), why)
+
+    def kill_due(self, now_):
+        for t in list_tasks():
+            if t.get("state") != "stuck" or not t.get("safeKill") or t.get("killed") or \
+                    t.get("source") not in ("run", "register"):
+                continue
+            lim = silence_limit(t)
+            if t.get("deadline") and now_ > t["deadline"]:
+                do_stop(t, "R4", now_=now_)
+            elif lim > 0 and now_ - _last_activity(t) > lim:
+                do_stop(t, "R5", now_=now_)
+
+    # -- advice
+    def findings(self, now_):
+        adv = _mod("tf_watch_advise", "tf-watch-advise")
+        if adv is None:
+            return
+        tasks = list_tasks()
+        try:
+            fs = adv.scan(now_, tasks)
+        except Exception as e:  # noqa: BLE001
+            print("tf-watchd: advise.scan failed: %s" % e, file=sys.stderr)
+            return
+        acts = getattr(adv, "ACTIONS", None)
+        acts = acts if isinstance(acts, dict) else {}
+        seen_p = os.path.join(WATCH, "findings-seen.json")
+        seen = _load_json(seen_p, {})
+        states = {t["id"]: t.get("state") for t in tasks}
+        for f in fs or []:
+            if not isinstance(f, dict) or not f.get("id") or not f.get("pattern"):
+                continue
+            key = "%s|%s" % (f["id"], f["pattern"])
+            st = states.get(f["id"])
+            if key in seen and seen[key] == st:
+                continue
+            seen[key] = st
+            try:
+                sev = max(1, min(3, int(f.get("severity") or 1)))
+            except (TypeError, ValueError):
+                sev = 1
+            line = str(f.get("line") or "")[:240]
+            append_finding(f["id"], f.get("sid"), f["pattern"], sev, line, now_)
+            if sev >= 2:
+                _alert("advice", f["id"], f.get("sid"), f["pattern"], line)
+            act = acts.get(f["pattern"])
+            if act in ("stop_tail", "reap"):
+                self.force = True
+            elif act == "handoff":
+                ft = load_task(f["id"])
+                if ft is not None:
+                    live, sok = live_sessions()
+                    if sok and ft.get("sid") and ft["sid"] not in live:
+                        try:
+                            handoff_add(ft, ft.get("state") or "running", line, now_)
+                        except OSError:
+                            pass
+        seen = {k: v for k, v in seen.items() if k.split("|")[0] in states}
+        write_json_atomic(seen_p, seen)
+
+    def inbox(self, now_):
+        d = os.path.join(WATCH, "inbox")
+        try:
+            names = sorted(os.listdir(d))[:200]
+        except OSError:
+            return
+        for nm in names:
+            p = os.path.join(d, nm)
+            rec = _load_json(p, {})
+            tid = rec.get("backgroundTaskId")
+            cmd = rec.get("cmd")
+            if valid_id(tid) and isinstance(cmd, str) and cmd.split():
+                t = load_task(tid)
+                if t is not None and t.get("source") == "harness":
+                    update_task(tid, cmd0=cmd0_of(cmd))
+            m_ = re.search(r"-(\d+(?:\.\d+)?)\.json$", nm)
+            ts = float(m_.group(1)) if m_ else None
+            if ts is not None and now_ - ts < 600:
+                continue  # advise.scan reads new records itself; only files older than 10 min are removed
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+    # -- safe stops (orphans, tails, job leftovers)
+    def stops(self, now_, m):
+        if not self.force and self.last_stop is not None and m - self.last_stop < 30:
+            return
+        self.force = False
+        self.last_stop = m
+        procs = _procs_for_stops(now_)
+        rows = orphan_scan(now_, procs=procs, save=True)
+        al_p = os.path.join(WATCH, "alerted.json")
+        al = _load_json(al_p, {})
+        byp = {p["pid"]: p for p in procs}
+        live_keys = set()
+        for r in rows:
+            p = byp.get(r["pid"])
+            key = "orphan:%d:%s" % (r["pid"], (p or {}).get("start"))
+            live_keys.add(key)
+            if r["orphan"] and key not in al:
+                al[key] = now_
+                _alert("orphan", "pid%d" % r["pid"], r["sid"], r["cmd0"], "%s, age %s" % (r["reason"], fmt_age(r["age"])))
+        al = {k: v for k, v in al.items() if k in live_keys}
+        write_json_atomic(al_p, al)
+        cur_tail = set()
+        for tg in stop_targets(now_, False, procs, rows):
+            if tg["rule"] == "tail":
+                key = (tg["pid"], str(tg["start"]))
+                cur_tail.add(key)
+                if key not in self.tail_seen:  # needs two passes in a row
+                    continue
+            do_stop(tg["pid"], tg["rule"], expect_start=tg["start"], now_=now_)
+        self.tail_seen = cur_tail
+
+    # -- housekeeping
+    def maintenance(self, now_, m):
+        if self.last_rot is None or m - self.last_rot >= 600:
+            self.last_rot = m
+            rotate_jsonl(NOTICES, NOTICES_LOCK, now_)
+            rotate_jsonl(FINDINGS, FINDINGS_LOCK, now_)
+        if self.last_purge is None or m - self.last_purge >= 3600:
+            self.last_purge = m
+            self.purge(now_)
+        tp = os.path.join(WATCH, "tuning.json")
+        last = _load_json(tp, {}).get("last")
+        if not isinstance(last, (int, float)) or now_ - last >= 6 * 3600:
+            write_json_atomic(tp, {"last": now_})
+            _run_tuning()
+
+    def budget_wait(self, m):
+        if self.last_budget is None or m - self.last_budget >= 60:
+            self.last_budget = m
+            c = _py_cmd("tf-budget", "load")
+            self.wait_load = False
+            if c:
+                try:
+                    self.wait_load = subprocess.run(c, stdin=subprocess.DEVNULL, capture_output=True,
+                                                    timeout=5).returncode == 10
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        return self.wait_load
+
+    def once(self):
+        t_start = time.monotonic()
+        self.fails = 0
+        now_, m = now(), mono()
+        jump = 0 if self.last_now is None else (now_ - self.last_now) - (m - self.last_mono)
+        self.last_now, self.last_mono = now_, m
+        if jump > JUMP_SECS:
+            self.section(self.wake, now_, jump)
+        self.section(self.ingest, now_)
+        seen = set()
+
+        def hold(task, new, reason):
+            """A stuck/lost verdict needs 2 consecutive scans at least half an interval apart (monotonic)."""
+            if new not in ("stuck", "lost") or reason in ("pid gone", "zombie", "exit"):
+                return False
+            tid = task["id"]
+            seen.add(tid)
+            ent = self.conf.get(tid)
+            if ent is None:
+                self.conf[tid] = m
+                return True
+            if m - ent < self.interval / 2.0:
+                return True
+            del self.conf[tid]
+            return False
+        bad = []
+        trs = self.section(scan_once, now_, hold, bad) or []
+        # a task whose scan raises every loop is not a failed section (no restart loop) but check must see it
+        self.task_fails = {i: self.task_fails.get(i, 0) + 1 for i in bad}
+        self.conf = {k: v for k, v in self.conf.items() if k in seen}
+        self.section(self.triage, now_)
+        self.section(self.notify, trs, now_)
+        self.section(self.realerts, now_)
+        self.section(self.kill_due, now_)
+        self.section(kill_step, now_)
+        self.section(killed_notices, now_)
+        self.section(guard_step, now_)
+        self.section(self.findings, now_)
+        self.section(flake_tick, now_)
+        for tick_fn in (lease_tick, outcomes_tick, wallet_tick, fleet_tick, research_tick, inventory_tick, improve_tick):
+            self.section(tick_fn, now_)
+        self.section(self.inbox, now_)
+        self.section(self.stops, now_, m)
+        self.section(self.maintenance, now_, m)
+        tasks = [t for t in list_tasks() if (t.get("state") or "running") not in TERMINAL]
+        seam = os.environ.get("TF_WATCH_LOOP_SEC") if _test() else None  # test-only seam
+        try:
+            self.interval = float(seam) if seam else None
+        except ValueError:
+            self.interval = None
+        if self.interval is None:
+            self.interval = (15.0 if tasks else 60.0) * (2 if self.budget_wait(m) else 1)
+        mods = self.section(module_states) or module_fallback()
+        self.fail_streak = self.fail_streak + 1 if self.fails else 0
+        hb = {"ts": now_, "pid": os.getpid(), "ver": self.ver, "interval": self.interval, "tasks": len(tasks),
+              "loopMs": int((time.monotonic() - t_start) * 1000), "fails": self.fails, "failStreak": self.fail_streak,
+              "taskFails": dict(sorted(self.task_fails.items(), key=lambda kv: (-kv[1], kv[0]))[:20]),
+              "modules": mods}
+        self.section(write_json_atomic, HEARTBEAT, hb)
+        if self.fail_streak < FAIL_STREAK_MAX:  # a daemon that keeps failing stops pinging: systemd restarts it
+            sd_notify("WATCHDOG=1")
+        return self.interval
+
+
+def _sleep(secs):
+    end = time.monotonic() + secs
+    while not _STOP and time.monotonic() < end:
+        time.sleep(min(0.25, max(0.0, end - time.monotonic())))
+
+
+def daemon_loop(max_loops=None, after_loop=None):
+    """Run the daemon passes. With max_loops: that many passes, no sleeping (tests). Returns the pass count."""
+    d = Daemon()
+    n = 0
+    while not _STOP:
+        iv = d.once()
+        if after_loop is not None:
+            after_loop(n)
+        n += 1
+        if max_loops is not None:
+            if n >= max_loops:
+                break
+        else:
+            _sleep(iv)
+    return n
+
+
+def cmd_daemon(a):
+    fd = acquire_daemon_lock()
+    if fd is None:
+        die("tf-watchd is already running (daemon.lock is held)", 6)
+    for s in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(s, lambda *_: _STOP.append(1))
+    sd_notify("READY=1")
+    daemon_loop()
+    sd_notify("STOPPING=1")
+    return 0
+
+
+# ---- wait / check / reap / advise ----
+
+def wait_max(v):
+    if v is None:
+        return 120
+    try:
+        n = int(float(v))
+    except (TypeError, ValueError):
+        die("--max wants a number of seconds")
+    if n < 1:
+        die("--max must be at least 1")
+    return min(n, 540)
+
+
+def _wait_find(tid):
+    t = load_task(tid)
+    if t is not None:
+        return t
+    for t in ingest_registry() + scan_harness(now()):
+        if t["id"] == tid:
+            return t
+    return None
+
+
+def cmd_wait(a):
+    if not a.id:
+        die("usage: tf-watch wait <id> [--max S]")
+    cap = wait_max(a.max)
+    if _wait_find(a.id) is None:
+        die("unknown task: " + a.id)
+    t0 = time.monotonic()
+    mem = {}
+    while True:
+        t = _wait_find(a.id)
+        if t is None:
+            print("%s gone" % a.id)
+            return 11
+        t = dict(t)
+        for k, v in mem.items():
+            t[k] = v
+        now_ = now()
+        st = t.get("state") or "running"
+        new, reason = st, None
+        if st not in TERMINAL:
+            proc = proc_info(t) if _has_pid(t) else None
+            upd = track(t, proc, now_)
+            t.update(upd)
+            mem.update(upd)
+            new, reason, _ = evaluate(t, proc, now_, build_ctx([t], now_))
+        if new in TERMINAL or new == "stuck":
+            print("%s %s%s" % (a.id, new, " (%s)" % reason if reason else ""))
+            return 0 if new == "done" else 10 if new == "failed" else 11
+        left = cap - (time.monotonic() - t0)
+        if left <= 0:
+            print("%s still %s after %ds" % (a.id, new, cap))
+            return 12
+        time.sleep(min(1.0, left))
+
+
+def _unit_problem():
+    seam = os.environ.get("TF_WATCH_CHECK_UNIT") if _test() else None  # test-only seam
+    if seam:
+        return "unit tf-watchd is inactive" if seam == "inactive" else None
+    env = dict(os.environ)
+    env.setdefault("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid())
+    try:
+        if sys.platform == "darwin":
+            r = subprocess.run(["launchctl", "list", "com.tierflow.watchd"], capture_output=True, timeout=10)
+            return None if r.returncode == 0 else "unit com.tierflow.watchd is not loaded"
+        r = subprocess.run(["systemctl", "--user", "is-active", "tf-watchd"], capture_output=True, text=True,
+                           timeout=10, env=env)
+        s = r.stdout.strip()
+        return None if s == "active" else "unit tf-watchd is %s" % (s or "not active")
+    except (OSError, subprocess.SubprocessError):
+        return None  # no service manager to ask: do not guess
+
+
+def cmd_check(a):
+    if not os.path.exists(INSTALLED):
+        print("tf-watchd: not installed (tf-watch-svc install)")
+        return 3
+    problems, warns = [], []
+    u = _unit_problem()
+    if u:
+        problems.append(u)
+    hb = _load_json(HEARTBEAT, {})
+    if not hb:
+        problems.append("heartbeat missing or unreadable")
+    else:
+        iv = hb.get("interval") if isinstance(hb.get("interval"), (int, float)) and hb["interval"] > 0 else 60
+        age = now() - (hb.get("ts") or 0)
+        if age > 3 * iv:
+            problems.append("heartbeat older than 3 intervals (%ds)" % age)
+        streak = hb.get("failStreak")
+        if isinstance(streak, int) and not isinstance(streak, bool) and streak >= FAIL_STREAK_MAX:
+            problems.append("daemon sections failing for %d loops in a row" % streak)
+        tf_ = hb.get("taskFails")
+        if isinstance(tf_, dict):
+            for k_, v_ in sorted(tf_.items(), key=lambda kv: str(kv[0])):
+                if isinstance(v_, int) and not isinstance(v_, bool) and v_ >= TASK_FAIL_MAX:
+                    problems.append("task %s scan failing %d loops" % (re.sub(r"[^\w.@:-]", "?", str(k_))[:64], v_))
+        mods = hb.get("modules")
+        if isinstance(mods, dict):
+            for k_, v_ in sorted(mods.items()):
+                if v_ == "failed":
+                    problems.append("module %s failed to load" % k_)
+    fd = acquire_daemon_lock()
+    if fd is not None:
+        os.close(fd)
+        problems.append("daemon.lock is not held: the daemon is not running")
+    hj = os.environ.get("TF_WATCH_HOOKS_JSON") if _test() else None  # test-only seam
+    hj = hj or os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "hooks", "hooks.json")
+    if os.path.isfile(hj):
+        try:
+            with open(hj, encoding="utf-8") as f:
+                hooks = json.load(f).get("hooks", {})
+            for ev in ("UserPromptSubmit", "PostToolUse"):
+                if ev not in hooks:
+                    problems.append("hooks.json lacks %s" % ev)
+        except (OSError, ValueError, AttributeError):
+            problems.append("hooks.json unreadable")
+    else:
+        warns.append("hooks.json not found")
+    if not os.access(WATCH, os.W_OK | os.X_OK):
+        problems.append("state dir %s not writable" % WATCH)
+    if not harness_dir_found():
+        warns.append("harness dir not found (harness tasks are not tracked)")
+    for w_ in warns:
+        print("tf-watchd: warn: " + w_)
+    for p_ in problems:
+        print("tf-watchd: " + p_)
+    if problems:
+        return 4
+    print("tf-watchd: ok")
+    return 0
+
+
+def cmd_reap(a):
+    if not a.pids:
+        die("usage: tf-watch reap <pid>... [--yes]")
+    now_ = now()
+    by = {}
+    for tg in stop_targets(now_, manual=True):
+        by.setdefault(tg["pid"], tg)
+    rc = 0
+    for pid in a.pids:
+        tg = by.get(pid)
+        if tg is None:
+            print("pid %d: not a listed orphan, stuck watcher or job leftover; skipped" % pid)
+            rc = 6
+        elif not a.yes:
+            print("would stop pid=%d rule=%s cmd0=%s sid8=%s (%s); add --yes to do it" % (
+                pid, tg["rule"], tg["cmd0"] or "-", (tg.get("sid") or "-")[:8], tg["evidence"]))
+        elif do_stop(pid, tg["rule"], manual=True, expect_start=tg["start"], now_=now_):
+            print("pid %d: stopped (SIGTERM, SIGKILL after %ds if it stays)" % (pid, GRACE))
+        else:
+            print("pid %d: refused (changed since listing, or daily cap)" % pid)
+            rc = 6
+    return rc
+
+
+def cmd_advise(rest):
+    p = os.path.join(bin_dir(), "tf-watch-advise")
+    if not os.path.isfile(p):
+        print("tf-watch: advise is not installed", file=sys.stderr)
+        return 3
+    try:
+        return subprocess.call([sys.executable, "-I", p, "advise"] + list(rest))
+    except OSError as e:
+        die("advise failed: %s" % e)
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        die("usage: " + message)
+
+
+def build_parser():
+    p = Parser(prog="tf-watch", description="track background tasks")
+    sub = p.add_subparsers(dest="cmd", parser_class=Parser)
+    r = sub.add_parser("run")
+    r.add_argument("--id")
+    r.add_argument("--sid")
+    r.add_argument("--safe-kill", action="store_true")
+    r.add_argument("--deadline")
+    r.add_argument("--silence")
+    g = sub.add_parser("register")
+    g.add_argument("--pid", type=int, required=True)
+    g.add_argument("--log")
+    g.add_argument("--id")
+    g.add_argument("--sid")
+    g.add_argument("--deadline")
+    g.add_argument("--silence")
+    g.add_argument("--safe-kill", action="store_true")
+    d = sub.add_parser("done")
+    d.add_argument("id")
+    d.add_argument("--rc", type=int, required=True)
+    s = sub.add_parser("status")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--sid")
+    s.add_argument("--orphans", action="store_true")
+    s.add_argument("id", nargs="?")
+    sub.add_parser("daemon")
+    wt = sub.add_parser("wait")
+    wt.add_argument("id", nargs="?")
+    wt.add_argument("--max")
+    sub.add_parser("check")
+    rp = sub.add_parser("reap")
+    rp.add_argument("pids", nargs="*", type=int)
+    rp.add_argument("--yes", action="store_true")
+    return p
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    cmd = None
+    if argv and argv[0] == "run" and "--" in argv:
+        i = argv.index("--")
+        argv, cmd = argv[:i], argv[i + 1:]
+    if argv and argv[0] == "advise":
+        return cmd_advise(argv[1:])
+    a = build_parser().parse_args(argv)
+    if a.cmd == "run":
+        return cmd_run(a, cmd)
+    if a.cmd == "register":
+        return cmd_register(a)
+    if a.cmd == "done":
+        return cmd_done(a)
+    if a.cmd == "status":
+        return cmd_status(a)
+    if a.cmd == "daemon":
+        return cmd_daemon(a)
+    if a.cmd == "wait":
+        return cmd_wait(a)
+    if a.cmd == "check":
+        return cmd_check(a)
+    if a.cmd == "reap":
+        return cmd_reap(a)
+    die("usage: tf-watch run|register|done|status|daemon|wait|check|reap|advise (see the file header)")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,4 @@
+============================= test session starts ==============================
+INTERNALERROR> Traceback (most recent call last):
+INTERNALERROR>   File "/venv/lib/python3.13/site-packages/_pytest/main.py", line 289, in wrap_session
+INTERNALERROR> RuntimeError: plugin crashed

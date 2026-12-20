@@ -1,0 +1,12 @@
+{"items":[
+ {"id":"n1","kind":"cron","name":"nightly-tests","scope":"system","source":"crontab","does":"autotest watcher for the nightly build","touches":{},"triggers":[{"type":"schedule","value":"0 2 * * *"}],"can_deny":false},
+ {"id":"n2","kind":"hook","name":"fmt","scope":"user","source":"x","does":"formats code","touches":{"files":["/work/other/path"]},"triggers":[{"type":"event","value":"PostToolUse"},{"type":"matcher","value":"Edit|Write"}],"can_deny":false},
+ {"id":"n3","kind":"skill","name":"watch","scope":"user","source":"x","does":"Plays a watch-list of videos","touches":{},"triggers":[{"type":"manual","value":"/watch"}],"can_deny":false},
+ {"id":"n4","kind":"hook","name":"mine-test-watch","scope":"user","source":"x","does":"test watch on save","touches":{},"triggers":[{"type":"event","value":"PostToolUse"},{"type":"matcher","value":"Edit"}],"can_deny":false},
+ {"id":"n5","kind":"hook","name":"unk1","scope":"user","source":"x","does":"autotest watcher","touches":{},"triggers":[{"type":"event","value":"unknown"}],"can_deny":false}
+],
+"tierflow":[
+ {"name":"tf-watch-off","tags":["test-watch"],"status":"failing","triggers":[{"type":"event","value":"PostToolUse"},{"type":"matcher","value":"Edit"}]},
+ {"name":"tf-watch-unk","tags":["test-watch"],"triggers":[{"type":"event","value":"unknown"}]},
+ {"name":"tf-watch-cron","tags":["test-watch"],"triggers":[{"type":"schedule","value":"*/10 * * * *"}]}
+]}

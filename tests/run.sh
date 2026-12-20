@@ -2,9 +2,23 @@
 # tierflow tests. No network, no claude CLI. Everything runs in a temp folder.
 # Run: /bin/bash tests/run.sh
 set -euo pipefail
-D="$(cd "$(dirname "$0")/.." && pwd)"; export TF_STATE="$(mktemp -d)"; H="$D/plugins/tierflow/hooks/tf-hook.py"; n=0
-export CLAUDE_CODE_SESSION_ID=s1 CLAUDE_PID=$$ PYTHONDONTWRITEBYTECODE=1 TF_TUNE_CMD=true  # no detached tuner during tests
+D="$(cd "$(dirname "$0")/.." && pwd)"
+# one private temp root for the whole run: every mktemp -d in a test lands under it and one EXIT trap removes it (TFT_EXTRA: dirs a test had to put elsewhere)
+TFT="$(mktemp -d "${TMPDIR:-/tmp}/tft.XXXXXX")"; export TMPDIR="$TFT"; TFT_EXTRA=""
+tf_cleanup(){ [ -z "${live-}" ] || kill "$live" 2>/dev/null || true; [ -z "${_tf_o-}" ] || [ ! -s "$_tf_o" ] || cat "$_tf_o"; rm -rf "$TFT"; for _x in ${TFT_EXTRA-}; do rm -rf "$_x"; done; }
+_tf_o=""
+trap tf_cleanup EXIT
+export TF_STATE="$(mktemp -d)"; : > "$TF_STATE/.tf-test-marker"; H="$D/plugins/tierflow/hooks/tf-hook.py"; n=0
+export CLAUDE_CODE_SESSION_ID=s1 CLAUDE_PID=$$ PYTHONDONTWRITEBYTECODE=1 TF_TUNE_CMD=true TF_TEST=1  # no detached tuner during tests; TF_TEST=1 plus the marker above opens the gated seams (TF_FAKE, TF_TUNE_CMD)
 ok(){ n=$((n+1)); }
+# tf_pre/tf_post wrap every sourced test file: it must parse (bash -n, catches 3.2 "bad substitution") and must run at least one check, else the run fails loudly
+tf_pre(){ local e; e="$("$BASH" -n "$1" 2>&1)" || { echo "FAIL: $1 does not parse under bash $BASH_VERSION: $e"; exit 1; }
+  case "$e" in *"bad substitution"*) echo "FAIL: $1: bad substitution: $e"; exit 1;; esac; _tf_n0=$n; _tf_o="$TFT/out.$n.$RANDOM"; : > "$_tf_o"; }
+tf_post(){ local c=$((n-_tf_n0)) s; cat "$_tf_o"
+  case "$(cat "$_tf_o")" in *"bad substitution"*) echo "FAIL: $1 printed bad substitution"; exit 1;; esac
+  # a file that counts its own checks (no ok calls) prints "N checks passed" or "N checks ok"
+  s="$(LC_ALL=C sed -n -E 's/.*[^0-9]([0-9]+) checks (passed|ok).*/\1/p' "$_tf_o" | tail -1)"; c=$((c+${s:-0})); rm -f "$_tf_o"; _tf_o=""
+  echo "FILECOUNT $(basename "$1") $c"; [ "$c" -gt 0 ] || { echo "FAIL: $1 reported 0 checks (n=$n n0=$_tf_n0 s=[${s-}] PATH=$PATH sed=$(command -v sed))"; exit 1; }; }
 eq(){ [ "$1" = "$2" ] || { echo "FAIL: $3: got [$1] want [$2]"; exit 1; }; ok; }
 has(){ [ "$#" = 3 ] && [ -n "$2" ] || { echo "FAIL: has() called wrong: $*"; exit 1; }; case "$1" in *"$2"*) ok;; *) echo "FAIL: $3: [$1] lacks [$2]"; exit 1;; esac; }
 R(){ python3 -I "$D/plugins/tierflow/bin/tf-route" "$@" 2>&1; }
@@ -204,7 +218,7 @@ allowed "H2 never blocks" subagent-stop "$receipt"
 
 # a second window must not take over or change the first window's mission.
 # CLAUDE_PID is the Claude Code process: same pid = same window (after /clear), another live pid = second window.
-sleep 120 & live=$!; trap 'kill "$live" 2>/dev/null || true' EXIT
+sleep 120 & live=$!; 
 true & dead=$!; wait "$dead"
 as(){ local sid="$1" pid="$2"; shift 2; CLAUDE_CODE_SESSION_ID="$sid" CLAUDE_PID="$pid" M "$@"; }
 refused(){ local label="$1" rc=0; shift; out="$(as "$@" 2>&1)" || rc=$?; eq "$rc" "2" "$label"; }
@@ -286,7 +300,10 @@ for groups in json.load(open(sys.argv[1]))["hooks"].values():
         for h in g["hooks"]: print(h["command"])' "$D/plugins/tierflow/hooks/hooks.json" > "$TF_STATE/cmds"
 while IFS= read -r c; do
   rc=0; printf '' | CLAUDE_PLUGIN_ROOT=/nonexistent /bin/sh -c "$c" >/dev/null 2>&1 || rc=$?
-  eq "$rc" "0" "missing hook file is not a block"
+  case "$c" in
+    *tf-switch.py*) eq "$rc" "2" "missing tf-switch.py hook file blocks (fail closed)";;
+    *) eq "$rc" "0" "missing hook file is not a block";;
+  esac
 done < "$TF_STATE/cmds"
 
 # workers: no Opus by default, all read your rules, graph and docs tools present
@@ -811,8 +828,21 @@ MW status DONE >/dev/null
 unset GIT_CONFIG_GLOBAL TF_COORD_DIR TF_PROJECT TF_LOAD TF_CORES TF_AVAIL_MB TF_CLOUD_CMD TF_GH
 
 . "$D/tests/v17.sh"
+. "$D/tests/v18.sh"
+. "$D/tests/v19.sh"
+. "$D/tests/v110.sh"
+# 1.11-1.15 files read a command status with `out="$(cmd)"; eq "$?" N` (no -e); a FAIL line and exit 1 still stop the run
+set +e
+. "$D/tests/v111.sh"
+. "$D/tests/v112.sh"
+. "$D/tests/v113.sh"
+. "$D/tests/v114.sh"
+. "$D/tests/v115.sh"
+. "$D/tests/v11x.sh"
+set -e
 
-eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$D/plugins/tierflow/.claude-plugin/plugin.json")" "1.7.0" "plugin version"
-eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"][0]["version"])' "$D/.claude-plugin/marketplace.json")" "1.7.0" "marketplace version"
+eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$D/plugins/tierflow/.claude-plugin/plugin.json")" "1.15.0" "plugin version"
+eq "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["plugins"][0]["version"])' "$D/.claude-plugin/marketplace.json")" "1.15.0" "marketplace version"
 has "$(grep '^CMDS=' "$D/install.sh")" "tf-bridge" "installer links tf-bridge"
+for _c in tf tierflow tf-stop tf-events tf-watch-guard tf-watch-flake tf-supervisor tf-switch tf-land tf-arbiter tf-arbiter-mcp tf-ladder tf-decisions tf-registry tf-shadow tf-lease tf-undo tf-voice tf-walk tf-units tf-fleet tf-collect tf-page tf-health tf-envelope tf-wallet tf-fable tf-accept tf-inventory tf-classify tf-takeover tf-improve tf-iface; do has "$(sed -n '/^CMDS=(/,/)$/p' "$D/install.sh")" " $_c" "installer links $_c"; done
 echo "all $n checks passed"

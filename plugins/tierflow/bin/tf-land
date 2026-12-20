@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""tf-land: run one hard-stop step through the switches. Python 3.9+, stdlib only.
+
+Usage: tf-land -- <command> [args...]
+
+Reads the command with the same classifier as hooks/tf-switch.py, then for each hard-stop item it finds:
+  - spend, floor and unreadable-opaque items are refused (rc 10), whatever the switch says
+  - a switch that is ON needs an exact owner permit (`tf-switch allow-once <pending-id>`); none -> pending item + rc 10
+  - a merge or deploy needs an arbiter verify record for the exact sha in <repo>/.tierflow/decisions/log.jsonl, under 24 h old
+  - before running it leaves a way back: merge -> tag tf-rollback/<switch>/<ts> at the old remote-tracking sha,
+    deploy -> tag tf-release/<ts> at HEAD, branch delete -> tag tf-backup/<branch>/<ts> (kept 7 days),
+    wipe-logs -> the files are copied to $TF_STATE/archive/<ts>/ first (up to 200 MB, else refused)
+  - the idempotency key (sha256 of switch|repo|remote|ref|sha, 12 chars) is marked done after a good run;
+    a repeat says "already done" and does nothing
+A permit is single use: it is marked used just before the command runs.
+Exit codes: 0 ok (or already done), 6 usage, 10 refused, otherwise the command's own code.
+Env: TF_STATE.
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True
+VERIFY_MAX_AGE = 24 * 3600
+ARCHIVE_MAX = 200 * 1024 * 1024
+NEEDS_VERIFY = ("merge-main", "merge-integration", "deploy")
+
+
+def _load_gate():
+    try:
+        ld = importlib.machinery.SourceFileLoader("tf_gate_land", os.path.join(os.path.dirname(os.path.abspath(__file__)), "tf_gate.py"))
+        sp = importlib.util.spec_from_loader("tf_gate_land", ld)
+        m = importlib.util.module_from_spec(sp)
+        ld.exec_module(m)
+        return m
+    except BaseException:  # noqa: BLE001
+        return None
+
+
+GATE = _load_gate()
+
+
+def load_hook():
+    p = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "hooks", "tf-switch.py"))
+    ld = importlib.machinery.SourceFileLoader("tf_switch_land", p)
+    sp = importlib.util.spec_from_loader("tf_switch_land", ld)
+    m = importlib.util.module_from_spec(sp)
+    ld.exec_module(m)
+    return m
+
+
+def say(msg):
+    sys.stdout.write("tf-land: " + msg + "\n")
+    sys.stdout.flush()
+
+
+def git(repo, *a):
+    p = subprocess.run(["git", "-C", repo] + list(a), capture_output=True, text=True)
+    return p.returncode, p.stdout.strip(), p.stderr.strip()
+
+
+def verify_ok(repo, sha):
+    path = os.path.join(repo, ".tierflow", "decisions", "log.jsonl")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(r, dict) or "mode" not in r or r.get("mode") == "outcome":
+                    continue  # outcome and {op} bookkeeping lines have no verify mode
+                if r.get("mode") == "verify" and r.get("verdict") == "accepted" and r.get("sha") == sha \
+                        and time.time() - float(r.get("ts", 0)) < VERIFY_MAX_AGE:
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def done_path(hook, key):
+    return os.path.join(hook.sw_dir(), "done", key + ".json")
+
+
+def tag_name(prefix):
+    return "%s/%s" % (prefix, time.strftime("%Y%m%dT%H%M%S"))
+
+
+def safety_nets(hook, it):
+    """-> (ok, note). Makes the way back before the command runs."""
+    sw, repo = it["switch"], it.get("repo")
+    ref = it.get("ref", "")
+    if sw in ("merge-main", "merge-integration", "force-push") and repo and ref.startswith("refs/heads/") and "*" not in ref:
+        branch = ref[len("refs/heads/"):]
+        remote = it.get("remote") or "origin"
+        rc, old, _ = git(repo, "rev-parse", "--verify", "-q", "refs/remotes/%s/%s^{commit}" % (remote, branch))
+        if rc == 0 and old:
+            git(repo, "tag", tag_name("tf-rollback/" + sw), old)
+            return True, "rollback tag at %s" % old[:10]
+        return True, "no earlier remote commit, so no rollback tag"
+    if sw == "deploy" and repo:
+        rc, head, _ = git(repo, "rev-parse", "HEAD")
+        if rc == 0:
+            git(repo, "tag", tag_name("tf-release"), head)
+            return True, "release tag at %s" % head[:10]
+    if sw == "delete" and repo and ref.startswith("refs/heads/"):
+        branch = ref[len("refs/heads/"):]
+        rc, tip, _ = git(repo, "rev-parse", "--verify", "-q", ref)
+        if rc == 0 and tip:
+            git(repo, "tag", "-m", "tf-land backup, keep until %s" % time.strftime("%Y-%m-%d", time.localtime(time.time() + 7 * 86400)),
+                tag_name("tf-backup/" + branch), tip)
+            return True, "backup tag for 7 days"
+    if sw == "wipe-logs" and ref and os.path.exists(ref):
+        size = 0
+        if os.path.isdir(ref):
+            for dp, _, fn in os.walk(ref):
+                size += sum(os.path.getsize(os.path.join(dp, x)) for x in fn if os.path.exists(os.path.join(dp, x)))
+        else:
+            size = os.path.getsize(ref)
+        if size > ARCHIVE_MAX:
+            return False, "log files are over 200 MB, too big to archive first"
+        dest = os.path.join(hook.state_dir(), "archive", time.strftime("%Y%m%dT%H%M%S"))
+        os.makedirs(dest, mode=0o700, exist_ok=True)
+        if os.path.isdir(ref):
+            shutil.copytree(ref, os.path.join(dest, os.path.basename(ref.rstrip("/")) or "logs"))
+        else:
+            shutil.copy2(ref, os.path.join(dest, os.path.basename(ref)))
+        return True, "logs archived to %s" % dest
+    return True, ""
+
+
+def main(argv):
+    if len(argv) < 2 or argv[0] != "--":
+        sys.stderr.write("usage: tf-land -- <command> [args...]\n")
+        return 6
+    cmd = argv[1:]
+    cwd = os.getcwd()
+    try:
+        hook = load_hook()
+        text = " ".join(shlex.quote(c) for c in cmd)
+        res = hook.classify("Bash", {"command": text}, cwd)
+        if res == "opaque":
+            say("refused: the command text cannot be read and holds a hard-stop word. Write it out in plain form.")
+            return 10
+        st = hook.load_state()
+        items = res
+        if items and all(os.path.exists(done_path(hook, hook.pending_id(i))) for i in items):
+            say("already done (%s)" % ", ".join(hook.pending_id(i) for i in items))
+            return 0
+        now = time.time()
+        permits = []
+        for it in items:
+            sw, key = it["switch"], hook.pending_id(it)
+            if sw in ("floor", "spend", "opaque"):
+                say("refused (%s): %s. %s" % (sw, it["why"], "Agents may not do this." if sw != "spend" else "Spending has no safe off switch yet."))
+                return 10
+            if it.get("remote_url") and (GATE is None or (not GATE.real_effects_allowed() and not GATE.local_remote(it["remote_url"]))):
+                say("refused: test mode pushes only to a local path under a temp folder, not to %s." % it["remote_url"][:60])
+                return 10
+            unresolved = it.get("sha") == "unresolved"
+            on = st["switches"].get(sw, "on") == "on"
+            if on or unresolved:
+                if not hook.permit_ok(it, now):
+                    hook.write_pending(it, text, os.environ.get("CLAUDE_SESSION_ID", ""))
+                    say("refused: %s. Switch '%s' needs an exact owner permit%s. Ask the owner: tf-switch allow-once %s"
+                        % (it["why"], sw, " (the target cannot be known offline)" if unresolved else "", key))
+                    return 10
+                permits.append(key)
+            if sw in NEEDS_VERIFY and not unresolved and it.get("repo"):
+                if not verify_ok(it["repo"], it.get("sha", "")):
+                    say("refused: %s. No accepted arbiter verify record under 24 h old for commit %s. Run the arbiter verify step first."
+                        % (it["why"], (it.get("sha") or "?")[:10]))
+                    return 10
+            if sw in NEEDS_VERIFY and not it.get("repo") and not unresolved:
+                say("refused: %s. No repo found to read a verify record from." % it["why"])
+                return 10
+        notes = []
+        for it in items:
+            ok_, note = safety_nets(hook, it)
+            if not ok_:
+                say("refused: %s" % note)
+                return 10
+            if note:
+                notes.append(note)
+        for key in permits:
+            # lock installed: `used <id> <sha>` line in used.log (the root permit file is not ours to edit); else used=true
+            it_for = next((i for i in items if hook.pending_id(i) == key), {})
+            hook.mark_permit_used(it_for)
+        if notes:
+            say("; ".join(notes))
+    except Exception as e:  # noqa: BLE001  a gate that cannot decide refuses
+        say("refused: could not check the switches (%s)" % type(e).__name__)
+        return 10
+    try:
+        rc = subprocess.call(cmd, cwd=cwd)
+    except OSError as e:
+        say("cannot run the command (%s)" % type(e).__name__)
+        rc = 127
+    if rc == 0:
+        for it in items:
+            p = done_path(hook, hook.pending_id(it))
+            os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump({"ts": time.time(), "switch": it["switch"], "ref": it.get("ref", ""), "sha": it.get("sha", "")}, f)
+    else:
+        say("the command exited with %d" % rc)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

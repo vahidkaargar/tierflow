@@ -248,6 +248,93 @@ for a local rerun, and reports watched jobs lost to a reboot once.
 
 Design: [spec](docs/specs/2026-12-15-tierflow-1.7-placement-and-self-tuning.md), [plan](docs/plans/2026-12-15-tierflow-1.7-plan.md).
 
+## Human steps, JADE gate and self-improvement (1.8)
+
+**Human steps.** When a mission step needs a person (a login, a click, a decision), the run skill writes a short card from
+`skills/run/human-steps.md`: what to do, what you should see, and how to reply. It never asks for a secret in chat.
+
+**JADE gate.** If the `jev` decision tool is installed, `tf-mission` can check a "done" claim against raw evidence before it
+accepts it. Only exit code 0 counts as yes. The gate is `auto` (on when `jev` exists), `on` or `off`. Set it in
+`$TF_STATE/jade.json`, for example `{"gate": "off"}`. Without `jev`, nothing changes.
+Under `gate=on`, `tf-cloud land`, `poll` and `verified` are refused (rc 6, before any GitHub call): cloud steps are not supported yet; set the gate to `auto` or `off`. A step counts as closed for `status DONE` only when it is `pass`, or `done` with `--merged yes` and `--verify pass`.
+
+**Self-improvement.** `tf-tune rule add` saves a short learned rule for later runs. A rule must be one of a few fixed
+forms (prefer builder or sprinter for a plan, impl or mech task, split or check briefs for those kinds, a tool is missing
+or available here; never for review or verify work, and never about `jev`, `jade` or a `tf-*` tool). It needs evidence
+(stored redacted), passes the same gate, and can be removed again. `tf-doctor probe` lists the tools, MCP servers and plugins on this machine, so the run skill
+knows what it can use. The probe never runs them.
+
+| Command | Does |
+|---|---|
+| `tf-jade available \| verify \| choice` | Asks `jev` and returns its exit code |
+| `tf-mission step ... --evidence F` | Closes a step with a raw evidence file, checked by the gate |
+| `tf-mission status DONE --evidence F` | Closes the mission the same way |
+| `$TF_STATE/jade.json` | Gate setting: `auto`, `on` or `off` |
+| `tf-tune rule add \| remove \| list` | Learned rules, with evidence |
+| `tf-doctor probe` | Tools, MCP servers and plugins on this machine |
+
+Design: [spec](docs/specs/2026-12-17-tierflow-1.8-human-steps-jade-self-improve.md), [plan](docs/plans/2026-12-17-tierflow-1.8-plan.md).
+
+## Watch service and live advisor (1.9)
+
+Claude Code sessions lose time on background work they cannot see well: a task that ends without a "done" notice, a wrapper that reports success while a step failed, a left-over process, an agent that sleeps on the wrong file. `tf-watchd` is a small service that runs next to Claude Code. It tracks background work, tells the owning session in one line when something is wrong, and does a short fixed list of safe stops. It uses only the Python standard library and sends nothing over the network.
+
+**What a session sees.** When there is news for that session, the hook adds one line (at most 240 characters, most severe first, "+N more: tf-watch advise" when there is more). Otherwise it is silent. Run `tf-watch advise` for full detail. Subagents see nothing.
+
+**The 12 patterns.** The service reads the tail of each task log and matches these cases. The rules live in `plugins/tierflow/watch/patterns.json`.
+
+| Pattern | What it means |
+|---|---|
+| `rc-mask` | The job exited 0 but a step inside it failed (`STEP=x RC=1`) |
+| `test-fail` | A test failed: first failing test and `file:line` for pytest, node --test, vitest, jest |
+| `lost-supervisor` | The process that supervised a job died; the job state is unknown |
+| `dead-session` | The session is gone but its task finished or still runs; result goes to the hand-off note |
+| `wrong-file` | You poll a file that stays empty while the real log is elsewhere |
+| `sleep-poll` | A sleep loop where `tf-watch wait` would do |
+| `monitor-churn` | The same file was watched again and again |
+| `escaped-fixture` | A job left processes behind (a test without cleanup) |
+| `leader-only-stop` | The group leader is dead but members still run |
+| `silent-output` | Output goes to a different file than the one you follow |
+| `stillborn-agent` | A subagent never started working |
+| `exit-marker-missing` | A task ended but the harness lost its notice |
+
+Learned or tuned patterns only give advice. They never act.
+
+**Safe stops (fixed in code, never learned).** The service only signals:
+1. a process whose parent is init and whose Claude Code session is gone;
+2. a process that appeared during a `tf-watch run` job and outlived it;
+3. a `tail -F` or until-loop watcher whose session is gone or whose log has been quiet for twice its limit;
+4. a task started with `--safe-kill` that is past its deadline or silence limit.
+
+Each stop re-checks the process start time, sends SIGTERM, waits 10 seconds, then SIGKILL. It never touches a process of a live session, an unregistered pid, or its own group. Every stop is written to `actions.jsonl` (cap 50 per day). A stuck notice is advice only: the AI triage below never stops anything.
+
+**Commands.**
+
+| Command | Does |
+|---|---|
+| `tf-watch run [--safe-kill] [--deadline S] [--silence S] -- cmd` | Run a command as a tracked job; one notice when it ends |
+| `tf-watch wait <id> --max 300` | Wait in the foreground: rc 0 done, 10 failed, 11 stuck, lost or killed, 12 cap reached |
+| `tf-watch status` / `tf-watch advise` | One line per task / full advice |
+| `tf-watch reap <pid>... [--yes]` | Stop listed leftovers (prints the plan without `--yes`) |
+| `tf-watch check` | Health gate: rc 0 ok, 3 not installed, 4 broken (one line per problem) |
+
+Use `tf-watch check` in a health gate or a cron check. A silent log is not health.
+
+**Install and uninstall.** `install.sh` links the commands but does not start the service. Enable it with `tf-watch-svc install --yes` (a systemd user unit on Linux, a LaunchAgent on macOS). Without `--yes` it only shows the plan. Remove it with `tf-watch-svc uninstall --yes`; the state under `$TF_STATE/watch/` is kept. Check with `tf-watch-svc status`. The service never runs `loginctl enable-linger`; it prints a hint instead.
+
+**AI triage is off by default.** When a task is unclear (quiet past half its limit, but CPU still moving), the service can ask an OpenAI-compatible endpoint for a verdict. It only runs when you set `TF_WATCH_LLM_URL` and a key (`TF_WATCH_KEY` or `TF_WATCH_KEY_CMD`). The input is the last lines of the log, masked and cut to 2 KB. Limits: 20 calls a day, one per task per 30 minutes. The verdict is added to the later stuck notice as plain text. It never starts a stop. Desktop alerts for stuck, lost or killed work go to the system journal and, when a desktop session exists, to `notify-send` (Linux) or the notification centre (macOS).
+
+Design: [spec](docs/specs/2026-12-19-tierflow-1.9-watchd-advisor.md), [plan](docs/plans/2026-12-19-tierflow-1.9-plan.md).
+
+## Code index checks (1.9)
+
+Scouts and builders find code faster with a code index (`codebase-memory-mcp`, `graphify`). A missing or stale index makes them miss files, so 1.9 checks it.
+
+- `tf-doctor index [--repo R] [--json] [--save]` checks that both servers are registered (config files only, no network) and that each has an index for the repo. It reports the commit and languages indexed, an index older than `HEAD`, and languages the index misses. It prints one line per problem with the fix, and returns rc 4 when there is a problem. `--save` writes `$TF_STATE/index-status/<repo>.json`.
+- At session start the hook reads that file when it is less than 6 hours old, or runs `tf-doctor index --save` with a 2 second limit. It adds one line only when there is a problem: `tierflow: code index problem: <first problem and fix> (+N more: tf-doctor index)`. When all is well, it is silent.
+- `tf-doctor arch [--repo R] [--write]` writes a short architecture summary (60 lines or fewer) to `.tierflow/ARCHITECTURE.md`.
+- Scouts end their receipt with `CONFIDENCE: high|low (reason)`. With no index they search with a bounded grep across all languages present and report `CONFIDENCE: low (no index)`. A worktree made by `tf-cloud` gets the untracked `_plan/` folder as a read-only link.
+
 ## Optional: other model providers
 
 Run `/tierflow:setup`. You do not need this with a normal Claude account.
@@ -262,9 +349,55 @@ With `gateway` or `9router`, the text of your tasks is sent to that provider to 
 
 tierflow never stores your key and never edits your Claude settings. It writes a script that you read and run yourself.
 
+## Foundations (1.10)
+
+**Install in one command.** `curl -fsSL https://raw.githubusercontent.com/vahidkaargar/tierflow/main/install.sh | bash -s -- --yes`. It adds the plugin, links the commands, links `~/.tierflow` to the state folder and starts the watch service. It asks nothing it can decide itself. Nothing it does is final: `--dry-run` shows every step and changes nothing.
+
+**Laptops.** On a laptop (a battery is found) no background service starts. Hooks and on-demand commands still work. To opt in, run `./install.sh --services`.
+
+**One status line and one page.** `tierflow status` shows jobs running, what waits on you and today's budget. `tierflow now` lists what needs you (with a recommended answer), what is running and what finished. `tierflow open` writes the same as a local page with no scripts. The short names `tf status` and `tf now` work too, unless another program already uses `tf` on your machine: then use `tierflow`.
+
+**Status line in Claude Code.** The installer never edits your Claude settings. It prints one line for you to run: `bash ~/.claude/tierflow/apply-perms.sh`. It adds narrow allow rules and, only if you have no status line yet, `tierflow status --line`. It keeps a backup and `--restore` undoes it.
+
+**Kill switch.** `tf-stop --all` halts every worker: each tool call checks a stop file first, so work stops within a minute. `tf-stop <session>` stops one session. `tf-stop --status` shows what is stopped. Only you can resume: `tf-stop --resume` needs a terminal and a typed word, and agents cannot clear a stop file. This stops accidents. It does not stop a determined bypass by someone who controls your account.
+
+**Event log.** Hooks write one line per event to `~/.tierflow/events/YYYY-MM-DD.jsonl` (no tool input text, only hashes). `tf-events tail`, `tf-events replay <workflow>` and `tf-events summary` read it. The tool and session hooks stay on even with `--no-hooks`, because the kill switch needs them.
+
+**Guard rules.** `tf-watch-guard scan` flags a stalled or hung worker, a loop (the same failing step 3 times, or 80% of its tokens used with no new commit: it stops the session) and goal drift. `tf-supervisor check` restarts the watch service if it stops and gives up after 3 restarts in an hour.
+
+**Flake learning.** When a test fails, `tf-watch-flake` re-runs that one test 5 times in its own detached worktree, only when the machine is idle. `tf-watch-flake mark <finding> right|wrong` teaches it. Learned rules start in trial and never add actions.
+
+**Mindset skills.** `builder-mindset`, `bug-hunter`, `system-design`, `decisions` and `self-improvement` are small skills the agents load. `tf init` walks you through the first run, one step per message.
+
+## Switches, learning, running it all, workspace check (1.11 to 1.14)
+
+**Hard-stop switches (1.11).** Seven switches guard merge to main, merge to an integration branch, deploy, delete, force-push, wiping logs and spending. All are on until you turn one off. A hook (`tf-switch.py`) checks every Bash, edit and MCP call; if it cannot run, the call is blocked (exit 2). `tierflow switch show` reads them. Only you change them, in a terminal: `tierflow switch <name> on|off`, `tierflow switch preset careful|normal|autopilot`. `tierflow init preset` goes through the same gate. If the hook breaks and blocks everything, disable the plugin in Claude Code, fix it, enable it again.
+
+**Learning (1.12).** `tierflow registry` (reuse before build), `tierflow undo [list|show|<id>]` (undo a self-change), `tierflow voice` and `tierflow walk` (plain-words messages and walkthroughs). Help rounds 3 and 4 follow rounds 1 and 2 before a stuck job is stopped.
+
+**Running it all (1.13).** `tierflow fleet`, `tierflow health`, `tierflow wallet`, `tierflow accept`. `tierflow now` and `tierflow open` show machines and units too. `tierflow mcp` prints one `claude mcp add` line that registers the arbiter server; you run it. The Fable model is for the leader thread only.
+
+**Workspace check (1.14).** `tierflow inventory scan` lists what is in your workspace; `tierflow clashes` sorts overlaps with TierFlow into four kinds; `tierflow takeover` replaces an old copy after your yes; `tierflow improve status` shows the improvement unit. Nothing is removed without your yes.
+
+**Permissions.** `tf-setup perms` writes allow rules for the read-only commands and deny rules for the owner-only ones (switch changes, `tf-land`, `tf-takeover apply`, `tf-improve enable`, `tf-stop --resume`). `tf-undo <id>` has no deny rule (a prefix rule cannot allow `list` and `show` and deny the rest): it asks. The script `apply-perms.sh` merges both lists add-only after a backup; you run it. TierFlow never edits your settings.
+
+Details: `docs/specs` and `docs/plans`. Live probes against a real Claude Code are listed at the end of the 1.14 spec.
+
+## Real lock (1.15)
+
+1.11 to 1.14 kept the switch state in your own account, so an agent that runs as you could edit it. 1.15 adds an optional real lock. The decision point moves to a Claude Code managed hook (code in `/usr/local/libexec/tierflow`, owned by root) and the state moves to root-owned files. The user account cannot write them. Nothing here is installed by `install.sh`.
+
+- **Owner-run install.** You run `sudo bash lock/install-lock.sh` yourself, in your own terminal. The default is a dry run that prints every command and the sha256 of every file. `--apply` makes the change and `--uninstall` reverses it. No agent runs it, and no tool in this repo calls `sudo`.
+- **What the lock is.** Only two things: the managed hook and the root-owned files under the lock folder. Changes go through `sudo tf-lockctl`, which needs root and a terminal where you type a shown word (and your passphrase, if you set one).
+- **Honest labels.** Everything else is a guard rail: it helps you and is not a barrier. That covers `tf-switch`, `tf-fable`, `tf-land`, `tf-lease`, `tf-stop`, `tf-takeover` and the Fable daily count (the count log is append-only, but enforcement of the count is advisory). Owner actions in locked mode need a short-lived token from `sudo tf-lockctl prove <action>`.
+- **Still open.** Classifier evasion by encoded shell or binaries, nested `claude --bare` runs, a password you type for a prompt an agent triggered, and root compromise are residual risks. Live probes P1 to P9 (spec section 12) are yours to run. Remote branch protection stays the backstop.
+- **Also in 1.15.** A test-mode fix for macOS: `bash tests/run.sh` under `env -i` (no `TMPDIR`) now finds the per-user temp folder.
+
+Details and the threat table: `docs/specs/2026-12-19-tierflow-1.15-real-lock.md`.
+
 ## Terminal commands (optional)
 
-Inside Claude Code, the `tf-*` tools work right after the plugin install. To use `tf-launch`, `tf-mission`, `tf-route`, `tf-setup`, `tf-cloud`, `tf-bridge`, `tf-coord`, `tf-budget`, `tf-metrics`, `tf-tune` and `tf-doctor` in your own terminal too, run the installer:
+Inside Claude Code, the `tf-*` tools work right after the plugin install. To use `tf-launch`, `tf-mission`, `tf-route`, `tf-setup`, `tf-cloud`, `tf-bridge`, `tf-coord`, `tf-budget`, `tf-metrics`, `tf-tune`, `tf-doctor`, `tf`, `tierflow`, `tf-stop`, `tf-events`, `tf-watch-guard`, `tf-watch-flake` and `tf-supervisor` in your own terminal too, run the installer:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/vahidkaargar/tierflow/main/install.sh | bash -s -- --yes
@@ -272,7 +405,7 @@ curl -fsSL https://raw.githubusercontent.com/vahidkaargar/tierflow/main/install.
 
 This runs a script from the internet. Read [install.sh](install.sh) first if you prefer. It copies the kit to `~/.local/share/tierflow`, links the commands into `~/.local/bin` and installs the plugin if it is not installed.
 
-From a clone: `./install.sh`. Options: `--yes`, `--dry-run`, `--scope user|project`, `--no-hooks`, `--doctor`, `--uninstall`.
+From a clone: `./install.sh`. Options: `--yes`, `--dry-run`, `--scope user|project`, `--no-hooks`, `--services`, `--no-services`, `--doctor`, `--uninstall`.
 
 ## Update
 

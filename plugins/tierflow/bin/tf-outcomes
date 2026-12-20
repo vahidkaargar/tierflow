@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+"""tf-outcomes: what became of each arbiter decision, and the read-only data helpers the self-study analyzers share.
+Python 3.9+, stdlib only. No timer, no model call, no network. The daemon calls tick(now) (hourly); nothing here schedules.
+
+Usage:
+  tf-outcomes tick [--now EPOCH] [--repo DIR]   judge decisions whose outcome is still open and older than 24 h
+  tf-outcomes status                           counts per repo: decisions, open, good, bad, reversed
+Exit: 0 ok, 6 usage.
+
+Where: the decision log is tf-decisions.log_path(repo) (<repo>/.tierflow/decisions/log.jsonl; one path for every tool) and is
+never rewritten here. Outcomes are appended to that same log through tf-decisions (library), one line each:
+  {ts, id, outcome: good|bad|reversed, by: tf-outcomes, note, evidence: [pointers], override: bool}
+and an override bookkeeping line {id, ts, op: "override-logged", by}. tf-outcomes writes nowhere else. The scored set is read
+from the outcome lines of that log. An old <decisions>/outcomes.jsonl is folded in once by tick (idempotent: a line already
+present by id, ts and outcome/op is skipped) and renamed outcomes.jsonl.migrated. Repos come from the mission roots under
+$TF_STATE/missions/*/*.json, the improve.json repo, and --repo.
+
+Judging, in this order (no evidence = no guess, the outcome stays open):
+  1. verdict "needs work" and the owner allowed the same sha once ($TF_STATE/switches/permits/*.json, by owner)
+     -> reversed, override
+  2. a later decision on the same question with the other verdict (a second opinion) -> reversed, override
+  3. a mission step linked to the decision (input pointer "step:<mission>:<step>", or its id or sha inside the step),
+     seen after the decision: pass first time = good; fail, or pass only on a retry = bad
+An outcome the owner wrote as "reversed" that was never logged as an override gets its event once.
+Every override appends one tf.arbiter event with verdict "override".
+
+Library for the study analyzers (read-only): events_since, ledger_rows, repos, decision_rows, missions.
+Env: TF_STATE (default ~/.claude/tierflow).
+"""
+import glob
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sys
+import time
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.realpath(__file__))
+BY = "tf-outcomes"
+AGE = 86400
+ID_OK = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+FAIL_RESULTS = ("fail", "error", "timeout", "lost", "capped", "reject", "invalid", "unavailable")
+VERDICTS = ("accepted", "needs work")
+
+
+def state():
+    return os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+
+
+def read_lines(path, tail=4 * 1024 * 1024):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - tail))
+            data = f.read().decode("utf-8", "replace")
+    except OSError:
+        return []
+    out = []
+    for line in data.splitlines():
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(r, dict):
+            out.append(r)
+    return out
+
+
+def read_json(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def num(v, default=0.0):
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else default
+
+
+def day_of(ts):
+    return time.strftime("%Y-%m-%d", time.localtime(ts))
+
+
+# ---- read-only data for the analyzers ----
+
+def events_since(st, since):
+    """Events with ts >= since from $st/events/YYYY-MM-DD.jsonl, oldest first. Reads only."""
+    first = day_of(since - AGE)
+    out = []
+    for p in sorted(glob.glob(os.path.join(st, "events", "*.jsonl"))):
+        if os.path.basename(p)[:10] < first:
+            continue
+        out.extend(r for r in read_lines(p) if num(r.get("ts"), -1) >= since)
+    return out
+
+
+def ledger_rows(st, since=0):
+    return [r for r in read_lines(os.path.join(st, "metrics", "ledger.jsonl")) if num(r.get("ts"), -1) >= since]
+
+
+def _decisions():
+    try:
+        ld = importlib.machinery.SourceFileLoader("tf_decisions_o", os.path.join(HERE, "tf-decisions"))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld))
+        ld.exec_module(mod)
+        return mod
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def log_file(repo):
+    D = _decisions()
+    return D.log_path(repo) if D else os.path.join(repo, ".tierflow", "decisions", "log.jsonl")
+
+
+def legacy_file(repo):
+    return os.path.join(os.path.dirname(log_file(repo)), "outcomes.jsonl")
+
+
+def migrate(repo):
+    """Fold an old outcomes.jsonl into the decision log once, then rename it .migrated. Idempotent. -> lines folded."""
+    old = legacy_file(repo)
+    if not os.path.isfile(old):
+        return 0
+    D = _decisions()
+    if D is None:
+        return 0
+    have = set()
+    for r in read_lines(log_file(repo), tail=64 * 1024 * 1024):
+        if isinstance(r.get("id"), str) and "mode" not in r:
+            have.add((r["id"], r.get("ts"), r.get("outcome") or r.get("op")))
+    n = 0
+    for r in read_lines(old, tail=64 * 1024 * 1024):
+        i = r.get("id")
+        if not isinstance(i, str) or (r.get("outcome") is None and r.get("op") is None):
+            continue
+        k = (i, r.get("ts"), r.get("outcome") or r.get("op"))
+        if k in have:
+            continue
+        if D.append_line(repo, r):
+            have.add(k)
+            n += 1
+        else:
+            return n            # cannot write: keep the old file, retry next tick
+    dst = old + ".migrated"
+    try:
+        if os.path.exists(dst):
+            with open(old, "rb") as a, open(dst, "ab") as b:
+                b.write(a.read())
+            os.remove(old)
+        else:
+            os.replace(old, dst)
+    except OSError:
+        pass
+    return n
+
+
+def missions(st):
+    """[(path, mission dict, mtime)] for every mission file."""
+    out = []
+    for p in sorted(glob.glob(os.path.join(st, "missions", "*", "*.json"))):
+        m = read_json(p)
+        if isinstance(m, dict) and isinstance(m.get("steps"), dict):
+            try:
+                out.append((p, m, os.path.getmtime(p)))
+            except OSError:
+                pass
+    return out
+
+
+def repos(st, extra=()):
+    seen, out = set(), []
+    cands = [x for x in extra if x]
+    cands += [m.get("root") for _, m, _ in missions(st)]
+    imp = read_json(os.path.join(st, "improve", "improve.json"), {})
+    cands.append(imp.get("repo") if isinstance(imp, dict) else "")
+    for c in cands:
+        if isinstance(c, str) and c and c not in seen and os.path.isdir(os.path.dirname(log_file(c))):
+            seen.add(c)
+            out.append(c)
+    return out
+
+
+def decision_rows(repo):
+    """-> [decision + {"outcome": resolved|None, "outcome_by": ...}], one per id, in log order. Reads only."""
+    outs = outcome_lines(repo)
+    seen, rows = set(), []
+    for r in read_lines(log_file(repo)):
+        if "mode" not in r:
+            continue
+        i = r.get("id")
+        if not isinstance(i, str) or i in seen or not isinstance(r.get("ts"), (int, float)):
+            continue
+        seen.add(i)
+        last = outs.get(i, [None])[-1]
+        r = dict(r)
+        r["outcome"] = last.get("outcome") if last else None
+        r["outcome_by"] = last.get("by") if last else None
+        rows.append(r)
+    return rows
+
+
+def outcome_lines(repo):
+    """id -> outcome lines (marker lines with "op" are not outcomes)."""
+    by = {}
+    for r in read_lines(log_file(repo)) + read_lines(legacy_file(repo)):     # the legacy file only until tick folds it in
+        if isinstance(r.get("id"), str) and r.get("op") is None and r.get("outcome") in ("good", "bad", "reversed"):
+            by.setdefault(r["id"], []).append(r)
+    return by
+
+
+def marked(repo):
+    """ids whose override already has its event."""
+    out = set()
+    for r in read_lines(log_file(repo)) + read_lines(legacy_file(repo)):
+        if isinstance(r.get("id"), str) and (r.get("op") == "override-logged" or r.get("override") is True):
+            out.add(r["id"])
+    return out
+
+
+# ---- judging ----
+
+def permits(st):
+    out = []
+    pats = [os.path.join(st, "switches", "permits", "*.json")]
+    try:  # lock installed: the owner's permits are in the root-owned lock folder (rules: hooks/tf_switch_core.lock_root)
+        import importlib.machinery
+        import importlib.util
+        cp = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hooks", "tf_switch_core.py")
+        ld = importlib.machinery.SourceFileLoader("tf_switch_core_out", cp)
+        sp = importlib.util.spec_from_loader("tf_switch_core_out", ld)
+        cm = importlib.util.module_from_spec(sp)
+        ld.exec_module(cm)
+        if cm.lock_root():
+            pats.append(os.path.join(cm.lock_root(), "permits", "*.json"))
+    except BaseException:  # noqa: BLE001
+        pass
+    for p in sorted(g for pat in pats for g in glob.glob(pat)):
+        r = read_json(p)
+        if isinstance(r, dict):
+            out.append(r)
+    return out
+
+
+def linked_steps(d, ms):
+    """[(mission id, step id, step, mission mtime)] linked to decision d."""
+    ptrs = set(x for x in d.get("inputs") or [] if isinstance(x, str))
+    sha = d.get("sha") if isinstance(d.get("sha"), str) and len(d.get("sha")) >= 7 else ""
+    out = []
+    for _, m, mt in ms:
+        for sid, s in sorted(m["steps"].items()):
+            if not isinstance(s, dict):
+                continue
+            blob = json.dumps(s, sort_keys=True)
+            if "step:%s:%s" % (m.get("id"), sid) in ptrs or d["id"] in blob or (sha and sha in blob):
+                out.append((m.get("id"), sid, s, mt))
+    return out
+
+
+def judge(d, rows, ms, pms):
+    """-> (outcome, note, evidence, override) or None."""
+    if d.get("verdict") == "needs work" and isinstance(d.get("sha"), str) and d["sha"]:
+        for p in pms:
+            if p.get("by") == "owner" and p.get("sha") == d["sha"] and num(p.get("ts"), 0) >= d["ts"]:
+                return ("reversed", "the owner allowed it once against needs work", ["permit:%s" % d["sha"][:12]], True)
+    for o in rows:
+        if o is not d and o.get("question") == d.get("question") and o["ts"] > d["ts"] and \
+                o.get("verdict") in VERDICTS and d.get("verdict") in VERDICTS and o["verdict"] != d["verdict"]:
+            return ("reversed", "a second opinion gave the other verdict", ["decision:%s" % o["id"]], True)
+    seen = [x for x in linked_steps(d, ms) if x[3] >= d["ts"]]
+    if not seen:
+        return None
+    bad = [x for x in seen if x[2].get("state") == "fail" or (x[2].get("state") == "pass" and num(x[2].get("attempt"), 1) > 1)]
+    if bad:
+        return ("bad", "the linked step failed or needed a retry", ["step:%s:%s" % (x[0], x[1]) for x in bad][:4], False)
+    if all(x[2].get("state") == "pass" for x in seen):
+        return ("good", "the linked step passed", ["step:%s:%s" % (x[0], x[1]) for x in seen][:4], False)
+    return None
+
+
+def _events():
+    try:
+        ld = importlib.machinery.SourceFileLoader("tf_events_o", os.path.join(HERE, "tf-events"))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld))
+        ld.exec_module(mod)
+        return mod
+    except Exception:  # noqa: BLE001  the log is optional
+        return None
+
+
+def tick(now=None, repo=None):
+    """Judge open decisions older than 24 h. -> list of the outcome lines written. Never raises."""
+    now = time.time() if now is None else float(now)
+    st = state()
+    done, e = [], None
+    try:
+        ms, pms = missions(st), permits(st)
+        for rp in repos(st, [repo] if repo else []):
+            migrate(rp)
+            rows = decision_rows(rp)
+            logged = marked(rp)
+            D = _decisions()
+            if D is None:
+                continue
+            todo = []
+            for d in rows:
+                if d["outcome"] is not None:
+                    if d["outcome"] == "reversed" and d["outcome_by"] == "owner" and d["id"] not in logged:
+                        todo.append((d, None))      # owner reversal: only the override event is missing
+                    continue
+                if now - d["ts"] < AGE:
+                    continue
+                j = judge(d, rows, ms, pms)
+                if j:
+                    todo.append((d, j))
+            for d, j in todo:
+                if j is None:
+                    if not D.marker(rp, d["id"], "override-logged", BY, ts=now):
+                        continue
+                    note = "owner reversal"
+                else:
+                    if D.outcome(rp, d["id"], j[0], j[1], BY, ts=now, evidence=j[2], override=bool(j[3])) != 0:
+                        continue
+                    line = {"ts": round(now, 3), "id": d["id"], "outcome": j[0], "by": BY, "note": j[1],
+                            "evidence": j[2], "override": bool(j[3])}
+                    done.append(line)
+                    note = j[1]
+                    if not j[3]:
+                        continue
+                e = e or _events()
+                if e:
+                    e.append({"ts": now, "event": "tf.arbiter", "verdict": "override", "status": "outcome",
+                              "agent": "tf-outcomes", "project": os.path.basename(rp), "repeat_hash": d["id"]})
+    except Exception:  # noqa: BLE001  a bad file never stops the daemon
+        pass
+    return done
+
+
+def cmd_status():
+    st = state()
+    for rp in repos(st):
+        rows = decision_rows(rp)
+        c = {}
+        for r in rows:
+            c[r["outcome"] or "open"] = c.get(r["outcome"] or "open", 0) + 1
+        print("%s: %d decisions; %s" % (rp, len(rows), ", ".join("%s %d" % kv for kv in sorted(c.items())) or "none"))
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0 if argv else 6
+    c, rest = argv[0], argv[1:]
+    if c == "status" and not rest:
+        return cmd_status()
+    if c == "tick":
+        now, repo, i = None, None, 0
+        while i < len(rest):
+            if rest[i] in ("--now", "--repo") and i + 1 < len(rest):
+                try:
+                    if rest[i] == "--now":
+                        now = float(rest[i + 1])
+                    else:
+                        repo = rest[i + 1]
+                except ValueError:
+                    print("usage: tf-outcomes tick [--now EPOCH] [--repo DIR]", file=sys.stderr)
+                    return 6
+                i += 2
+            else:
+                print("usage: tf-outcomes tick [--now EPOCH] [--repo DIR]", file=sys.stderr)
+                return 6
+        n = tick(now, repo)
+        print("%d outcome%s written" % (len(n), "" if len(n) == 1 else "s"))
+        return 0
+    print("usage: tf-outcomes tick [--now EPOCH] [--repo DIR] | status", file=sys.stderr)
+    return 6
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

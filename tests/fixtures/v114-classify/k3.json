@@ -1,0 +1,13 @@
+{"items":[
+ {"id":"f1","kind":"cron","name":"hb-touch","scope":"system","source":"crontab","does":"Touches a file","touches":{"files":["@LINK@/watch/heartbeat"]},"triggers":[{"type":"schedule","value":"1 1 * * *"}],"can_deny":false},
+ {"id":"f2","kind":"launchd","name":"com.tierflow.watchd","scope":"user","source":"~/Library/LaunchAgents/x.plist","does":"runs a daemon","touches":{},"triggers":[{"type":"keepalive","value":"yes"}],"can_deny":false},
+ {"id":"f3","kind":"hook","name":"lock-user","scope":"user","source":"x","does":"takes a lock","touches":{"locks":["@LINK@/watch/daemon.lock"]},"triggers":[],"can_deny":false},
+ {"id":"f4","kind":"mcp","name":"portsrv","scope":"user","source":"x","does":"server","touches":{"ports":[7777]},"triggers":[],"can_deny":false},
+ {"id":"f5","kind":"hook","name":"brancher","scope":"user","source":"x","does":"makes branches","touches":{"branches":["tf-improve/old"]},"triggers":[],"can_deny":false},
+ {"id":"f6","kind":"hook","name":"near","scope":"user","source":"x","does":"other file in same dir","touches":{"files":["@STATE@/watch/other"],"locks":["unknown"],"ports":["unknown"],"branches":["main"]},"triggers":[],"can_deny":false},
+ {"id":"f7","kind":"hook","name":"rel","scope":"user","source":"x","does":"relative path","touches":{"files":["watch/heartbeat","unknown"]},"triggers":[],"can_deny":false}
+],
+"tierflow":[
+ {"name":"tf-a","tags":[],"label":"com.tierflow.watchd","triggers":[],"touches":{"files":["@STATE@/watch/heartbeat","unknown"],"locks":["@STATE@/watch/daemon.lock","unknown"],"ports":[7777,"unknown"],"branches":["tf-improve/*"]}},
+ {"name":"tf-b","tags":[],"triggers":[],"touches":{"files":"unknown","ports":"unknown"}}
+]}

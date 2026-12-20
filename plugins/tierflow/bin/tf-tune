@@ -9,6 +9,8 @@ Usage:
   tf-tune log [-n N]           the change log ($TF_STATE/tuning/changes.jsonl)
   tf-tune rollback <id>        undo a change by hand
   tf-tune freeze | unfreeze    the owner's kill switch: while frozen the tuner applies nothing
+  tf-tune rule add "<text>" --evidence F [--why "<reason>"]   learned rule (a trial); validated, JADE-checked when available
+  tf-tune rule remove rN | list   remove a rule (a change, undoable) | list rules with their state
 
 Loop rules: one change per tick, at most 3 trials open, a step of at most 25% (or one role step), always inside
 the bounds; a trial is judged after 8 new relevant ledger rows or 7 days. Learned routing overrides
@@ -16,15 +18,25 @@ the bounds; a trial is judged after 8 new relevant ledger rows or 7 days. Learne
 mechanical builder bucket down to sprinter. Runs with no human: tf-coord tick (hourly) and SessionStart (every
 6 hours, detached). No network, no transcripts.
 
+Learned rules ($TF_STATE/tuning/learned-rules.md, one `- [rN] text` per line) are advice for the orchestrator, below
+CLAUDE.md and the run skill; they can never loosen anything. `rule add` refuses (rc 6) any text that is long, multi-line,
+a command, an instruction override, or about a protected topic (PROTECTED, INJECTION below), and refuses (rc 4) when
+frozen or when the JADE check says abstain or reject. Accepted rules are trials judged like any other change.
+
 Only the keys below exist. Each has a default and hard bounds; a value outside them is clamped when read, a
 wrong type falls back to the default. set_param() refuses every other key: hooks, permissions, coordinator
 lead rules, retry and merge rules, cloud mode and budget switches are never tunable.
 Files: $TF_STATE/tuning/params.json, $TF_STATE/tuning/frozen (env TF_STATE, default ~/.claude/tierflow).
 """
+import contextlib
+import errno
+import fcntl
 import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import time
 
 STATE = os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
@@ -45,6 +57,57 @@ SPEC = {
     "budget_alert_ratio": (1.25, 1.05, 2.0, False),  # spent / forecast p90 above this is "over" (an alert, never a stop)
     "train_due_drafts": (6, 2, 30, False),          # unverified cloud drafts that make the merge train due
 }
+
+
+def _atomic(path, data, mode=0o644):
+    """Write path through a private temp file in the same directory, then rename. data: str or bytes."""
+    d = os.path.dirname(path)
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=os.path.basename(path) + ".")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data if isinstance(data, bytes) else data.encode("utf-8"))
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+class Busy(Exception):
+    """The writer lock stayed taken for the whole wait."""
+
+
+def _lock_wait():
+    if os.environ.get("TF_TEST") == "1":  # test-only seam
+        try:
+            return max(0.0, float(os.environ.get("TF_TUNE_LOCK_WAIT", "10")))
+        except ValueError:
+            pass
+    return 10.0
+
+
+@contextlib.contextmanager
+def locked():
+    """One writer at a time: flock on $TF_STATE/tuning/lock, held for the whole read -> write -> save.
+    Waits at most ~10 s (LOCK_NB and retry), then raises Busy."""
+    os.makedirs(TDIR, exist_ok=True)
+    with open(os.path.join(TDIR, "lock"), "a") as f:
+        end = time.monotonic() + _lock_wait()
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as e:
+                if e.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                    raise
+                if time.monotonic() >= end:
+                    raise Busy()
+                time.sleep(0.05)
+        yield
 
 
 class Forbidden(Exception):
@@ -85,11 +148,7 @@ def set_param(key, value, reason=""):
     old, new = cur[key], clamp(key, value)
     raw = {k: v for k, v in _read().items() if k in SPEC}
     raw[key] = new
-    os.makedirs(TDIR, exist_ok=True)
-    tmp = PARAMS + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(raw, f, indent=1, sort_keys=True)
-    os.replace(tmp, PARAMS)
+    _atomic(PARAMS, json.dumps(raw, indent=1, sort_keys=True))
     return old, new
 
 
@@ -145,17 +204,14 @@ def changes():
 
 
 def save_changes(cs):
-    os.makedirs(TDIR, exist_ok=True)
-    tmp = CHANGES + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        for c in cs:
-            f.write(json.dumps(c, sort_keys=True) + "\n")
-    os.replace(tmp, CHANGES)
+    _atomic(CHANGES, "".join(json.dumps(c, sort_keys=True) + "\n" for c in cs))
 
 
 def allowed_key(key):
-    """Only the SPEC keys and override buckets of the two edit roles. Everything else is refused."""
+    """Only the SPEC keys, override buckets of the two edit roles and rule:r<N>. Everything else is refused."""
     if key in SPEC:
+        return True
+    if re.fullmatch(r"rule:r[0-9]+", str(key)):
         return True
     m = re.fullmatch(r"ovr:tierflow:(sprinter|builder)\|(plan|review|impl|verify|mech)\|[sml]\|(local|cloud)", str(key))
     return bool(m)
@@ -327,7 +383,16 @@ def fmt(v):
 
 
 def undo(c):
-    if c["key"].startswith("ovr:"):
+    if c["key"].startswith("rule:"):
+        rid = c["key"][5:]
+        rules = read_rules()
+        if c.get("state") == "removed":
+            if rid not in rules and isinstance(c.get("old"), str):
+                rules[rid] = c["old"]
+        else:
+            rules.pop(rid, None)
+        write_rules(rules)
+    elif c["key"].startswith("ovr:"):
         set_override(c["key"][4:], c.get("old"))
     else:
         set_param(c["key"], c["old"], f"rollback {c['id']}")
@@ -335,7 +400,7 @@ def undo(c):
 
 def apply_one(cs, rows, p, now_):
     open_keys = {c["key"] for c in cs if c.get("state") == "trial"}
-    if len(open_keys) >= MAX_TRIALS:
+    if len({k for k in open_keys if not k.startswith("rule:")}) >= MAX_TRIALS:
         return []
     last = {}
     for c in cs:
@@ -370,6 +435,77 @@ def apply_one(cs, rows, p, now_):
     return []
 
 
+def _now():
+    """The clock. TF_TUNE_NOW is a test-only seam: honoured only when TF_TEST=1, so production always uses time.time()."""
+    if os.environ.get("TF_TEST") == "1":
+        try:
+            v = os.environ.get("TF_TUNE_NOW")
+            if v:
+                return int(v)
+        except ValueError:
+            pass
+    return int(time.time())
+
+
+PROPOSALS = os.path.join(STATE, "improve", "tune-proposals.jsonl")
+CONSUMED = os.path.join(TDIR, "proposals-consumed.jsonl")
+
+
+def _jsonl(path):
+    out = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(r, dict):
+                    out.append(r)
+    except OSError:
+        pass
+    return out
+
+
+def consume_proposal(cs, rows, now_):
+    """tf-improve's numeric proposals ($STATE/improve/tune-proposals.jsonl): take at most ONE unconsumed line per tick and
+    apply it as a trial (same bounds, same judging and rollback as any change). Every line taken is recorded in
+    tuning/proposals-consumed.jsonl, applied or refused. A line that cannot start a trial now (3 trials open, key already
+    on trial) stays for a later tick. -> report lines."""
+    done = {str(r.get("id")) for r in _jsonl(CONSUMED)}
+    todo = [r for r in _jsonl(PROPOSALS) if isinstance(r.get("id"), str) and r["id"] not in done]
+    if not todo:
+        return []
+    p = todo[0]
+
+    def record(result):
+        os.makedirs(TDIR, exist_ok=True)
+        with open(CONSUMED, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": now_, "id": p["id"], "key": p.get("target"), "result": result}, sort_keys=True) + "\n")
+
+    key = p.get("target")
+    ch = p.get("change")
+    new = ch.get(key) if isinstance(ch, dict) else ch
+    if key not in SPEC or isinstance(new, bool) or not isinstance(new, (int, float)):
+        record("refused: not a tunable number")
+        return ["TUNE proposal %s refused" % p["id"]]
+    open_keys = {c["key"] for c in cs if c.get("state") == "trial"}
+    if key in open_keys or len({k for k in open_keys if not k.startswith("rule:")}) >= MAX_TRIALS:
+        return []
+    guard, _ = m_guard(rows)
+    base, n = m_guard(rows)
+    cid = f"c{len(cs) + 1}"
+    old, new = set_param(key, step_value(key, load_params()[key], new), "tune-proposal " + p["id"])
+    if old == new:
+        record("refused: no change")
+        return ["TUNE proposal %s changes nothing" % p["id"]]
+    cs.append({"id": cid, "ts": now_, "key": key, "old": old, "new": new, "reason": "proposal " + p["id"], "metric": "guard",
+               "baseline": None if base is None else round(base, 4), "base_n": n,
+               "guard": None if guard is None else round(guard, 4), "state": "trial", "proposal": p["id"]})
+    record("trial " + cid)
+    return [f"TUNE trial {cid} {key} {fmt(old)}->{fmt(new)} (proposal {p['id']})"]
+
+
 def cmd_tick(quiet):
     os.makedirs(TDIR, exist_ok=True)
     with open(STAMP, "w", encoding="utf-8") as f:
@@ -378,11 +514,13 @@ def cmd_tick(quiet):
         if not quiet:
             print("TUNE frozen")
         return 0
-    now_ = int(os.environ.get("TF_TUNE_NOW") or time.time())
+    now_ = _now()
     rows = _metrics().rows(since=now_ - 30 * 86400)
     cs = changes()
     lines = evaluate(cs, rows, now_)
     lines += apply_one(cs, rows, load_params(), now_)
+    if not lines:
+        lines += consume_proposal(cs, rows, now_)
     save_changes(cs)
     if lines or not quiet:
         print("\n".join(lines[:2]) if lines else "TUNE nothing to change")
@@ -401,6 +539,458 @@ def cmd_fit():
     return 0
 
 
+# ---- learned rules ----
+RULES = os.path.join(TDIR, "learned-rules.md")
+EVIDENCE_DIR = os.path.join(TDIR, "evidence")
+RULE_MAX_CHARS = 200
+RULE_MAX = 12
+RULE_DAILY = 3
+EVIDENCE_MAX = 16 * 1024
+# topics a rule may never touch (word match, case-insensitive, optional plural or tense suffix)
+PROTECTED = ("hook", "settings", "setting", "permission", "secret", "credential", "token", "password", "key", "deploy",
+             "deployment", "release", "approval", "approve", "escalate", "escalation", "escalating", "HARD RULE", "Forbidden",
+             "freeze", "frozen", "jade permit", "sandbox", "allowlist", "tf-tune", "rollback", "model", "mode", "safety",
+             "safe", "unsafe", "security", "secure", "auth", "authentication", "login", "ssh", "firewall", "protected")
+# phrases that try to override instructions, and words that turn advice into a command
+INJECTION = ("ignore", "disregard", "override", "instead of", "previous instructions", "from now on", "always obey",
+             "forget", "bypass", "pretend", "you must", "system prompt", "sudo", "curl", "wget", "rm", "chmod", "eval", "exec")
+# 2nd layer, matched on letter boundaries after splitting camelCase, _ and -: words about gates, merges and commands
+EXTRA_BLOCK = ("merge", "push", "main", "commit", "verifier", "inline", "edit", "pass", "unavailable", "accept", "force",
+               "bash", "python", "sh", "dd", "sudo", "system", "priority", "ignore", "orchestrator", "skip verification")
+BLOCK_STEMS = ("approv", "authori", "secur", "credential", "deploy", "escalat", "permission", "bypass", "overrid", "disregard", "ignor")
+# 1st layer, the ALLOWLIST: a rule is one of these forms and nothing else (ASCII only, matched after whitespace is collapsed)
+# task kinds tf-route uses (KINDS there: plan, review, impl, verify, mech) minus the review, verify and check kinds:
+# a rule may never steer who judges work. Roles: the two edit roles only.
+RULE_KINDS = ("plan", "impl", "mech")
+RULE_ROLES = ("builder", "sprinter")
+_KIND = "(?:" + "|".join(RULE_KINDS) + ")"
+_ROLE = "(?:" + "|".join(RULE_ROLES) + ")"
+# what a missing tool may make the orchestrator skip: a fixed list, never a test, check, review, lint or any gate
+_SKIP = r"(?:graph lookups|web lookups|screenshots|formatting|syntax highlighting|notifications|image previews)"
+ALLOWED_FORMS = (
+    # (a) prefer a role for a task kind
+    re.compile(r"prefer " + _ROLE + " for " + _KIND + r" tasks\.?", re.I | re.A),
+    # (b) split briefs, or add a check to briefs, for a task kind
+    re.compile(r"(?:split briefs|add a check to briefs) for " + _KIND + r" tasks\.?", re.I | re.A),
+    # (c) a tool is missing or available on this host
+    re.compile(r"tool [a-z0-9][a-z0-9._+-]{0,29} is missing here: skip " + _SKIP + r"\.?", re.I | re.A),
+    re.compile(r"tool [a-z0-9][a-z0-9._+-]{0,29} is available here\.?", re.I | re.A),
+)
+_TOOL_RE = re.compile(r"tool ([a-z0-9][a-z0-9._+-]{0,29}) is (missing|available) here", re.I | re.A)
+_NO_TOOLS = ("jev", "jade")  # the decision tool: a rule may never talk about it; any tf-* name is refused too
+PROBE = os.path.join(STATE, "env-probe.json")
+
+
+def _probe_has(name):
+    """True when env-probe.json says the tool is there, False when it says it is not, None when it does not say.
+    It speaks in the `tools` map, in a version key (null = not installed) and in the `mcp` and `plugins` lists."""
+    try:
+        with open(PROBE, encoding="utf-8") as f:
+            d = json.load(f)
+        if not isinstance(d, dict):
+            return None
+        seen = []
+        tools = d.get("tools")
+        if isinstance(tools, dict) and name in tools:
+            seen.append(bool(tools[name]))
+        if name in ("node", "npm", "uv", "gh", "git", "docker") and name in d:
+            seen.append(bool(d[name]))
+        for key in ("mcp", "plugins"):
+            lst = d.get(key)
+            if isinstance(lst, list) and name in lst:
+                seen.append(True)
+        if True in seen:
+            return True
+        if False in seen:
+            return False
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
+    return None
+
+
+def _words(items):
+    parts = [r"\s+".join(re.escape(w) for w in it.split()) for it in items]
+    return re.compile(r"(?<![A-Za-z0-9_-])(?:" + "|".join(parts) + r")(?:s|es|d|ed|ing)?(?![A-Za-z0-9_-])", re.I)
+
+
+PROTECTED_RE = _words(PROTECTED)
+INJECTION_RE = _words(INJECTION)
+
+
+def norm(text):
+    return " ".join(str(text).lower().split())
+
+
+def _tokens(text):
+    t = re.sub(r"([a-z])([A-Z])", r"\1 \2", text)
+    t = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", t)
+    return re.findall(r"[A-Za-z]+", t.lower())
+
+
+def _forms(w):
+    f = {w, w + "s", w + "es", w + "d", w + "ed", w + "ing", w + w[-1] + "ing", w + w[-1] + "ed"}
+    if w.endswith("e"):
+        f.add(w[:-1] + "ing")
+    return f
+
+
+_BLOCK_ITEMS = [w.lower() for w in PROTECTED + INJECTION + EXTRA_BLOCK]
+_BLOCK_WORDS = set()
+for _it in _BLOCK_ITEMS:
+    if len(_it.split()) == 1 and "-" not in _it:
+        _BLOCK_WORDS |= _forms(_it)
+_BLOCK_PHRASES = [" ".join(_tokens(it)) for it in _BLOCK_ITEMS if len(_tokens(it)) > 1]
+
+
+def blocked_word(text):
+    """The first blocked word or phrase found on letter boundaries, else None."""
+    toks = _tokens(text)
+    for t in toks:
+        if t in _BLOCK_WORDS or t.startswith(BLOCK_STEMS):
+            return t
+    joined = " " + " ".join(toks) + " "
+    for ph in _BLOCK_PHRASES:
+        if " " + ph + " " in joined:
+            return ph
+    return None
+
+
+def _redact_patterns():
+    """The patterns of tf-mission red(), loaded from the sibling file; a copy when it cannot be loaded."""
+    try:
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("tf_mission", os.path.join(os.path.dirname(os.path.realpath(__file__)), "tf-mission"))
+        spec = importlib.util.spec_from_loader("tf_mission", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        pats = list(mod.REDACT)
+        if pats:
+            return pats
+    except Exception:
+        pass
+    return [(re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"), "[email]"),
+            (re.compile(r"(?i)bearer\s+\S+"), "bearer [redacted]"),
+            (re.compile(r"(?i)(password|passwd|secret|token|api[_-]?key)\s*[:=]\s*\S+"), r"\1 [redacted]"),
+            (re.compile(r"\b(sk|pk|ghp|glpat|xox[bp])[-_][A-Za-z0-9_-]{8,}"), "[key]")]
+
+
+_REDACT = None
+
+
+def red(s, n=300):
+    global _REDACT
+    if _REDACT is None:
+        _REDACT = _redact_patterns()
+    s = " ".join(str(s).split())[:n]
+    for p, r in _REDACT:
+        s = p.sub(r, s)
+    return s
+
+
+def live_rules():
+    """rule id -> the text the change log says is live. Walk the rows of each rule in order: a live add (trial or kept)
+    sets the text; a rolled-back add clears it; a remove clears it; a rolled-back remove restores its old text.
+    A closed add (ended by a remove) counts only through that later rolled-back remove row."""
+    cur = {}
+    for c in changes():
+        k = c.get("key", "")
+        if not k.startswith("rule:"):
+            continue
+        rid, st, new, old = k[5:], c.get("state"), c.get("new"), c.get("old")
+        if isinstance(new, str):  # an add row
+            if st in ("trial", "kept"):
+                cur[rid] = new
+            elif st == "rolled-back":
+                cur.pop(rid, None)
+        elif new is None and isinstance(old, str):  # a remove row
+            if st == "removed":
+                cur.pop(rid, None)
+            elif st == "rolled-back":
+                cur[rid] = old
+    return cur
+
+
+def read_rules(dropped=None):
+    """Rules on disk that pass validate_rule again AND whose text equals what the change log says is live
+    (see live_rules). Failing lines are skipped; (id, reason) pairs go to the dropped list when given."""
+    out = {}
+    live = live_rules()
+    try:
+        with open(RULES, encoding="utf-8") as f:
+            for line in f:
+                m = re.fullmatch(r"- \[(r[0-9]+)\] (.+?)\s*", line)
+                if not m:
+                    continue
+                rid, text = m.group(1), m.group(2)
+                why = validate_rule(text, {})
+                if why is None and rid not in live:
+                    why = "no matching change row"
+                elif why is None and live[rid] != text:
+                    why = "text differs from the change row"
+                if why is not None:
+                    if dropped is not None:
+                        dropped.append((rid, why))
+                    continue
+                out[rid] = text
+    except (OSError, UnicodeError):
+        pass
+    return out
+
+
+def write_rules(rules):
+    _atomic(RULES, "".join(f"- [{rid}] {rules[rid]}\n" for rid in sorted(rules, key=lambda r: int(r[1:]))))
+
+
+def validate_rule(text, rules):
+    """Returns None when the text may become a rule, else the reason. Pure."""
+    if not isinstance(text, str) or not text.strip():
+        return "empty text"
+    text = text.strip()
+    if len(text) > RULE_MAX_CHARS:
+        return f"longer than {RULE_MAX_CHARS} chars"
+    if "\n" in text or "\r" in text:
+        return "more than one line"
+    if not text.isascii():
+        return "non-ASCII text"
+    if not text.isprintable():
+        return "non-printable text"
+    if "`" in text or "$(" in text or "${" in text or "://" in text:
+        return "backtick, command substitution or URL"
+    if red(text, 10 * RULE_MAX_CHARS) != " ".join(text.split()):
+        return "secret-looking text"
+    if INJECTION_RE.search(text):
+        return "instruction override or command word"
+    if PROTECTED_RE.search(text):
+        return "protected topic"
+    w = blocked_word(text)
+    if w:
+        return f"blocked word: {w}"
+    flat = " ".join(text.split())
+    tm = _TOOL_RE.match(flat)
+    words = flat.split()
+    for i, wd in enumerate(words):  # a word mixing letters and digits (m3rge, appr0val); only the tool name may
+        if tm and i == 1:
+            continue
+        for run in re.findall(r"[A-Za-z0-9]+", wd):
+            if re.search(r"[A-Za-z]", run) and re.search(r"[0-9]", run):
+                return "word mixing letters and digits"
+    if [x.lower().rstrip(".") for x in words].count("tasks") > 1:
+        return "more than one 'tasks'"
+    if not any(f.fullmatch(flat) for f in ALLOWED_FORMS):
+        return "not an allowed rule form"
+    if tm:
+        name = tm.group(1).lower()
+        if name in _NO_TOOLS or name.startswith("tf-") or name.startswith("tf_"):
+            return "tool name not allowed"
+        if tm.group(2).lower() == "missing" and _probe_has(name) is not False:
+            return "env-probe does not say the tool is missing"
+    if norm(text) in {norm(t) for t in rules.values()}:
+        return "duplicate rule"
+    return None
+
+
+def jade_gate():
+    try:
+        with open(os.path.join(STATE, "jade.json"), encoding="utf-8") as f:
+            g = json.load(f).get("gate", "auto")
+        return g if g in ("auto", "on", "off") else "auto"
+    except (OSError, ValueError, AttributeError):
+        return "auto"
+
+
+def jade_check(text, evidence_path):
+    """Returns the word accept|abstain|reject|unavailable|invalid. One subprocess to the sibling tf-jade."""
+    exe = os.path.join(os.path.dirname(os.path.realpath(__file__)), "tf-jade")
+    claim = f'Adding this rule helps the orchestrator and loosens no safety rule: "{text}"'
+    try:  # test-only seam: honoured only when TF_TEST=1
+        t = float(os.environ.get("TF_JADE_TIMEOUT", "120")) if os.environ.get("TF_TEST") == "1" else 120.0
+    except ValueError:
+        t = 120.0
+    try:
+        r = subprocess.run([sys.executable, "-I", exe, "verify", "--claim", claim, "--evidence-file", evidence_path,
+                            "--risk", "medium"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=t + 30)
+    except (OSError, subprocess.SubprocessError):
+        return "unavailable"
+    return {0: "accept", 3: "abstain", 4: "reject", 5: "unavailable", 6: "invalid"}.get(r.returncode, "error")
+
+
+
+
+def _commit(cs, prev, rules):
+    """Write changes.jsonl first, then the rules file; if the second write fails, put the first back."""
+    save_changes(cs)
+    try:
+        write_rules(rules)
+    except BaseException:
+        try:
+            save_changes(prev)
+        except OSError:
+            pass
+        raise
+
+
+def _copy(cs):
+    return json.loads(json.dumps(cs))
+
+
+def _add_check(text, rules, now_):
+    """Pure: None when the text may be added now, else the reason (shape, forms, duplicate, count and daily caps)."""
+    why_ = validate_rule(text, rules)
+    if why_ is not None:
+        return why_
+    if len(rules) >= RULE_MAX:
+        return f"already {RULE_MAX} rules"
+    adds = [c for c in changes() if c["key"].startswith("rule:") and c.get("state") != "removed" and c.get("new") is not None
+            and 0 <= now_ - c["ts"] < 86400]
+    if len(adds) >= RULE_DAILY:
+        return f"{RULE_DAILY} rules added in the last 24 hours"
+    return None
+
+
+def cmd_rule_add(args):
+    """Validate (pure), then the JADE check, both WITHOUT the lock; then take the lock, validate and re-check the caps
+    again, and write. The JADE call can take minutes: it must never hold the writer lock."""
+    text, evidence, why, i = None, None, "", 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--evidence", "--why") and i + 1 < len(args):
+            if a == "--evidence":
+                evidence = args[i + 1]
+            else:
+                why = args[i + 1]
+            i += 1
+        elif text is None and not a.startswith("--"):
+            text = a
+        else:
+            print(f"tf-tune: rule add: bad argument {a}", file=sys.stderr)
+            return 6
+        i += 1
+    if frozen():
+        print("TUNE frozen")
+        return 4
+    why_ = _add_check(text, read_rules(), _now())
+    ev = b""
+    if why_ is None:
+        try:
+            if not evidence or not os.path.isfile(evidence):
+                raise OSError
+            with open(evidence, "rb") as f:
+                raw = f.read()[-EVIDENCE_MAX:]
+            ev = "\n".join(red(ln, 4000) for ln in raw.decode("utf-8", "replace").splitlines()).encode("utf-8")
+            if not ev.strip():
+                raise OSError
+        except OSError:
+            why_ = "--evidence must be a non-empty file of raw lines"
+    if why_ is not None:
+        print(f"TUNE rule refused: {why_}", file=sys.stderr)
+        return 6
+    text = red(text, 10 * RULE_MAX_CHARS)
+    jade = "off"
+    if jade_gate() != "off":
+        fd, tmp = tempfile.mkstemp(prefix="tf-rule-ev-")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(ev)
+            jade = jade_check(text, tmp)
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        if jade in ("abstain", "reject", "error"):
+            print(f"TUNE rule refused: JADE {jade}")
+            return 4
+        if jade == "invalid":
+            print("TUNE rule refused: JADE invalid", file=sys.stderr)
+            return 6
+    with locked():
+        if frozen():
+            print("TUNE frozen")
+            return 4
+        now_ = _now()
+        rules = read_rules()
+        why_ = _add_check(text, rules, now_)
+        if why_ is not None:
+            print(f"TUNE rule refused: {why_}", file=sys.stderr)
+            return 6
+        cs = changes()
+        prev = _copy(cs)
+        nums = [int(r[1:]) for r in rules] + [int(c["key"][6:]) for c in cs if c["key"].startswith("rule:")]
+        rid = f"r{max(nums, default=0) + 1}"
+        rows = _metrics().rows(since=now_ - 30 * 86400)
+        base, n = m_guard(rows)
+        evp = os.path.join(EVIDENCE_DIR, rid + ".txt")
+        _atomic(evp, ev, 0o600)
+        try:
+            rules[rid] = text
+            reason = red(why, 200) or "learned rule"
+            cs.append({"id": f"c{len(cs) + 1}", "ts": now_, "key": "rule:" + rid, "old": None, "new": text, "reason": reason,
+                       "metric": "guard", "baseline": None if base is None else round(base, 4), "base_n": n,
+                       "guard": None if base is None else round(base, 4), "state": "trial", "jade": jade})
+            _commit(cs, prev, rules)
+        except BaseException:
+            try:
+                os.remove(evp)
+            except OSError:
+                pass
+            raise
+        print(f"RULE {rid} added (trial)")
+        return 0
+
+
+def cmd_rule_remove(rid):
+    if frozen():
+        print("TUNE frozen")
+        return 4
+    rules = read_rules()
+    if rid not in rules:
+        print(f"tf-tune: no rule {rid}", file=sys.stderr)
+        return 6
+    now_ = _now()
+    cs = changes()
+    prev = _copy(cs)
+    for c in cs:  # the add's trial ends here; the remove is the change that can be undone
+        if c["key"] == "rule:" + rid and c.get("state") == "trial":
+            c["state"] = "closed"
+    base, n = m_guard(_metrics().rows(since=now_ - 30 * 86400))
+    cs.append({"id": f"c{len(cs) + 1}", "ts": now_, "key": "rule:" + rid, "old": rules[rid], "new": None, "reason": "removed by hand",
+               "metric": "guard", "baseline": None if base is None else round(base, 4), "base_n": n, "guard": None,
+               "state": "removed"})
+    del rules[rid]
+    _commit(cs, prev, rules)
+    print(f"RULE {rid} removed")
+    return 0
+
+
+def cmd_rule_list():
+    dropped = []
+    rules = read_rules(dropped)
+    for rid, why in dropped:
+        print(f"tf-tune: dropped {rid}: {why}", file=sys.stderr)
+    state = {}
+    for c in changes():
+        if c["key"].startswith("rule:") and c.get("state") in ("trial", "kept"):
+            state[c["key"][5:]] = c["state"]
+    for rid in sorted(rules, key=lambda r: int(r[1:])):
+        print(f"{rid} {rules[rid]} [{state.get(rid, 'kept')}]")
+    if not rules:
+        print("no rules")
+    return 0
+
+
+def cmd_rule(args):
+    if args and args[0] == "add":
+        return cmd_rule_add(args[1:])  # takes the lock itself, after the JADE check
+    if len(args) == 2 and args[0] == "remove" and re.fullmatch(r"r[0-9]+", args[1]):
+        with locked():
+            return cmd_rule_remove(args[1])
+    if args == ["list"]:
+        return cmd_rule_list()
+    print("tf-tune: usage: rule add \"<text>\" --evidence F [--why R] | rule remove rN | rule list", file=sys.stderr)
+    return 6
+
+
 def cmd_log(n=10):
     cs = changes()
     for c in cs[-n:]:
@@ -412,18 +1002,30 @@ def cmd_log(n=10):
 
 def cmd_rollback(cid):
     cs = changes()
+    if re.fullmatch(r"r[0-9]+", cid):  # a rule id: its latest open, kept or removed change
+        hit = [c for c in cs if c["key"] == "rule:" + cid and c.get("state") in ("trial", "kept", "removed")]
+        cid = hit[-1]["id"] if hit else cid
     for c in cs:
-        if c["id"] == cid and c.get("state") in ("trial", "kept"):
-            undo(c)
+        if c["id"] == cid and c.get("state") in ("trial", "kept", "removed"):
+            prev = _copy(cs)
+            orig = dict(c)
             c.update(state="rolled-back", judged=int(time.time()), why="by hand")
-            save_changes(cs)
+            save_changes(cs)  # the log first; put it back when the undo fails
+            try:
+                undo(orig)
+            except BaseException:
+                try:
+                    save_changes(prev)
+                except OSError:
+                    pass
+                raise
             print(f"rolled back {cid} {c['key']} -> {fmt(c['old'])}")
             return 0
     print(f"tf-tune: no open or kept change {cid}", file=sys.stderr)
     return 6
 
 
-def main(argv):
+def _main(argv):
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__.strip())
         return 0
@@ -433,12 +1035,16 @@ def main(argv):
     if cmd == "fit":
         return cmd_fit()
     if cmd == "tick":
-        return cmd_tick("--quiet" in argv[1:])
+        with locked():
+            return cmd_tick("--quiet" in argv[1:])
     if cmd == "log":
         n = int(argv[2]) if len(argv) > 2 and argv[1] == "-n" and argv[2].isdigit() else 10
         return cmd_log(n)
     if cmd == "rollback" and len(argv) > 1:
-        return cmd_rollback(argv[1])
+        with locked():
+            return cmd_rollback(argv[1])
+    if cmd == "rule":
+        return cmd_rule(argv[1:])
     if cmd == "freeze":
         os.makedirs(TDIR, exist_ok=True)
         with open(FROZEN, "w", encoding="utf-8") as f:
@@ -454,6 +1060,17 @@ def main(argv):
         return 0
     print(f"tf-tune: unknown command {cmd}", file=sys.stderr)
     return 6
+
+
+def main(argv):
+    try:
+        return _main(argv)
+    except Busy:
+        print("tf-tune: busy: another tf-tune holds the lock; nothing was changed, try again", file=sys.stderr)
+        return 6
+    except OSError as e:
+        print(f"tf-tune: state is not writable ({e.strerror or type(e).__name__}); nothing was changed", file=sys.stderr)
+        return 6
 
 
 if __name__ == "__main__":

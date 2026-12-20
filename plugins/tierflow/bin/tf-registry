@@ -1,0 +1,521 @@
+#!/usr/bin/env python3
+"""tf-registry: reuse-first registry of agents and skills. Python 3.9+, stdlib only.
+
+Store: $TF_STATE/registry/<name>/manifest.json + <name>/<ver>/{PROMPT.md,manifest.json}; project overlay <repo>/.tierflow/registry/ (wins on lookup).
+Manifest: name kind version capabilities model_tier eval_score last_used current sha256 (+ versions, history).
+Seeded only from this plugin's own agents/ and skills/. The owner's skill folders are never read. ~/.claude/agents is never written.
+Usage:
+  tf-registry seed                     copy the plugin's agents and skills in (find/list/use do this once when empty)
+  tf-registry list
+  tf-registry find "<job text>" [--tags a,b]   prints: <name> <prompt path> <verdict>; verdict = exact | small edit | build new
+  tf-registry use <name>               prints the prompt path (the coordinator passes it to a general-purpose subagent)
+  tf-registry add <name> <ver> --from FILE --shadow ID [--kind agent|skill] [--project]
+  tf-registry promote <name> <ver> --shadow ID [--project]
+  tf-registry rollback <name>          the earlier version becomes current
+  tf-registry covers <job-tag>         prints {"unit", "check_cmd"} or rc 3 (library: covers(tag))
+  tf-registry lint                     side-effect skills must set disable-model-invocation: true (rc 1 if not)
+add and promote need a passing tf-shadow record for the exact sha: $TF_STATE/registry/scores/<ID>.json {"ok": true, "sha": <sha256>}.
+Every change appends a line (id, name, op) to $TF_STATE/registry/CHANGELOG.jsonl; `tf-undo <id>` calls rollback.
+Exit: 0 ok, 1 lint failed, 3 unknown name/version/tag, 6 usage or refused, 7 no passing shadow record, 8 tf-shadow not installed.
+Seams: TF_STATE, TF_REPO, TF_NOW, TF_PLUGIN_DIR, TF_SHADOW_BIN, TF_JOBS_FILE.
+"""
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+SEMVER = re.compile(r"^\d+\.\d+\.\d+$")
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$")
+TIERS = {"haiku": "cheap", "sonnet": "main", "opus": "deep"}
+STOP = set("a an and are as at be but by do for from has have in into is it its of on or that the this to with your you not "
+           "run please make need needs want some any all can will".split())
+SIDE_EFFECT = re.compile(
+    r"git\s+push|gh\s+pr\s+(create|merge)|gh\s+issue\s+(create|comment)|gh\s+release\s+create|git\s+commit|curl\s+.*-X\s*(POST|PUT|DELETE)|rm\s+-rf|\bdeploy\b",
+    re.I)
+
+
+def state():
+    return os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+
+
+def now():
+    try:
+        return int(float(os.environ["TF_NOW"]))
+    except (KeyError, ValueError):
+        return int(time.time())
+
+
+def plugin_dir():
+    return os.environ.get("TF_PLUGIN_DIR") or os.path.dirname(HERE)
+
+
+def global_root():
+    return os.path.join(state(), "registry")
+
+
+def overlay_root():
+    return os.path.join(os.environ.get("TF_REPO") or os.getcwd(), ".tierflow", "registry")
+
+
+def err(msg, rc):
+    print("tf-registry: " + msg, file=sys.stderr)
+    return rc
+
+
+def sha_bytes(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp.%d" % os.getpid()
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+class Lock:
+    def __enter__(self):
+        os.makedirs(global_root(), exist_ok=True)
+        self.f = open(os.path.join(global_root(), ".lock"), "a")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *a):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
+def frontmatter(text):
+    """Simple 'key: value' header between two --- lines. Returns (dict, body)."""
+    fm = {}
+    lines = text.split("\n")
+    if lines and lines[0].strip() == "---":
+        for i in range(1, len(lines)):
+            if lines[i].strip() == "---":
+                return fm, "\n".join(lines[i + 1:])
+            m = re.match(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$", lines[i])
+            if m:
+                fm[m.group(1)] = m.group(2).strip().strip("\"'")
+    return {}, text
+
+
+def words(s):
+    return [w for w in re.findall(r"[a-z0-9]+", s.lower()) if w not in STOP]
+
+
+def norm(s):
+    return " ".join(re.findall(r"[a-z0-9]+", s.lower()))
+
+
+def caps_from(fm):
+    raw = fm.get("capabilities", "")
+    caps = [c.strip().lower() for c in re.split(r"[,\s]+", raw.strip("[]")) if c.strip()]
+    if caps:
+        return caps
+    seen = []
+    for w in re.findall(r"[a-z]+", fm.get("description", "").lower()):
+        if len(w) >= 4 and w not in STOP and w not in seen:
+            seen.append(w)
+    return seen
+
+
+def cap_words(caps):
+    out = set()
+    for c in caps:
+        out.update(w for w in re.findall(r"[a-z0-9]+", c) if w not in STOP)
+    return out
+
+
+def entries(root):
+    out = {}
+    if os.path.isdir(root):
+        for nm in sorted(os.listdir(root)):
+            m = read_json(os.path.join(root, nm, "manifest.json"))
+            if m and m.get("name") == nm:
+                out[nm] = (root, m)
+    return out
+
+
+def merged():
+    e = entries(global_root())
+    e.update(entries(overlay_root()))
+    return e
+
+
+def prompt_path(root, m):
+    return os.path.join(root, m["name"], m["version"], "PROMPT.md")
+
+
+def new_id(name, op, ver):
+    seed = "%s|%s|%s|%s|%s" % (now(), name, op, ver, os.getpid())
+    return "reg-" + hashlib.sha1(seed.encode()).hexdigest()[:10]
+
+
+def log_change(name, op, ver, prev, extra=None):
+    row = {"ts": now(), "id": new_id(name, op, ver), "name": name, "op": op, "version": ver, "prev": prev}
+    if extra:
+        row.update(extra)
+    p = os.path.join(global_root(), "CHANGELOG.jsonl")
+    os.makedirs(global_root(), exist_ok=True)
+    with open(p, "a", encoding="utf-8") as f:
+        f.write(json.dumps(row, sort_keys=True) + "\n")
+    return row["id"]
+
+
+def install_version(root, name, ver, data, kind, fm, caps, current_extra=None):
+    """Store <name>/<ver>/PROMPT.md and make it current. Returns the manifest."""
+    vdir = os.path.join(root, name, ver)
+    os.makedirs(vdir, exist_ok=True)
+    with open(os.path.join(vdir, "PROMPT.md"), "wb") as f:
+        f.write(data)
+    sha = sha_bytes(data)
+    mpath = os.path.join(root, name, "manifest.json")
+    old = read_json(mpath) or {}
+    hist = list(old.get("history", []))
+    if not hist or hist[-1] != ver:
+        hist.append(ver)
+    versions = dict(old.get("versions", {}))
+    versions[ver] = sha
+    m = {
+        "name": name, "kind": kind, "version": ver, "current": ver, "sha256": sha,
+        "capabilities": caps or old.get("capabilities", []),
+        "model_tier": TIERS.get(fm.get("model", "").lower(), old.get("model_tier", "main")),
+        "eval_score": old.get("eval_score"), "last_used": old.get("last_used"),
+        "history": hist, "versions": versions,
+    }
+    write_json(os.path.join(vdir, "manifest.json"), {"name": name, "version": ver, "sha256": sha})
+    write_json(mpath, m)
+    return m
+
+
+def plugin_sources():
+    base = plugin_dir()
+    out = []
+    ad = os.path.join(base, "agents")
+    if os.path.isdir(ad):
+        for fn in sorted(os.listdir(ad)):
+            if fn.endswith(".md"):
+                out.append(("agent", os.path.join(ad, fn)))
+    sd = os.path.join(base, "skills")
+    if os.path.isdir(sd):
+        for d in sorted(os.listdir(sd)):
+            p = os.path.join(sd, d, "SKILL.md")
+            if os.path.isfile(p):
+                out.append(("skill", p))
+    return out
+
+
+def seed():
+    n = 0
+    with Lock():
+        for kind, path in plugin_sources():
+            with open(path, "rb") as f:
+                data = f.read()
+            fm, _ = frontmatter(data.decode("utf-8", "replace"))
+            name = fm.get("name") or os.path.basename(os.path.dirname(path) if kind == "skill" else path).replace(".md", "")
+            if not NAME_RE.match(name):
+                continue
+            ver = fm.get("version") if SEMVER.match(fm.get("version", "")) else "1.0.0"
+            cur = read_json(os.path.join(global_root(), name, "manifest.json"))
+            if cur and cur.get("versions", {}).get(ver) == sha_bytes(data):
+                continue
+            if cur and ver in cur.get("versions", {}):
+                continue  # a stored version is never overwritten by a re-seed
+            m = install_version(global_root(), name, ver, data, kind, fm, caps_from(fm))
+            log_change(name, "seed", ver, (cur or {}).get("version"))
+            n += 1
+    return n
+
+
+def ensure_seeded():
+    if not entries(global_root()):
+        seed()
+
+
+def jaccard(a, b):
+    return len(a & b) / len(a | b) if (a | b) else 0.0
+
+
+def cmd_find(text, tags):
+    ensure_seeded()
+    ents = merged()
+    tagset = [t.strip().lower() for t in tags if t.strip()]
+    best = None
+    if tagset:
+        for nm, (root, m) in sorted(ents.items()):
+            caps = set(m.get("capabilities", []))
+            if set(tagset) <= caps:
+                score = jaccard(set(tagset), caps)
+                if best is None or score > best[0]:
+                    best = (score, nm)
+    else:
+        jt = norm(text)
+        for nm, (root, m) in sorted(ents.items()):
+            hit = [c for c in m.get("capabilities", []) if re.search(r"(^| )%s( |$)" % re.escape(norm(c)), jt)]
+            if hit:
+                score = len(hit) / max(1, len(m.get("capabilities", [])))
+                if best is None or score > best[0]:
+                    best = (score, nm)
+    if best:
+        root, m = ents[best[1]]
+        print("%s\t%s\t%s" % (best[1], prompt_path(root, m), "exact"))
+        return 0
+    job = set(words(text)) | cap_words(tagset)
+    close = None
+    for nm, (root, m) in sorted(ents.items()):
+        j = jaccard(job, cap_words(m.get("capabilities", [])))
+        if j >= 0.6 and (close is None or j > close[0]):
+            close = (j, nm)
+    if close:
+        root, m = ents[close[1]]
+        print("%s\t%s\t%s" % (close[1], prompt_path(root, m), "small edit"))
+    else:
+        print("-\t-\tbuild new")
+    return 0
+
+
+def cmd_list():
+    ensure_seeded()
+    for nm, (root, m) in sorted(merged().items()):
+        print("%s\t%s\t%s\t%s" % (nm, m.get("kind"), m.get("version"), m.get("model_tier")))
+    return 0
+
+
+def cmd_use(name):
+    ensure_seeded()
+    ents = merged()
+    if name not in ents:
+        return err("no entry named %s" % name, 3)
+    root, m = ents[name]
+    p = prompt_path(root, m)
+    if not os.path.isfile(p):
+        return err("prompt file missing for %s" % name, 3)
+    with Lock():
+        m["last_used"] = now()
+        write_json(os.path.join(root, name, "manifest.json"), m)
+    print(p)
+    return 0
+
+
+def _seam(name):
+    """tf_gate.seam(name): test mode only (TF_TEST + marker + throwaway state). tf_gate missing = seams off."""
+    try:
+        import importlib.machinery
+        import importlib.util
+        for p in (os.path.join(HERE, "tf_gate.py"), os.path.join(HERE, "..", "bin", "tf_gate.py")):
+            if os.path.isfile(p):
+                ld = importlib.machinery.SourceFileLoader("tf_gate_seam", p)
+                m = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld))
+                ld.exec_module(m)
+                return m.seam(name)
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def shadow_gate(rec_id, sha):
+    """0 = passing record for this exact sha; 7 = refused; 8 = tf-shadow not installed."""
+    sb = _seam("TF_SHADOW_BIN") if _seam("TF_SHADOW_BIN") is not None else os.path.join(HERE, "tf-shadow")
+    if not (os.path.isfile(sb) and os.access(sb, os.X_OK)):
+        return err("tf-shadow is not installed here, so nothing can be promoted yet", 8)
+    rec = read_json(os.path.join(global_root(), "scores", rec_id + ".json"))
+    if not rec:
+        return err("no shadow record %s" % rec_id, 7)
+    if rec.get("ok") is not True:
+        return err("shadow record %s did not pass: %s" % (rec_id, str(rec.get("reason", ""))[:80]), 7)
+    if rec.get("sha") != sha:
+        return err("shadow record %s is for another sha" % rec_id, 7)
+    return 0
+
+
+def parse_opts(argv, flags, valued):
+    pos, opt, i = [], {}, 0
+    while i < len(argv):
+        a = argv[i]
+        if a in flags:
+            opt[a] = True
+        elif a in valued and i + 1 < len(argv):
+            opt[a] = argv[i + 1]
+            i += 1
+        elif a.startswith("--"):
+            return None, None
+        else:
+            pos.append(a)
+        i += 1
+    return pos, opt
+
+
+def target_root(name, project):
+    if project:
+        return overlay_root()
+    ov = entries(overlay_root())
+    return overlay_root() if name in ov and name not in entries(global_root()) else global_root()
+
+
+def cmd_add(argv, promote):
+    pos, opt = parse_opts(argv, ("--project",), ("--from", "--shadow", "--kind"))
+    if pos is None or len(pos) != 2 or not NAME_RE.match(pos[0]) or not SEMVER.match(pos[1]):
+        return err("usage: %s <name> <semver> %s--shadow ID [--project]" % ("promote" if promote else "add", "" if promote else "--from FILE "), 6)
+    name, ver = pos
+    rec = opt.get("--shadow")
+    if not rec or not ID_RE.match(rec):
+        return err("--shadow <record-id> is required (letters, digits, . _ : -)", 6)
+    kind = opt.get("--kind")
+    if kind not in (None, "agent", "skill"):
+        return err("--kind is agent or skill", 6)
+    root = target_root(name, opt.get("--project"))
+    with Lock():
+        cur = read_json(os.path.join(root, name, "manifest.json"))
+        if promote:
+            if not cur:
+                return err("no entry named %s" % name, 3)
+            if ver not in cur.get("versions", {}):
+                return err("%s has no stored version %s" % (name, ver), 3)
+            sha = cur["versions"][ver]
+            data = None
+        else:
+            src = opt.get("--from")
+            if not src or not os.path.isfile(src):
+                return err("--from FILE is required and must exist", 6)
+            with open(src, "rb") as f:
+                data = f.read()
+            sha = sha_bytes(data)
+            if cur and ver in cur.get("versions", {}) and cur["versions"][ver] != sha:
+                return err("%s %s already exists with other content: use a new version" % (name, ver), 6)
+        rc = shadow_gate(rec, sha)
+        if rc:
+            return rc
+        prev = (cur or {}).get("version")
+        if promote:
+            hist = list(cur.get("history", []))
+            hist.append(ver)
+            cur.update({"version": ver, "current": ver, "sha256": sha, "history": hist})
+            write_json(os.path.join(root, name, "manifest.json"), cur)
+            op = "promote"
+        else:
+            fm, _ = frontmatter(data.decode("utf-8", "replace"))
+            k = kind or (cur or {}).get("kind") or "agent"
+            install_version(root, name, ver, data, k, fm, caps_from(fm) if (fm.get("capabilities") or not cur) else None)
+            op = "add"
+        cid = log_change(name, op, ver, prev, {"shadow": rec, "sha256": sha})
+    print("%s %s %s now current (change %s)" % (op, name, ver, cid))
+    return 0
+
+
+def cmd_rollback(name):
+    if not NAME_RE.match(name):
+        return err("usage: rollback <name>", 6)
+    ents = merged()
+    if name not in ents:
+        return err("no entry named %s" % name, 3)
+    root, _ = ents[name]
+    with Lock():
+        m = read_json(os.path.join(root, name, "manifest.json"))
+        hist = list(m.get("history", []))
+        if len(hist) < 2:
+            return err("%s has no earlier version to go back to" % name, 6)
+        top = hist.pop()
+        ver = hist[-1]
+        m.update({"version": ver, "current": ver, "sha256": m["versions"][ver], "history": hist})
+        write_json(os.path.join(root, name, "manifest.json"), m)
+        cid = log_change(name, "rollback", ver, top)
+    print("rollback %s: %s is current again (change %s)" % (name, ver, cid))
+    return 0
+
+
+def jobs_file():
+    return os.environ.get("TF_JOBS_FILE") or os.path.join(plugin_dir(), "units", "jobs.json")
+
+
+def covers(job_tag):
+    """-> {"unit": name, "check_cmd": str} for a shipped (not planned) job with this tag, else None."""
+    d = read_json(jobs_file())
+    if not d:
+        return None
+    for j in d.get("jobs", []):
+        if not isinstance(j, dict) or j.get("planned") or job_tag not in (j.get("tags") or []):
+            continue
+        if j.get("label"):
+            chk = "launchctl list %s" % j["label"]
+        else:
+            chk = "test -x %s" % os.path.join(plugin_dir(), j.get("file", ""))
+        return {"unit": j.get("name"), "check_cmd": chk}
+    return None
+
+
+def cmd_covers(tag):
+    c = covers(tag)
+    if c is None:
+        return 3
+    print(json.dumps(c, sort_keys=True))
+    return 0
+
+
+def cmd_lint():
+    bad = []
+    sd = os.path.join(plugin_dir(), "skills")
+    if os.path.isdir(sd):
+        for d in sorted(os.listdir(sd)):
+            p = os.path.join(sd, d, "SKILL.md")
+            if not os.path.isfile(p):
+                continue
+            with open(p, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+            fm, body = frontmatter(text)
+            if SIDE_EFFECT.search(body) and fm.get("disable-model-invocation", "").lower() != "true":
+                bad.append(d)
+    for d in bad:
+        print("lint: skill %s has side effects but no disable-model-invocation: true" % d)
+    return 1 if bad else 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 6 if not argv else 0
+    c, rest = argv[0], argv[1:]
+    if c == "seed" and not rest:
+        print("seeded %d" % seed())
+        return 0
+    if c == "list" and not rest:
+        return cmd_list()
+    if c == "find":
+        pos, opt = parse_opts(rest, (), ("--tags",))
+        if pos is None or len(pos) != 1:
+            return err('usage: find "<job text>" [--tags a,b]', 6)
+        return cmd_find(pos[0], (opt.get("--tags") or "").split(","))
+    if c == "use" and len(rest) == 1:
+        return cmd_use(rest[0])
+    if c == "add":
+        return cmd_add(rest, False)
+    if c == "promote":
+        return cmd_add(rest, True)
+    if c == "rollback" and len(rest) == 1:
+        return cmd_rollback(rest[0])
+    if c == "covers" and len(rest) == 1:
+        return cmd_covers(rest[0])
+    if c == "lint" and not rest:
+        return cmd_lint()
+    return err("usage: tf-registry seed|list|find|use|add|promote|rollback|covers|lint (see --help)", 6)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

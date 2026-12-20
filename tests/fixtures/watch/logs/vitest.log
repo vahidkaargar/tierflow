@@ -1,0 +1,9 @@
+ RUN  v1.6.0 /work/web
+
+ FAIL  src/a.test.ts > math > adds numbers
+AssertionError: expected 3 to be 4
+ ❯ src/a.test.ts:12:5
+     10|   it('adds numbers', () => {
+     12|     expect(add(1, 2)).toBe(4)
+
+ Test Files  1 failed (1)

@@ -1,0 +1,5 @@
+{"tasks": {
+  "sup-dead": {"task": "nightly-build", "pid": 4242, "start": 123456, "supervisor": "sup-1", "heartbeat": 1799999900000, "exit": null, "sid": "sess-reg"},
+  "sup-live": {"task": "nightly-lint", "pid": 4243, "start": 123457, "supervisor": "sup-2", "heartbeat": 1799999999000, "exit": null, "sid": "sess-reg"},
+  "sup-done": {"task": "old", "pid": 4244, "start": 1, "supervisor": "sup-3", "heartbeat": 1799990000000, "exit": {"code": 0, "at": 1799990100000}}
+}}

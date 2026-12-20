@@ -1,0 +1,1155 @@
+#!/usr/bin/env python3
+"""tf-improve: the always-on self-improvement unit and the ONE loop owner of TierFlow. Python 3.9+, stdlib only.
+
+Usage:
+  tf-improve tick                 one pass (the daemon calls tick(core, now) in the library)
+  tf-improve status               state, spend, queue, open draft PRs
+  tf-improve metrics [--json]     today's rollup (also written to improve/metrics/<day>.json)
+  tf-improve proposals            the proposal queue and what became of each
+  tf-improve log [-n N]           the change log (improve/CHANGELOG.jsonl)
+  tf-improve undo <id>            reverse one change from the log (pattern trial, draft PR, staged file). rc 3 unknown id
+  tf-improve enable               turn on. Needs a person at a terminal who types the word "enable" (rc 6 else)
+  tf-improve disable              turn off (no terminal needed)
+
+What it does, in order, each tick: reads the event log and the ledger, rolls up daily metrics, finds weak spots,
+loads the 1.12 analyzers (bin/tf-study-*, SLOT tick|daily|weekly, analyze(metrics, ctx) -> proposals), queues proposals
+and routes each to a fix form:
+  pattern   a trial tf-watch pattern through tf-watch-flake (its own CHANGELOG and rollback)
+  numeric   a proposal record for tf-tune ONLY. This tool never writes tuning/params.json (tf-tune is the one applier)
+  code      a fix of TierFlow itself: a git worktree on branch tf-improve/<id>, a model call with no tools that returns
+            a unified diff, the diff gate, git apply, verify (I2), commit, push of that branch only, a DRAFT PR.
+            Never a merge, never a force push, never the default branch, never the main checkout.
+  owner     the owner's own skills or config: a staged proposal file only
+  adopt     adopt an item into TierFlow (built like code)
+No repo configured: the diff is saved as a patch file and nothing else happens.
+
+Hard limits: daily token cap and build cap (fail closed when spend is unknown or unreadable); one build at most per tick;
+stop file, tf-tune freeze, load, a busy interactive session in the repo, a held lock, a laptop on battery all stop it.
+Diff gate: only paths inside the worktree; never tests, graders, hooks, switch/preset code, perms, settings, the
+self-improvement skill, guard.json, the units table, this tool, tf-iface, tf-shadow, CI files, .git, links, binaries.
+
+Files: $TF_STATE/improve/{improve.json,queue.jsonl,state.json,slots.json,lock,CHANGELOG.jsonl,prs.jsonl,
+metrics/,spend/,staged/,patches/,quarantine/,wt/,tune-proposals.jsonl,weekly.txt}.
+improve.json: enabled auto|on|off (auto = off on battery), repo, daily_tokens (300000, a guess), per_build_tokens
+(150000), max_builds_day (2), max_open (3), daily_at "23:00", weekly_at "10:00" (Sunday, local time).
+Env (TF_TEST=1 only): TF_IMPROVE_BUILD_CMD (stand-in for claude), TF_IMPROVE_STUDY_DIR, TF_BATTERY=yes|no.
+"""
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.realpath(__file__))
+KINDS = ("pattern", "numeric", "code", "owner", "adopt", "guidance", "subagent", "maintenance")
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
+BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,60}$")
+LOCK_STALE = 90 * 60
+MAX_PATCH = 200000
+MAX_FILES = 20
+DEFAULT = {"enabled": "auto", "repo": "", "daily_tokens": 300000, "per_build_tokens": 150000, "max_builds_day": 2,
+           "max_open": 3, "daily_at": "23:00", "weekly_at": "10:00"}
+# protected: never proposed, never changed (switches, presets, owner rules, hooks, perms, graders, tests, the floor)
+PROTECT_RE = re.compile(r"(switch|preset|claude\.md|settings|hook|perm|grader|(^|/)tests?(/|$)|floor|\.claude|tf-pulse|"
+                        r"tf-clash|tf-shadow|tf-iface|tf-improve|self-improv)", re.I)
+DENY_PARTS = {"tests", "test", "run.sh", "install.sh", "jobs.json", "guard.json", "hooks.json", "tf-shadow", "tf-iface",
+              "tf-improve", "tf-pulse.py", "tf-hook.py", "tf-clash.py", "tf-switch.py", "tf_switch_core.py", "tf-setup"}
+DENY_RE = re.compile(r"(grade|hook|switch|preset|perm|settings|\.claude|self-improv|guard\.json|jobs\.json)", re.I)
+FAIL_RESULTS = ("fail", "error", "timeout", "lost", "capped", "reject", "invalid", "unavailable")
+PASS_RESULTS = ("pass", "done", "accept")
+
+
+# ---- small helpers ----
+
+def state():
+    return os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+
+
+def idir(*p):
+    return os.path.join(state(), "improve", *p)
+
+
+def test_mode():
+    return os.environ.get("TF_TEST") == "1"
+
+
+def load_mod(name, fname):
+    try:
+        ld = importlib.machinery.SourceFileLoader(name, os.path.join(HERE, fname))
+        sp = importlib.util.spec_from_loader(name, ld)
+        mod = importlib.util.module_from_spec(sp)
+        ld.exec_module(mod)
+        return mod
+    except Exception:  # noqa: BLE001  a broken sibling never breaks this tool
+        return None
+
+
+_EV = [None]
+
+
+def ev():
+    if _EV[0] is None:
+        _EV[0] = load_mod("tf_events_i", "tf-events")
+    return _EV[0]
+
+
+def mask(s):
+    e = ev()
+    try:
+        return e.mask_secrets(s) if e else str(s)
+    except Exception:  # noqa: BLE001
+        return str(s)
+
+
+def emit(verdict, status="ok", pid=None):
+    e = ev()
+    if e:
+        rec = {"event": "tf.improve", "verdict": verdict, "status": status}
+        if pid:
+            rec["repeat_hash"] = pid
+        e.append(rec)
+
+
+def read_json(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, obj):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=1, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def append_line(path, rec):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, sort_keys=True, default=str) + "\n")
+
+
+def read_lines(path):
+    out = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for ln in f:
+                try:
+                    r = json.loads(ln)
+                except ValueError:
+                    continue
+                if isinstance(r, dict):
+                    out.append(r)
+    except OSError:
+        pass
+    return out
+
+
+def day_of(now):
+    return time.strftime("%Y-%m-%d", time.localtime(now))
+
+
+def make_id(kind, target, key):
+    return hashlib.sha1(("%s|%s|%s" % (kind, target, key)).encode("utf-8")).hexdigest()[:12]
+
+
+def p90(vals):
+    vals = sorted(vals)
+    return vals[min(len(vals) - 1, int(0.9 * len(vals)))] if vals else 0
+
+
+# ---- config ----
+
+def load_cfg():
+    c = dict(DEFAULT)
+    d = read_json(idir("improve.json"), {})
+    if isinstance(d, dict):
+        for k, v in d.items():
+            if k in DEFAULT and type(v) == type(DEFAULT[k]) and not isinstance(v, bool):
+                c[k] = v
+    if c["enabled"] not in ("auto", "on", "off"):
+        c["enabled"] = "auto"
+    return c
+
+
+def save_cfg(c):
+    write_json(idir("improve.json"), c)
+
+
+def on_battery():
+    if _seam("TF_BATTERY"):
+        return _seam("TF_BATTERY") == "yes"
+    if shutil.which("pmset"):
+        try:
+            r = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=5)
+            if "InternalBattery" in r.stdout:
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        return any(n.startswith("BAT") for n in os.listdir("/sys/class/power_supply"))
+    except OSError:
+        return False
+
+
+def is_enabled(cfg):
+    if cfg["enabled"] == "on":
+        return True
+    if cfg["enabled"] == "off":
+        return False
+    return not on_battery()
+
+
+def minutes(s, default):
+    try:
+        h, m = s.split(":")
+        return int(h) * 60 + int(m)
+    except (ValueError, AttributeError):
+        return default
+
+
+# ---- I1/I2 interfaces: the real module when present, else a stub ----
+
+_IF = [False, None]
+
+
+def iface():
+    if not _IF[0]:
+        _IF[0] = True
+        _IF[1] = load_mod("tf_iface_i", "tf-iface")
+    return _IF[1]
+
+
+def voice(text):
+    f = iface()
+    try:
+        if f and hasattr(f, "voice"):
+            out = f.voice(text)
+            if isinstance(out, str) and out.strip():
+                return out
+    except Exception:  # noqa: BLE001
+        pass
+    return text
+
+
+def verify(p, wt):
+    """I2: {ok, score, tokens}. Fails closed on any error. The stub runs the repo's own tests with CI=1 and an empty HOME."""
+    f = iface()
+    try:
+        if f and hasattr(f, "verify"):
+            r = f.verify(p, wt)
+            if isinstance(r, dict) and "ok" in r:
+                return r
+            return {"ok": False, "reason": "verify gave no answer"}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "reason": "verify error: %s" % type(e).__name__}
+    script = os.path.join(wt, "tests", "run.sh")
+    if not os.path.isfile(script):
+        return {"ok": False, "reason": "no tests/run.sh to verify with"}
+    home = idir("tmp", "home-%d" % os.getpid())
+    os.makedirs(home, exist_ok=True)
+    env = dict(os.environ, CI="1", HOME=home)
+    try:
+        r = subprocess.run(["bash", "tests/run.sh"], cwd=wt, env=env, capture_output=True, text=True, timeout=1800,
+                           stdin=subprocess.DEVNULL)
+        return {"ok": r.returncode == 0, "score": 1.0 if r.returncode == 0 else 0.0, "tokens": 0,
+                "reason": "" if r.returncode == 0 else "tests failed rc=%d" % r.returncode}
+    except (OSError, subprocess.SubprocessError):
+        return {"ok": False, "reason": "tests did not finish"}
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
+# ---- lock ----
+
+def lock_acquire(now):
+    p = idir("lock")
+    os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
+    cur = read_json(p, None)
+    if os.path.lexists(p):
+        ts = cur.get("ts") if isinstance(cur, dict) and isinstance(cur.get("ts"), (int, float)) else None
+        if ts is None:
+            try:
+                ts = os.path.getmtime(p)
+            except OSError:
+                ts = now
+        if now - ts < LOCK_STALE:
+            return False
+        try:
+            os.unlink(p)
+        except OSError:
+            return False
+    try:
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError:
+        return False
+    with os.fdopen(fd, "w") as f:
+        json.dump({"pid": os.getpid(), "ts": now}, f)
+    return True
+
+
+def lock_release():
+    try:
+        os.unlink(idir("lock"))
+    except OSError:
+        pass
+
+
+# ---- metrics ----
+
+def ledger_rows(since=0):
+    return [r for r in read_lines(os.path.join(state(), "metrics", "ledger.jsonl"))
+            if isinstance(r.get("ts"), (int, float)) and r["ts"] >= since]
+
+
+def rollup(day):
+    """Daily rollup -> improve/metrics/<day>.json. A source that does not exist is "unknown", never 0."""
+    start = time.mktime(time.strptime(day, "%Y-%m-%d"))
+    end = start + 86400
+    e = ev()
+    evs = list(e.read(day=day)) if e else []
+    window = list(e.read(since=start - 14 * 86400)) if e else []
+    seen = set(x.get("event") for x in window)
+    rows = [r for r in ledger_rows(start) if r["ts"] < end]
+    tasks = {"pass": 0, "fail": 0, "retries": 0, "wall_s": 0}
+    for r in rows:
+        tasks["pass"] += r.get("result") in PASS_RESULTS
+        tasks["fail"] += r.get("result") in FAIL_RESULTS
+        tasks["retries"] += isinstance(r.get("attempt"), int) and r["attempt"] > 1
+        tasks["wall_s"] += r["wall_s"] if isinstance(r.get("wall_s"), (int, float)) else 0
+    tokens = sum((x.get("tokens_in") or 0) + (x.get("tokens_out") or 0) for x in evs if x.get("event") == "Stop")
+    sw = [x for x in evs if x.get("event") == "tf.switch" and x.get("verdict") == "blocked"]
+    out = {"day": day, "tasks": tasks, "tokens": tokens,
+           "failed_tools": sum(1 for x in evs if x.get("event") in ("PostToolUseFailure", "PostToolUse") and x.get("failed")),
+           "hard_stops": {"stop": sum(1 for x in evs if x.get("event") == "tf.stop" and x.get("verdict") != "resume"),
+                          "deny": sum(1 for x in evs if x.get("event") == "PreToolUse" and x.get("verdict") == "deny"),
+                          "switch_blocked": len(sw) if "tf.switch" in seen else "unknown"},
+           "overrides": (sum(1 for x in evs if x.get("event") == "tf.arbiter" and x.get("verdict") == "override")
+                         if "tf.arbiter" in seen else "unknown"),
+           "clashes": sum(1 for x in evs if x.get("event") == "tf.clash"),
+           "flake": {}}
+    for x in evs:
+        if x.get("event") == "tf.flake" and x.get("verdict"):
+            out["flake"][x["verdict"]] = out["flake"].get(x["verdict"], 0) + 1
+    try:
+        write_json(idir("metrics", day + ".json"), out)
+    except OSError:
+        pass
+    return out
+
+
+# ---- proposals ----
+
+def norm_prop(p, source="study"):
+    """-> clean proposal or None. Shape: {id, source, kind, target, change, evidence, why, expected_metric}."""
+    if not isinstance(p, dict) or p.get("kind") not in KINDS or not isinstance(p.get("target"), str) or not p["target"]:
+        return None
+    change = p.get("change")
+    if isinstance(change, str):
+        change = mask(change)[:600]
+    elif isinstance(change, dict):
+        change = json.loads(mask(json.dumps(change))[:2000]) if len(json.dumps(change)) < 2000 else None
+    else:
+        change = None
+    if change in (None, "", {}):
+        return None
+    ev_ = p.get("evidence") if isinstance(p.get("evidence"), list) else []
+    pid = p.get("id") if isinstance(p.get("id"), str) and ID_RE.match(p["id"]) else make_id(p["kind"], p["target"], json.dumps(change, sort_keys=True))
+    return {"id": pid, "source": str(p.get("source") or source)[:40], "kind": p["kind"], "target": mask(p["target"])[:200],
+            "change": change, "evidence": [mask(x)[:200] for x in ev_[:8] if isinstance(x, str)],
+            "why": mask(p.get("why") or "")[:300], "expected_metric": mask(p.get("expected_metric") or "")[:80]}
+
+
+def queue_all():
+    seen, out = set(), []
+    for r in read_lines(idir("queue.jsonl")):
+        if isinstance(r.get("id"), str) and r["id"] not in seen and r.get("kind") in KINDS:
+            seen.add(r["id"])
+            out.append(r)
+    return out
+
+
+def states():
+    s = read_json(idir("state.json"), {})
+    return s if isinstance(s, dict) else {}
+
+
+def set_state(pid, **kw):
+    s = states()
+    cur = s.get(pid) if isinstance(s.get(pid), dict) else {}
+    cur.update(kw)
+    s[pid] = cur
+    write_json(idir("state.json"), s)
+
+
+def queue_add(p, source="study"):
+    """Add a proposal once (by id). Protected targets are dropped with a tf.study event. -> True when queued."""
+    q = norm_prop(p, source)
+    if q is None:
+        return False
+    if PROTECT_RE.search(q["target"]):
+        e = ev()
+        if e:
+            e.append({"event": "tf.study", "verdict": "dropped", "status": "protected", "repeat_hash": q["id"]})
+        return False
+    if any(x["id"] == q["id"] for x in queue_all()):
+        return False
+    append_line(idir("queue.jsonl"), dict(q, ts=time.time()))
+    return True
+
+
+def weak_spots(now):
+    """Weak spots from the last 14 days -> proposals (not queued). Pure: writes nothing."""
+    e = ev()
+    out = []
+    evs = list(e.read(since=now - 14 * 86400)) if e else []
+    loops = {}
+    for x in evs:
+        if x.get("repeat_hash") and isinstance(x.get("loop_count"), int) and x["loop_count"] >= 3 and x.get("session_id"):
+            loops.setdefault(x["repeat_hash"], set()).add(x["session_id"])
+    for h, sids in sorted(loops.items()):
+        if len(sids) >= 2:
+            out.append({"id": make_id("code", "plugins/tierflow", "loop:" + h), "source": "weak:loop", "kind": "code",
+                        "target": "plugins/tierflow",
+                        "change": "The same tool call repeated 3 times or more in %d sessions (repeat hash %s). Find why "
+                                  "and make TierFlow stop or advise sooner." % (len(sids), h[:16]),
+                        "evidence": ["repeat_hash:" + h[:16], "sessions:%d" % len(sids)],
+                        "why": "A repeated loop wastes tokens and time.", "expected_metric": "loop_count"})
+    ck, hs = {}, {}
+    for x in evs:
+        day = day_of(x["ts"]) if isinstance(x.get("ts"), (int, float)) else "?"
+        if x.get("event") == "tf.clash" and x.get("repeat_hash"):
+            ck[(day, x["repeat_hash"])] = ck.get((day, x["repeat_hash"]), 0) + 1
+        if (x.get("event") == "tf.stop" or (x.get("event") == "PreToolUse" and x.get("verdict") == "deny")) and x.get("workflow_id"):
+            hs[(day, x["workflow_id"])] = hs.get((day, x["workflow_id"]), 0) + 1
+    for (day, key), n in sorted(ck.items()):
+        if n >= 3:
+            out.append({"id": make_id("owner", "clash:" + key, "clash"), "source": "weak:clash", "kind": "owner",
+                        "target": "clash:" + key, "change": "Two sessions keep working on the same file (%d warnings on %s). "
+                        "Split the work or fix the workflow." % (n, day), "evidence": ["clash_key:" + key, "count:%d" % n],
+                        "why": "Repeated clashes cost rework.", "expected_metric": "clashes"})
+    for (day, wf), n in sorted(hs.items()):
+        if n >= 3:
+            out.append({"id": make_id("owner", "workflow:" + wf, "stops"), "source": "weak:stops", "kind": "owner",
+                        "target": "workflow:" + wf, "change": "The same workflow hit a hard stop %d times on %s. Review it." % (n, day),
+                        "evidence": ["workflow:" + wf, "count:%d" % n], "why": "Repeated hard stops.", "expected_metric": "hard_stops"})
+    rows = ledger_rows(now - 14 * 86400)
+    roles = {}
+    for r in rows:
+        roles.setdefault(r.get("role") or "?", []).append(r)
+    for role, rs in sorted(roles.items()):
+        today = [r for r in rs if r["ts"] >= now - 86400]
+        base = [r for r in rs if r["ts"] < now - 86400]
+        if len(today) >= 5 and len(base) >= 5:
+            rt = sum(r.get("result") in FAIL_RESULTS for r in today) / float(len(today))
+            rb = sum(r.get("result") in FAIL_RESULTS for r in base) / float(len(base))
+            if rt > rb + 0.15:
+                out.append({"id": make_id("numeric", "escalate_rate_max", "role:" + role), "source": "weak:failrate",
+                            "kind": "numeric", "target": "escalate_rate_max",
+                            "change": {"role": role, "fail_rate_now": round(rt, 2), "fail_rate_before": round(rb, 2)},
+                            "evidence": ["role:" + role], "why": "Failure rate rose.", "expected_metric": "fail_rate"})
+    wk = [r["tokens"] for r in ledger_rows(now - 7 * 86400) if isinstance(r.get("tokens"), (int, float))]
+    pw = [r["tokens"] for r in ledger_rows(now - 14 * 86400) if r["ts"] < now - 7 * 86400 and isinstance(r.get("tokens"), (int, float))]
+    if len(wk) >= 5 and len(pw) >= 5 and p90(wk) > 1.3 * p90(pw):
+        out.append({"id": make_id("numeric", "deadline_mult", "tokens-p90"), "source": "weak:tokens", "kind": "numeric",
+                    "target": "deadline_mult", "change": {"token_p90_now": p90(wk), "token_p90_before": p90(pw)},
+                    "evidence": ["tokens:p90"], "why": "Token use per task rose more than 30%.", "expected_metric": "tokens_p90"})
+    return out
+
+
+def study_dirs():
+    d = [HERE]
+    if test_mode() and os.environ.get("TF_IMPROVE_STUDY_DIR"):
+        d.append(os.environ["TF_IMPROVE_STUDY_DIR"])
+    return d
+
+
+def run_analyzers(slot, metrics, now):
+    """I3: load bin/tf-study-* with SLOT == slot, call analyze(metrics, ctx), queue what they return."""
+    n = 0
+    ctx = {"now": now, "state_dir": state(), "repo": load_cfg()["repo"]}
+    for d in study_dirs():
+        try:
+            names = sorted(x for x in os.listdir(d) if x.startswith("tf-study-") and "." not in x)
+        except OSError:
+            continue
+        for nm in names:
+            try:
+                ld = importlib.machinery.SourceFileLoader("tf_study_" + nm.replace("-", "_"), os.path.join(d, nm))
+                mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld))
+                ld.exec_module(mod)
+                if getattr(mod, "SLOT", None) != slot:
+                    continue
+                for p in mod.analyze(metrics, ctx) or []:
+                    n += queue_add(p, source=nm)
+            except Exception:  # noqa: BLE001  one broken analyzer never stops the loop
+                emit("analyzer-error", "error", nm[:40])
+    return n
+
+
+# ---- fix forms ----
+
+def changelog(pid, op, **kw):
+    append_line(idir("CHANGELOG.jsonl"), dict({"ts": time.time(), "id": "imp-" + pid, "op": op}, **kw))
+
+
+def apply_pattern(p):
+    ch = p["change"] if isinstance(p["change"], dict) else {}
+    match, advice = ch.get("match"), ch.get("advice")
+    if not (isinstance(match, str) and isinstance(advice, str)) or not match or len(match) > 200 or len(advice) > 200 or "\n" in advice:
+        return False
+    try:
+        re.compile(match)
+    except re.error:
+        return False
+    flake = load_mod("tf_watch_flake_i", "tf-watch-flake")
+    if flake is None:
+        return False
+    pat = "learn-" + p["id"][:24]
+    try:
+        ent = flake._apply(pat, create={"id": pat, "kind": "log", "match": match, "advice": mask(advice), "mode": "trial", "weight": 0.5})
+    except Exception:  # noqa: BLE001
+        return False
+    if ent is None:
+        return False
+    changelog(p["id"], "pattern", pattern=pat)
+    return True
+
+
+def route(p):
+    """Non-build fix forms. Returns True when handled here."""
+    k, pid = p["kind"], p["id"]
+    if k == "pattern":
+        ok = apply_pattern(p)
+        set_state(pid, status="applied" if ok else "failed")
+        emit("pattern" if ok else "pattern-failed", "ok" if ok else "error", pid)
+        return True
+    if k == "numeric":
+        append_line(idir("tune-proposals.jsonl"), {"ts": time.time(), "id": pid, "target": p["target"], "change": p["change"],
+                                                   "evidence": p["evidence"], "why": p["why"]})
+        set_state(pid, status="proposed")
+        changelog(pid, "tune-proposal")
+        emit("numeric", "ok", pid)
+        return True
+    if k in ("owner", "guidance", "subagent", "maintenance"):
+        write_json(idir("staged", pid + ".json"), p)
+        set_state(pid, status="staged")
+        changelog(pid, "stage", file="staged/%s.json" % pid)
+        emit("staged", "ok", pid)
+        return True
+    return False
+
+
+# ---- diff gate ----
+
+def check_path(p):
+    if not p or "\x00" in p or "\\" in p or p.startswith(("/", "~")) or '"' in p:
+        return "path outside the worktree: %r" % p[:60]
+    parts = p.split("/")
+    if any(x in ("", "..", ".") for x in parts):
+        return "path outside the worktree: %r" % p[:60]
+    low = p.lower()
+    lparts = [x.lower() for x in parts]
+    if any(x.startswith(".git") for x in lparts):
+        return "git internals or CI files: %s" % p[:60]
+    if any(x in DENY_PARTS or x.startswith("test_") for x in lparts) or DENY_RE.search(low):
+        return "protected file (tests, graders, hooks, switch, perms, settings, safety): %s" % p[:60]
+    return None
+
+
+def patch_paths(patch):
+    """-> (paths, error). Reads git headers, ---/+++ lines, renames, modes. Binary and links are refused."""
+    paths = set()
+    for ln in patch.split("\n"):
+        if ln.startswith(("GIT binary patch", "Binary files")):
+            return None, "binary patch"
+        if ln.startswith("diff --git "):
+            rest = ln[len("diff --git "):]
+            if '"' in rest or not rest.startswith("a/"):
+                return None, "unusual diff header"
+            idx = [i for i in range(len(rest)) if rest.startswith(" b/", i)]
+            if not idx:
+                return None, "unusual diff header"
+            for i in idx:
+                paths.add(rest[2:i])
+                paths.add(rest[i + 3:])
+        elif ln.startswith(("--- ", "+++ ")):
+            x = ln[4:].split("\t")[0].strip()
+            if x == "/dev/null":
+                continue
+            paths.add(x[2:] if x.startswith(("a/", "b/")) else x)
+        elif ln.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+            paths.add(ln.split(" ", 2)[2])
+        else:
+            m = re.match(r"(new file mode|deleted file mode|old mode|new mode) (\d+)$", ln)
+            if m and m.group(2) not in ("100644", "100755"):
+                return None, "link or special file mode %s" % m.group(2)
+    return paths, None
+
+
+def gate_diff(patch):
+    """-> (ok, reason). The whole patch passes or the whole patch is refused."""
+    if not isinstance(patch, str) or not patch.strip():
+        return False, "empty patch"
+    if len(patch) > MAX_PATCH or "\x00" in patch:
+        return False, "patch too big or binary"
+    paths, err = patch_paths(patch)
+    if err:
+        return False, err
+    if not paths:
+        return False, "no file in the patch"
+    if len(paths) > MAX_FILES:
+        return False, "too many files"
+    for p in sorted(paths):
+        why = check_path(p)
+        if why:
+            return False, why
+    return True, ""
+
+
+def extract_diff(text):
+    if not isinstance(text, str):
+        return ""
+    m = re.search(r"```[a-z]*\n(.*?)```", text, re.S)
+    body = m.group(1) if m and ("diff --git" in m.group(1) or "--- " in m.group(1)) else text
+    lines = body.split("\n")
+    for i, ln in enumerate(lines):
+        if ln.startswith(("diff --git ", "--- ")):
+            return "\n".join(lines[i:]).rstrip("\n") + "\n"
+    return body
+
+
+# ---- spend ----
+
+def spend_read(day):
+    p = idir("spend", day + ".json")
+    if not os.path.lexists(p):
+        return {"tokens": 0, "builds": 0}
+    d = read_json(p, None)
+    if not isinstance(d, dict) or not all(isinstance(d.get(k), int) and not isinstance(d.get(k), bool) and d[k] >= 0 for k in ("tokens", "builds")):
+        return None
+    return d
+
+
+# ---- build ----
+
+def git(repo, *args, stdin=None, timeout=300):
+    try:
+        r = subprocess.run(["git", "-C", repo] + list(args), input=stdin, capture_output=True, text=True, timeout=timeout,
+                           env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+        return r.returncode, (r.stdout or "").strip()
+    except (OSError, subprocess.SubprocessError):
+        return 255, ""
+
+
+def default_branch(repo):
+    rc, out = git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+    if rc == 0 and out.startswith("origin/") and BRANCH_RE.match(out[7:]):
+        return out[7:]
+    return None
+
+
+def interactive_busy(repo, now):
+    d = os.path.join(state(), "heartbeats")
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return False
+    rp = os.path.realpath(repo)
+    for nm in names:
+        hb = read_json(os.path.join(d, nm), None)
+        if not isinstance(hb, dict) or hb.get("agent_id") or hb.get("state") != "busy":
+            continue
+        if not isinstance(hb.get("last_beat"), (int, float)) or now - hb["last_beat"] > 300:
+            continue
+        cwd = os.path.realpath(hb.get("cwd") or "/nonexistent")
+        if cwd == rp or cwd.startswith(rp + os.sep):
+            return True
+    return False
+
+
+def load_ok():
+    try:
+        r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "tf-budget"), "load"], capture_output=True, text=True,
+                           timeout=20, stdin=subprocess.DEVNULL)
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def open_prs(cfg):
+    recs = [r for r in read_lines(idir("prs.jsonl")) if r.get("state") == "open"]
+    if len(recs) >= cfg["max_open"] and shutil.which("gh"):
+        for r in recs:
+            try:
+                o = subprocess.run(["gh", "pr", "view", r.get("url", ""), "--json", "state"], capture_output=True, text=True, timeout=30)
+                s = json.loads(o.stdout).get("state") if o.returncode == 0 else None
+            except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+                s = None
+            if s in ("MERGED", "CLOSED"):
+                append_line(idir("prs.jsonl"), dict(r, state=s.lower(), ts=time.time()))
+        latest = {}
+        for r in read_lines(idir("prs.jsonl")):
+            latest[r.get("id")] = r
+        recs = [r for r in latest.values() if r.get("state") == "open"]
+    else:
+        latest = {}
+        for r in read_lines(idir("prs.jsonl")):
+            latest[r.get("id")] = r
+        recs = [r for r in latest.values() if r.get("state") == "open"]
+    return len(recs)
+
+
+def build_gates(cfg, now, repo):
+    if repo:
+        if not os.path.isdir(os.path.join(repo, ".git")) and not os.path.isfile(os.path.join(repo, ".git")):
+            return "repo missing"
+        if default_branch(repo) is None:
+            return "default branch unknown"
+        if interactive_busy(repo, now):
+            return "interactive session busy in the repo"
+    sp = spend_read(day_of(now))
+    if sp is None:
+        return "spend ledger unreadable"
+    if sp["builds"] >= cfg["max_builds_day"]:
+        return "cap: builds today %d" % sp["builds"]
+    if sp["tokens"] + cfg["per_build_tokens"] > cfg["daily_tokens"]:
+        return "cap: tokens today %d" % sp["tokens"]
+    if repo and open_prs(cfg) >= cfg["max_open"]:
+        return "cap: open draft PRs"
+    if not load_ok():
+        return "load: wait"
+    return None
+
+
+def _gate():
+    """tf_gate from HERE or ../bin; None when missing (seams off, owner actions refused)."""
+    try:
+        for p in (os.path.join(HERE, "tf_gate.py"), os.path.join(HERE, "..", "bin", "tf_gate.py")):
+            if os.path.isfile(p):
+                ld = importlib.machinery.SourceFileLoader("tf_gate_seam", p)
+                m = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld))
+                ld.exec_module(m)
+                return m
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _seam(name):
+    """tf_gate.seam(name): test mode only (TF_TEST + marker + throwaway state). tf_gate missing = seams off."""
+    g = _gate()
+    return g.seam(name) if g else None
+
+
+def _owner(action, what):
+    """tf_gate.owner_ok: None when the owner may do it, else the reason. tf_gate missing = refused."""
+    g = _gate()
+    if g is None:
+        return "the owner gate (tf_gate.py) is missing, so nothing is allowed."
+    return g.owner_ok(action, what)
+
+
+def claude_argv():
+    seam = (_seam("TF_IMPROVE_BUILD_CMD") or "").strip()
+    if seam:
+        try:
+            return shlex.split(seam)
+        except ValueError:
+            return None
+    exe = shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
+    if not os.path.exists(exe):
+        return None
+    lean = []
+    try:
+        r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "tf-budget"), "lean", "--args"], capture_output=True,
+                           text=True, timeout=10, stdin=subprocess.DEVNULL)
+        lean = shlex.split(r.stdout) if r.returncode == 0 else []
+    except (OSError, subprocess.SubprocessError, ValueError):
+        lean = []
+    return [exe, "-p", "--model", "sonnet", "--output-format", "json"] + lean + [
+        "--no-session-persistence", "--setting-sources", "project", "--exclude-dynamic-system-prompt-sections", "--tools", ""]
+
+
+def prompt_for(p):
+    return ("You fix TierFlow, a Claude Code orchestration kit. Return ONE unified diff (git format, paths relative to the "
+            "repo root) and nothing else. Do not touch tests, hooks, graders, settings, permissions or switches.\n"
+            "Kind: %s\nTarget: %s\nProblem: %s\nEvidence: %s\nWhy it matters: %s\nMetric to improve: %s\n"
+            % (p["kind"], p["target"], json.dumps(p["change"])[:600], "; ".join(p["evidence"]), p["why"], p["expected_metric"]))
+
+
+def call_model(prompt):
+    """-> (text|None, tokens|None). tokens None = usage unknown."""
+    argv = claude_argv()
+    if not argv:
+        return None, None
+    cwd = idir("tmp")
+    os.makedirs(cwd, mode=0o700, exist_ok=True)
+    try:
+        r = subprocess.run(argv, input=prompt, capture_output=True, text=True, timeout=900, cwd=cwd)
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    if r.returncode != 0:
+        return None, None
+    try:
+        obj = json.loads(r.stdout)
+    except ValueError:
+        return r.stdout, None
+    if not isinstance(obj, dict) or not isinstance(obj.get("result"), str):
+        return None, None
+    use = obj.get("usage") if isinstance(obj.get("usage"), dict) else None
+    tokens = None
+    if use is not None:
+        vals = [use.get(k, 0) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")]
+        if all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in vals):
+            tokens = sum(vals)
+    return obj["result"], tokens
+
+
+def quarantine(pid, patch, reason):
+    d = idir("quarantine", "%s-%d" % (pid, int(time.time())))
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    with open(os.path.join(d, "patch.diff"), "w", encoding="utf-8") as f:
+        f.write(mask(patch or "")[:MAX_PATCH])
+    with open(os.path.join(d, "reason.txt"), "w", encoding="utf-8") as f:
+        f.write(reason + "\n")
+    emit("quarantined", "blocked", pid)
+
+
+def drop_worktree(repo, wt, branch):
+    base = os.path.realpath(idir("wt"))
+    if os.path.realpath(wt).startswith(base + os.sep) and os.path.isdir(wt):
+        git(repo, "worktree", "remove", "--force", wt)
+        shutil.rmtree(wt, ignore_errors=True)
+        git(repo, "worktree", "prune")
+    if branch and branch.startswith("tf-improve/"):
+        git(repo, "branch", "-D", branch)
+
+
+def build(p, now, cfg=None):
+    """One build attempt of a code/adopt proposal. -> {id, status, reason, ...}. Never raises."""
+    cfg = cfg or load_cfg()
+    pid, day = p["id"], day_of(now)
+    repo = os.path.realpath(os.path.expanduser(cfg["repo"])) if cfg["repo"] else ""
+    gate = build_gates(cfg, now, repo)
+    if gate:
+        return {"id": pid, "status": "gated", "reason": gate}
+    sp = spend_read(day)
+    try:
+        write_json(idir("spend", day + ".json"), {"tokens": sp["tokens"] + cfg["per_build_tokens"], "builds": sp["builds"] + 1})
+    except OSError:
+        return {"id": pid, "status": "gated", "reason": "spend ledger not writable"}
+    attempt = int(states().get(pid, {}).get("attempts", 0)) + 1
+    set_state(pid, status="building", attempts=attempt, last_day=day)
+    text, used = call_model(prompt_for(p))
+    actual = used if used is not None else cfg["per_build_tokens"]
+    try:
+        write_json(idir("spend", day + ".json"), {"tokens": sp["tokens"] + actual, "builds": sp["builds"] + 1})
+    except OSError:
+        pass
+    if text is None:
+        set_state(pid, status="failed", reason="model gave no answer")
+        emit("build-failed", "error", pid)
+        return {"id": pid, "status": "failed", "reason": "model gave no answer"}
+    patch = extract_diff(text)
+    ok, why = gate_diff(patch)
+    if not ok:
+        quarantine(pid, patch, why)
+        set_state(pid, status="quarantined", reason=why)
+        return {"id": pid, "status": "quarantined", "reason": why}
+    if not repo:
+        os.makedirs(idir("patches"), mode=0o700, exist_ok=True)
+        with open(idir("patches", pid + ".patch"), "w", encoding="utf-8") as f:
+            f.write(patch)
+        set_state(pid, status="patch")
+        changelog(pid, "patch", file="patches/%s.patch" % pid)
+        emit("patch", "ok", pid)
+        return {"id": pid, "status": "patch", "reason": "no repo configured"}
+    return land(p, patch, repo, attempt, cfg)
+
+
+def land(p, patch, repo, attempt, cfg):
+    pid = p["id"]
+    dflt = default_branch(repo)
+    bid = "%s-%d" % (pid, attempt)
+    branch = "tf-improve/" + bid
+    wt = idir("wt", bid)
+
+    def fail(status, why):
+        drop_worktree(repo, wt, branch)
+        quarantine(pid, patch, why)
+        set_state(pid, status=status, reason=why)
+        return {"id": pid, "status": status, "reason": why}
+
+    if not ID_RE.match(pid) or not BRANCH_RE.match(branch) or branch == dflt or "+" in branch:
+        return fail("failed", "unsafe branch name")
+    os.makedirs(idir("wt"), mode=0o700, exist_ok=True)
+    git(repo, "fetch", "-q", "origin")
+    rc, _ = git(repo, "worktree", "add", "-q", "-b", branch, wt, "origin/" + dflt)
+    if rc != 0:
+        return fail("failed", "could not make the worktree")
+    paths, _e = patch_paths(patch)
+    rc, _ = git(wt, "apply", "--index", "--whitespace=nowarn", "-", stdin=patch)
+    if rc != 0:
+        return fail("quarantined", "patch does not apply")
+    rc, names = git(wt, "diff", "--cached", "--name-only", "--no-renames", "-z")
+    staged = set(x for x in names.split("\x00") if x)
+    rc2, loose = git(wt, "diff", "--name-only", "-z")
+    if rc != 0 or not staged or not staged <= paths or loose.strip("\x00"):
+        return fail("quarantined", "applied files differ from the gated files")
+    v = verify(p, wt)
+    if not v.get("ok"):
+        return fail("quarantined", "verify failed: %s" % str(v.get("reason") or "")[:100])
+    title = ("improve: " + re.sub(r"\s+", " ", mask(p["change"] if isinstance(p["change"], str) else p["target"])))[:70]
+    msg = "%s\n\nProposal %s (%s). Evidence: %s\n\n🤖 Assisted with Claude Code\n" % (title, pid, p["kind"], "; ".join(p["evidence"])[:200])
+    rc, _ = git(wt, "-c", "user.name=tierflow", "-c", "user.email=tierflow@localhost", "commit", "-q", "--no-verify", "-m", msg)
+    if rc != 0:
+        return fail("failed", "commit failed")
+    rc, _ = git(wt, "push", "-q", "--no-verify", "-u", "origin", "%s:refs/heads/%s" % (branch, branch))
+    if rc != 0:
+        drop_worktree(repo, wt, None)
+        set_state(pid, status="failed", reason="push failed")
+        return {"id": pid, "status": "failed", "reason": "push failed", "branch": branch}
+    url = ""
+    if shutil.which("gh"):
+        try:
+            o = subprocess.run(["gh", "pr", "create", "--draft", "--head", branch, "--base", dflt, "--title", title,
+                                "--body", "Draft from tf-improve. Proposal %s.\n\n%s\n\n%s" % (pid, p["why"], "Not merged by the tool. Review first.")],
+                               cwd=wt, capture_output=True, text=True, timeout=120)
+            lines = [x for x in o.stdout.splitlines() if x.startswith("http")]
+            url = lines[-1] if o.returncode == 0 and lines else ""
+        except (OSError, subprocess.SubprocessError):
+            url = ""
+    drop_worktree(repo, wt, None)
+    append_line(idir("prs.jsonl"), {"id": pid, "url": url, "branch": branch, "ts": time.time(), "state": "open" if url else "branch-only"})
+    changelog(pid, "pr", branch=branch, url=url)
+    set_state(pid, status="drafted", branch=branch, pr=url)
+    emit("drafted", "ok", pid)
+    return {"id": pid, "status": "drafted", "branch": branch, "pr": url}
+
+
+# ---- the loop ----
+
+def frozen():
+    return os.path.lexists(os.path.join(state(), "tuning", "frozen"))
+
+
+def unit_voice(text):
+    """tf-voice with unit "tf-improve" (it sends owner lines). Refused or missing: the interface voice, as before."""
+    V = load_mod("tf_voice_i", "tf-voice")
+    try:
+        if V is not None:
+            out = V.voice(text, unit="tf-improve")
+            if isinstance(out, str) and out.strip():
+                return out
+    except Exception:  # noqa: BLE001
+        pass
+    return voice(text)
+
+
+def coord_outbox(text, cfg=None):
+    """Hand the weekly line to tf-coord: one lead, then a forced flush (writes the coordinator's outbox.md).
+    Real coordinator folder only: TF_COORD_DIR, or outside test mode. Never raises. -> True when flushed."""
+    if test_mode() and not os.environ.get("TF_COORD_DIR"):
+        return False
+    base = [sys.executable, "-I", os.path.join(HERE, "tf-coord")]
+    repo = (cfg or {}).get("repo") if isinstance(cfg, dict) else ""
+    cwd = repo if repo and os.path.isdir(repo) else state()
+    try:
+        r = subprocess.run(base + ["lead", "--kind", "weekly-report", "--ctx", text[:240], "--opt", "Read it", "--opt", "Ignore it", "--rec", "1"],
+                           capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL, cwd=cwd)
+        if r.returncode != 0:
+            return False
+        r = subprocess.run(base + ["flush", "--force"], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL, cwd=cwd)
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def weekly_line(m, queued, built, cfg=None):
+    t = m["tasks"]
+    text = "Last week TierFlow improved itself a little: %d tasks passed, %d failed. %d new ideas, %d draft fixes waiting for you." % (
+        t["pass"], t["fail"], queued, built)
+    text = unit_voice(text)
+    with open(idir("weekly.txt"), "w", encoding="utf-8") as f:
+        f.write(text + "\n")
+    append_line(idir("outbox.jsonl"), {"ts": time.time(), "text": text})
+    coord_outbox(text, cfg)
+
+
+def tick(core, now):
+    """One pass. -> {"skipped": reason} or {"built": [...], "queued": n, "gate": reason|None}."""
+    cfg = load_cfg()
+    if not is_enabled(cfg):
+        return {"skipped": "disabled"}
+    e = ev()
+    if e is None or e.stopped():
+        return {"skipped": "stopped"}
+    if frozen():
+        return {"skipped": "frozen"}
+    if not lock_acquire(now):
+        return {"skipped": "locked"}
+    res = {"built": [], "queued": 0, "gate": None}
+    try:
+        slots = read_json(idir("slots.json"), {})
+        slots = slots if isinstance(slots, dict) else {}
+        lt = time.localtime(now)
+        hm, day = lt.tm_hour * 60 + lt.tm_min, day_of(now)
+        today = read_json(idir("metrics", day + ".json"), {})
+        res["queued"] += run_analyzers("tick", today if isinstance(today, dict) else {}, now)
+        if hm >= minutes(cfg["daily_at"], 1380) and slots.get("daily") != day:
+            slots["daily"] = day
+            write_json(idir("slots.json"), slots)
+            m = rollup(day)
+            for p in weak_spots(now):
+                res["queued"] += queue_add(p, source="weak")
+            res["queued"] += run_analyzers("daily", m, now)
+        if lt.tm_wday == 6 and hm >= minutes(cfg["weekly_at"], 600) and slots.get("weekly") != day:
+            slots["weekly"] = day
+            write_json(idir("slots.json"), slots)
+            m = rollup(day)
+            res["queued"] += run_analyzers("weekly", m, now)
+            weekly_line(m, res["queued"], sum(1 for v in states().values() if isinstance(v, dict) and v.get("status") == "drafted"), cfg)
+        st = states()
+        pending = []
+        for p in queue_all():
+            s = st.get(p["id"], {}) if isinstance(st.get(p["id"]), dict) else {}
+            if not s.get("status"):
+                if not route(p):
+                    pending.append(p)
+            elif p["kind"] in ("code", "adopt") and s.get("status") in ("quarantined", "failed") and \
+                    s.get("attempts", 0) < 2 and s.get("last_day") != day:
+                pending.append(p)
+        if pending:
+            r = build(pending[0], now, cfg)
+            if r.get("status") == "gated":
+                res["gate"] = r["reason"]
+            else:
+                res["built"].append(r)
+    finally:
+        lock_release()
+    return res
+
+
+# ---- undo and CLI ----
+
+def cmd_undo(uid):
+    rows = [r for r in read_lines(idir("CHANGELOG.jsonl")) if r.get("id") == uid]
+    if not rows:
+        print("no such change: %s" % uid)
+        return 3
+    if any(r.get("op") == "undo" for r in rows):
+        print("already undone: %s" % uid)
+        return 0
+    r = [x for x in rows if x.get("op") != "undo"][-1]
+    op = r.get("op")
+    env = os.environ
+    if op == "pattern":
+        o = subprocess.run([sys.executable, "-I", os.path.join(HERE, "tf-watch-flake"), "patterns", "rollback", str(r.get("pattern"))],
+                           capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL)
+        if o.returncode != 0:
+            print("could not roll the pattern back: %s" % o.stdout.strip()[:100])
+            return 1
+    elif op == "pr":
+        if r.get("url") and shutil.which("gh"):
+            subprocess.run(["gh", "pr", "close", r["url"]], capture_output=True, text=True, timeout=60)
+    elif op == "stage":
+        try:
+            os.unlink(idir(r.get("file", "")))
+        except OSError:
+            pass
+    append_line(idir("CHANGELOG.jsonl"), {"ts": time.time(), "id": uid, "op": "undo"})
+    print("undone: %s" % uid)
+    return 0
+
+
+def cmd_status():
+    cfg = load_cfg()
+    now = time.time()
+    sp = spend_read(day_of(now))
+    st = states()
+    counts = {}
+    for v in st.values():
+        counts[v.get("status", "?")] = counts.get(v.get("status", "?"), 0) + 1
+    print("improve: %s (config %s)%s" % ("on" if is_enabled(cfg) else "off", cfg["enabled"], "" if cfg["repo"] else ", no repo: patch files only"))
+    print("spend today: %s of %d tokens, builds %s of %d" % ("unknown" if sp is None else sp["tokens"], cfg["daily_tokens"],
+                                                           "unknown" if sp is None else sp["builds"], cfg["max_builds_day"]))
+    print("queue: %d proposals; %s" % (len(queue_all()), ", ".join("%s %d" % kv for kv in sorted(counts.items())) or "nothing done yet"))
+    print("open draft PRs: %d" % open_prs(cfg) if cfg["repo"] else "open draft PRs: 0")
+    return 0
+
+
+def cmd_enable():
+    why = _owner("tf-improve enable", "let TierFlow build fixes for itself, on its own branch, as draft PRs")
+    if why:
+        print("%s Nothing changed. Run: tf-improve enable" % why)
+        return 6
+    c = load_cfg()
+    c["enabled"] = "on"
+    save_cfg(c)
+    e = ev()
+    if e:
+        e.append({"event": "tf.improve", "verdict": "enable", "status": "ok"})
+    print("tf-improve is on.")
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 6
+    c, rest = argv[0], argv[1:]
+    if c == "tick" and not rest:
+        r = tick(None, time.time())
+        print("tf-improve: skipped (%s)" % r["skipped"] if r.get("skipped") else
+              "tf-improve: queued %d, built %s%s" % (r["queued"], [b.get("status") for b in r["built"]] or "none",
+                                                     ", waiting: %s" % r["gate"] if r["gate"] else ""))
+        return 0
+    if c == "status" and not rest:
+        return cmd_status()
+    if c == "metrics" and rest in ([], ["--json"]):
+        m = rollup(day_of(time.time()))
+        if rest:
+            print(json.dumps(m, sort_keys=True))
+        else:
+            print("%s: tasks pass %d fail %d, retries %d, tokens %d, hard stops %s, overrides %s, clashes %d" % (
+                m["day"], m["tasks"]["pass"], m["tasks"]["fail"], m["tasks"]["retries"], m["tokens"],
+                json.dumps(m["hard_stops"]), m["overrides"], m["clashes"]))
+        return 0
+    if c == "proposals" and not rest:
+        st = states()
+        for p in queue_all():
+            print("%s %s %s %s" % (p["id"], p["kind"], (st.get(p["id"]) or {}).get("status", "new"), p["target"]))
+        return 0
+    if c == "log" and (not rest or (len(rest) == 2 and rest[0] == "-n" and rest[1].isdigit())):
+        n = int(rest[1]) if rest else 10
+        for r in read_lines(idir("CHANGELOG.jsonl"))[-n:]:
+            print("%s %s %s" % (time.strftime("%Y-%m-%d %H:%M", time.localtime(r.get("ts", 0))), r.get("id"), r.get("op")))
+        return 0
+    if c == "undo" and len(rest) == 1:
+        return cmd_undo(rest[0])
+    if c == "enable" and not rest:
+        return cmd_enable()
+    if c == "disable" and not rest:
+        cfg = load_cfg()
+        cfg["enabled"] = "off"
+        save_cfg(cfg)
+        print("tf-improve is off.")
+        return 0
+    print(__doc__)
+    return 6
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

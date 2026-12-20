@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+"""tf-lease: job leases, paused-job resume and idempotent side effects. Python 3.9+, stdlib only.
+
+State lives in $TF_STATE/leases/ (leases.json, pauses.json, done.json), changed under one flock. This tool has no timer:
+the daemon calls tick(now) (or `tf-lease tick`). It never writes mission state itself; it asks `tf-mission step <id> todo`.
+
+Usage:
+  tf-lease claim <job-key> [--ttl 900] [--owner O] [--mission ID --step S --project P]
+  tf-lease renew <job-key> [--ttl 900] [--owner O]
+  tf-lease release <job-key> [--owner O]
+  tf-lease pause <job-key> --waiting <L<n> | pending:<id> | decision:<id>> [--mission ID --step S --project P]
+  tf-lease once <key> [--job J] [--probe CMD] -- <cmd...>
+  tf-lease tick [--now N]       re-queue expired leases once, resume answered pauses once
+  tf-lease status
+
+once: first run marks the key started, runs cmd, marks it done. A done key prints "already done" and exits 0.
+A started-not-done key runs --probe CMD when given (rc 0 = the effect happened: mark done, do not run cmd; else run cmd).
+Without a probe it exits 7 and raises one tf-coord lead. It never repeats a side effect blindly.
+Exit: 0 ok, 3 held or busy or not found, 6 usage, 7 started-not-done and unknown.
+Seams: TF_NOW (fake clock), TF_MISSION_BIN, TF_COORD_BIN, TF_COORD_DIR, TF_LEASE_JOB. The decision log path is tf-decisions.log_path() (one path for every tool).
+"""
+import argparse
+import contextlib
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+
+def decision_log(repo=None):
+    """The one decision-log path (tf-decisions.log_path). None when tf-decisions cannot be loaded."""
+    try:
+        ld = importlib.machinery.SourceFileLoader("tf_decisions_lease", os.path.join(HERE, "tf-decisions"))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld))
+        ld.exec_module(mod)
+        return mod.log_path(repo)
+    except Exception:  # noqa: BLE001
+        return None
+TTL = 900
+LEAD_RE = re.compile(r"^L[0-9]+$")
+
+
+def state():
+    return os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow")
+
+
+def sdir():
+    d = os.path.join(state(), "leases")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def now():
+    v = os.environ.get("TF_NOW")
+    try:
+        return float(v) if v else time.time()
+    except ValueError:
+        return time.time()
+
+
+def rjson(name, default):
+    try:
+        with open(os.path.join(sdir(), name), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def wjson(name, data):
+    p = os.path.join(sdir(), name)
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1, sort_keys=True)
+    os.replace(tmp, p)
+
+
+@contextlib.contextmanager
+def locked():
+    fd = os.open(os.path.join(sdir(), ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)  # closing drops the lock
+
+
+def die(msg, rc=6):
+    print("tf-lease: " + msg, file=sys.stderr)
+    return rc
+
+
+def _bin(env, name):
+    return os.environ.get(env) or os.path.join(HERE, name)
+
+
+def run_tool(path, args, timeout=60):
+    try:
+        r = subprocess.run([path] + args, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout or "") + (r.stderr or "")
+    except (OSError, subprocess.SubprocessError) as e:
+        return 127, str(e)
+
+
+def done_keys(job):
+    out = []
+    for rec in rjson("done.json", {}).get("keys", {}).values():
+        if rec.get("job") == job and rec.get("state") == "done":
+            out.append(rec["key"])
+    return sorted(out)
+
+
+def requeue(rec, note):
+    """Ask tf-mission to put the step back to todo. True when there is nothing to ask or the call worked."""
+    if not rec.get("step"):
+        return True
+    args = ["step", rec["step"], "todo", "--note", note]  # tf-mission addresses a step of the project's active mission
+    if rec.get("project"):
+        args += ["--project", rec["project"]]
+    rc, _ = run_tool(_bin("TF_MISSION_BIN", "tf-mission"), args)
+    return rc == 0
+
+
+def lock_roots():
+    """[LOCK_ROOT] when the real lock is installed (rules in hooks/tf_switch_core.lock_root), else []. Read only."""
+    try:
+        import importlib.machinery
+        import importlib.util
+        p = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hooks", "tf_switch_core.py")
+        ld = importlib.machinery.SourceFileLoader("tf_switch_core_lease", p)
+        sp = importlib.util.spec_from_loader("tf_switch_core_lease", ld)
+        m = importlib.util.module_from_spec(sp)
+        ld.exec_module(m)
+        r = m.lock_root()
+        return [r] if r else []
+    except BaseException:  # noqa: BLE001
+        return []
+
+
+def coord_dir():
+    d = os.environ.get("TF_COORD_DIR")
+    return d if d else os.path.join(os.getcwd(), ".tierflow")
+
+
+def answered(waiting):
+    kind, _, ident = waiting.partition(":")
+    if kind == "lead":
+        db = _read(os.path.join(coord_dir(), "leads.json"), {})
+        return (db.get("leads", {}).get(ident, {}) or {}).get("state") == "answered"
+    if kind == "pending":  # a permit file named after the pending id: the owner approved it
+        pdirs = [os.path.join(state(), "switches", "permits")]
+        for r in lock_roots():  # lock installed: the owner's permits live in the root-owned lock folder
+            pdirs.append(os.path.join(r, "permits"))
+        for pdir in pdirs:
+            try:
+                if any(nm.startswith(ident) for nm in os.listdir(pdir)):
+                    return True
+            except OSError:
+                continue
+        return False
+    if kind == "decision":  # a log line for the id carrying an outcome
+        p = decision_log()
+        if not p:
+            return False
+        try:
+            with open(p, encoding="utf-8") as f:
+                for ln in f:
+                    try:
+                        r = json.loads(ln)
+                    except ValueError:
+                        continue
+                    if isinstance(r, dict) and r.get("id") == ident and r.get("outcome") is not None:
+                        return True
+        except OSError:
+            pass
+    return False
+
+
+def _read(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def norm_waiting(w):
+    w = (w or "").strip()
+    if LEAD_RE.match(w):
+        return "lead:" + w
+    kind, _, ident = w.partition(":")
+    if kind in ("lead", "pending", "decision") and re.match(r"^[A-Za-z0-9._-]{1,80}$", ident):
+        return w
+    return None
+
+
+def tick(now_ts=None):
+    """Daemon seam. Returns the list of actions taken (strings)."""
+    t = now() if now_ts is None else float(now_ts)
+    acts = []
+    with locked():
+        ls = rjson("leases.json", {"leases": {}})
+        for key, rec in sorted(ls["leases"].items()):
+            if rec["expires"] > t:
+                continue
+            note = "lease expired; done: " + (",".join(done_keys(key)) or "none")
+            if requeue(rec, note):
+                del ls["leases"][key]  # gone: it cannot be re-queued twice
+                acts.append("requeued " + key)
+            else:
+                acts.append("requeue failed " + key + " (will retry)")
+        wjson("leases.json", ls)
+        ps = rjson("pauses.json", {"pauses": {}})
+        for key, rec in sorted(ps["pauses"].items()):
+            if rec.get("resumed") or not answered(rec["waiting"]):
+                continue
+            note = "resumed after answer; done: " + (",".join(done_keys(key)) or "none")
+            if requeue(rec, note):
+                rec["resumed"] = t
+                acts.append("resumed " + key)
+            else:
+                acts.append("resume failed " + key + " (will retry)")
+        wjson("pauses.json", ps)
+    return acts
+
+
+def cmd_claim(a, renew=False):
+    with locked():
+        ls = rjson("leases.json", {"leases": {}})
+        rec = ls["leases"].get(a.key)
+        t = now()
+        live = rec is not None and rec["expires"] > t
+        if renew:
+            if not rec or rec["owner"] != a.owner or not live:
+                return die("no live lease held by %s for %s" % (a.owner, a.key), 3)
+            rec["expires"] = t + a.ttl
+        else:
+            if live and rec["owner"] != a.owner:
+                return die("held by %s until %d" % (rec["owner"], rec["expires"]), 3)
+            rec = {"owner": a.owner, "expires": t + a.ttl, "claimed": t, "mission": a.mission, "step": a.step,
+                   "project": a.project} if not live else dict(rec, expires=t + a.ttl)
+        ls["leases"][a.key] = rec
+        wjson("leases.json", ls)
+    print("%s %s until %d" % ("renewed" if renew else "claimed", a.key, rec["expires"]))
+    return 0
+
+
+def cmd_release(a):
+    with locked():
+        ls = rjson("leases.json", {"leases": {}})
+        rec = ls["leases"].get(a.key)
+        if rec and rec["owner"] != a.owner and rec["expires"] > now():
+            return die("held by %s" % rec["owner"], 3)
+        ls["leases"].pop(a.key, None)
+        wjson("leases.json", ls)
+    print("released " + a.key)
+    return 0
+
+
+def cmd_pause(a):
+    w = norm_waiting(a.waiting)
+    if not w:
+        return die("--waiting: a lead id (L12), pending:<id> or decision:<id>")
+    with locked():
+        ps = rjson("pauses.json", {"pauses": {}})
+        ps["pauses"][a.key] = {"waiting": w, "mission": a.mission, "step": a.step, "project": a.project, "at": now(),
+                               "resumed": False}
+        wjson("pauses.json", ps)
+        ls = rjson("leases.json", {"leases": {}})
+        if ls["leases"].pop(a.key, None) is not None:  # a paused job is not silent: drop its lease
+            wjson("leases.json", ls)
+    print("paused %s waiting %s" % (a.key, w))
+    return 0
+
+
+def raise_lead(key, job):
+    ctx = "side effect %s started but not confirmed done\njob %s" % (key, job)
+    run_tool(_bin("TF_COORD_BIN", "tf-coord"),
+             ["lead", "--kind", "side-effect", "--ctx", ctx, "--opt", "check it happened, then mark it done",
+              "--opt", "run it again", "--rec", "1"])
+
+
+def cmd_once(a, cmd):
+    if not cmd:
+        return die("once <key> [--job J] [--probe CMD] -- <cmd...>")
+    slot = a.job + "\0" + a.key
+    with locked():
+        db = rjson("done.json", {"keys": {}})
+        rec = db["keys"].get(slot)
+        if rec and rec["state"] == "done":
+            print("already done " + a.key)
+            return 0
+        if rec and rec["state"] == "started":
+            if not a.probe:
+                raise_lead(a.key, a.job)
+                return die("%s was started and not marked done: unknown if it happened; lead raised" % a.key, 7)
+            p = subprocess.run(a.probe, shell=True, capture_output=True, text=True)
+            if p.returncode == 0:
+                rec.update(state="done", ts=now(), via="probe")
+                wjson("done.json", db)
+                print("already done %s (probe)" % a.key)
+                return 0
+        db["keys"][slot] = {"job": a.job, "key": a.key, "state": "started", "ts": now()}
+        wjson("done.json", db)
+    try:
+        rc = subprocess.run(cmd).returncode
+    except OSError as e:
+        return die("cannot run command: %s" % e, 127)  # never started: key stays started on purpose
+    if rc == 0:
+        with locked():
+            db = rjson("done.json", {"keys": {}})
+            db["keys"][slot] = {"job": a.job, "key": a.key, "state": "done", "ts": now()}
+            wjson("done.json", db)
+        return 0
+    return rc if rc > 0 else 128 - rc  # a failed run stays started: the next try needs a probe
+
+
+def cmd_status():
+    ls = rjson("leases.json", {"leases": {}})["leases"]
+    ps = rjson("pauses.json", {"pauses": {}})["pauses"]
+    print("leases: %d  paused: %d" % (len(ls), sum(1 for p in ps.values() if not p.get("resumed"))))
+    for k, r in sorted(ls.items()):
+        print("lease %s owner=%s expires=%d" % (k, r["owner"], r["expires"]))
+    for k, r in sorted(ps.items()):
+        print("pause %s waiting=%s%s" % (k, r["waiting"], " resumed" if r.get("resumed") else ""))
+    return 0
+
+
+def main(argv):
+    cmd = []
+    if "--" in argv:
+        i = argv.index("--")
+        argv, cmd = argv[:i], argv[i + 1:]
+    ap = argparse.ArgumentParser(prog="tf-lease", add_help=True)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    for n in ("claim", "renew", "release", "pause", "once"):
+        s = sp.add_parser(n)
+        s.add_argument("key")
+        s.add_argument("--owner", default=os.environ.get("TF_LEASE_OWNER") or "pid%d" % os.getppid())
+        s.add_argument("--ttl", type=int, default=TTL)
+        s.add_argument("--mission")
+        s.add_argument("--step")
+        s.add_argument("--project")
+        s.add_argument("--waiting")
+        s.add_argument("--job", default=os.environ.get("TF_LEASE_JOB") or "-")
+        s.add_argument("--probe")
+    s = sp.add_parser("tick")
+    s.add_argument("--now", type=float)
+    sp.add_parser("status")
+    try:
+        a = ap.parse_args(argv)
+    except SystemExit as e:
+        return 0 if e.code == 0 else 6
+    if a.cmd == "tick":
+        for line in tick(a.now):
+            print(line)
+        return 0
+    if a.cmd == "status":
+        return cmd_status()
+    if not re.match(r"^[A-Za-z0-9._:/@-]{1,120}$", a.key or ""):
+        return die("key: 1-120 chars of letters, digits and . _ : / @ -")
+    if a.ttl < 1:
+        return die("--ttl must be positive")
+    if a.cmd == "once":
+        return cmd_once(a, cmd)
+    if a.cmd in ("claim", "renew"):
+        return cmd_claim(a, a.cmd == "renew")
+    if a.cmd == "release":
+        return cmd_release(a)
+    return cmd_pause(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
