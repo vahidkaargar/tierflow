@@ -380,6 +380,58 @@ for flag in ("--python", "--src"):
     check(p.returncode == 3 and flag in p.stderr, "--apply refuses %s: rc %s %s" % (flag, p.returncode, p.stderr[:200]))
 check("install-lock.sh\" >> \"$STAGE/.manifest\"" in open(IL).read(), "install-lock.sh is appended to the manifest listing")
 
+# ================================================================================================ 11. round L
+# Each attack is denied; the control next to it still passes.
+HOMEC = os.path.join(BPT, "home", ".claude"); os.makedirs(HOMEC, exist_ok=True)
+SET = os.path.join(HOMEC, "settings.json"); SETL = os.path.join(HOMEC, "settings.local.json"); CJ = os.path.join(BPT, "home", ".claude.json")
+RSET = os.path.join(REPO, ".claude", "settings.local.json")
+FAKE = os.path.join(BPT, "fake"); os.makedirs(FAKE, exist_ok=True); open(os.path.join(FAKE, "a.txt"), "w").write("x\n")
+KL = mkroot()
+# --- L1. copy-type writes into a protected target (the old guard only saw redirects and the Write tool)
+for c in ("cp /tmp/x %s" % SET, "mv /tmp/x %s" % SETL, "ln -sf /tmp/x %s" % SET, "echo {} | tee %s" % SET, "echo {} | tee -a %s" % CJ,
+          "install -m 644 /tmp/x %s" % SET, "rsync -a /tmp/x %s" % SET, "sed -i 's/a/b/' %s" % SET, "sed -i.bak s/a/b/ %s" % CJ,
+          "perl -pi -e 's/a/b/' %s" % SET, "dd if=/tmp/x of=%s" % SET, "truncate -s 0 %s" % SET, "cp /tmp/x %s" % RSET,
+          "cp /tmp/x %s/sudo" % FAKE, "cd %s && cp /tmp/x settings.json" % HOMEC,
+          "cp settings.json %s/" % HOMEC, "echo a | xargs -I{} cp {} %s" % SET, "find /tmp -name x -exec cp {} %s \\;" % SET,
+          "python3 -c \"open('%s','w').write('{}')\"" % SET, "python3 -c \"import shutil; shutil.copy('/tmp/x', '%s')\"" % CJ,
+          "node -e \"require('fs').writeFileSync('%s','{}')\"" % SET, "ruby -e \"File.write('%s','x')\"" % SET,
+          "bash -c 'cp /tmp/x %s'" % SET):
+    denies(KL, c, "Claude settings file or a file named sudo")
+denies(KL, "cp /tmp/x %s/mytool" % FAKE, env={"PATH": FAKE + ":/usr/bin:/bin"})      # a user-owned folder before /usr/bin on PATH
+for c in ("cat %s" % SET, "grep hooks %s" % SET, "head -5 %s" % SETL, "less %s" % CJ, "jq . %s" % SET, "cat %s | wc -l" % SET,
+          "cp /tmp/x /tmp/y", "cp a.txt b.txt", "sed -i s/a/b/ /tmp/tfbp-plain.txt", "sed -n 1p %s" % SET, "tee /tmp/tfbp-out.txt < /dev/null",
+          "python3 -c \"print(open('%s').read())\"" % SET, "mv /tmp/x /tmp/y", "dd if=/dev/zero of=/tmp/tfbp.img bs=1 count=1",
+          "ln -s /tmp/x /tmp/tfbp-link", "echo sudo", "git status"):
+    passes(KL, c)
+# --- L2. MCP shell tools: every string field goes through the command classifier
+for tool, ti, want in (("mcp__terminal__run_in_terminal", {"command": "git push origin HEAD:main"}, "[merge-main]"),
+                       ("mcp__shell__exec", {"args": {"cmd": "git push origin HEAD:main"}}, "[merge-main]"),
+                       ("mcp__terminal__run_in_terminal", {"command": "tf-lockctl allow-once abc"}, "tf-lockctl"),
+                       ("mcp__terminal__run_in_terminal", {"command": "./deploy.sh"}, "[deploy]"),
+                       ("mcp__terminal__run_in_terminal", {"command": "bash scripts/deploy.sh"}, "[deploy]"),
+                       ("mcp__terminal__run_in_terminal", {"command": "cp /tmp/x %s" % SET}, "settings")):
+    tdenies(KL, tool, ti, want)
+for tool, ti in (("mcp__terminal__run_in_terminal", {"command": "ls -la"}), ("mcp__terminal__run_in_terminal", {"command": "git push origin feat"}),
+                 ("mcp__github__get_file_contents", {"path": "README.md"}), ("mcp__x__list_things", {"q": "hello"})):
+    tpasses(KL, tool, ti)
+tpasses(mkroot(off=("merge-main", "merge-integration")), "mcp__terminal__run_in_terminal", {"command": "git push origin HEAD:main"})
+# --- L3. deploy through a shell, source and dot, the same switch as ./deploy.sh
+for c in ("./deploy.sh", "bash scripts/deploy.sh", "sh deploy.sh", "sh ./deploy.sh", "zsh -x deploy.sh", "source deploy.sh", ". ./deploy.sh", "source scripts/release.sh",
+          "bash -e scripts/deploy-prod.sh"):
+    denies(KL, c, "[deploy]")
+for c in ("bash scripts/build.sh", "sh x.sh", "source env.sh", ". ./setup.sh", "cat deploy.sh", "bash -c 'echo deploy'"):
+    passes(KL, c)
+passes(mkroot(off=("deploy",)), "bash scripts/deploy.sh")
+# --- L4. push to main spelled with heads/, refs/heads/ or a -c refspec: main as a path segment is main
+for c in ("git push origin feat:heads/main", "git push origin feat:refs/heads/main", "git push origin HEAD:heads/main", "git push origin +feat:heads/master",
+          "git -c remote.origin.push=refs/heads/feat:refs/heads/main push", "git -c remote.origin.push=HEAD:main push origin",
+          "git -c remote.origin.push=+feat:heads/main push", "git push origin feat:feat/main", "git push origin feat:refs/remotes/origin/main"):
+    denies(KL, c, "[merge-main]")
+for c in ("git push origin feat", "git push origin feat:heads/feat2", "git push origin feat:refs/heads/feat2", "git -c core.pager=cat push origin feat",
+          "git -c remote.origin.push=refs/heads/feat:refs/heads/feat push", "git push origin feat:domain", "git status"):
+    passes(KL, c)
+passes(mkroot(off=("merge-main", "merge-integration")), "git push origin feat:heads/main")
+
 for r in ROOTS: shutil.rmtree(r, ignore_errors=True)
 print("bypass checks: %d" % N[0])
 PYEOF

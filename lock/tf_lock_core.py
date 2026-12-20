@@ -1052,6 +1052,7 @@ def analyze_seg(seg, prev, ctx, depth, disk):
         if trail_text(raw) or any(is_trail(rp(expand(a, ctx) or "", ctx)) for a in args if expand(a, ctx)):
             if base not in ("find", "git", "tf-land"):
                 ctx.add("floor", "changes the switch files or the audit trail (%s)" % base)
+    copy_write_guard(base, args, raw, body, ctx)
     if not disk:
         code_guard(base, args, raw, body, ctx)
         trail_delete_guard(base, raw, body, ctx)
@@ -1062,6 +1063,60 @@ def analyze_seg(seg, prev, ctx, depth, disk):
         ctx.last_pipe = " ".join(args)
     elif body:
         ctx.last_pipe = body
+
+
+# Round L: copy-type writes. A redirect or a Write call into a protected target is denied elsewhere; here the same targets are guarded
+# against cp, mv, ln, tee, install, rsync, dd of=, truncate, sed -i, perl -i and interpreter one-liners. Plain readers still pass.
+PROT_RAW = _L(r"\.claude/settings[^\s'\"/]*|\.claude\.json|/sudo(?![\w.-])")
+SETTINGS_ARG = _L(r"^settings[^/]*\.json$")
+COPY_WRITERS = ("cp", "mv", "ln", "tee", "install", "ginstall", "rsync", "dd", "truncate", "touch", "patch", "ed", "ex",
+                "gcp", "gmv", "gln", "gtee", "gdd", "gtruncate", "ditto", "gsed", "gawk")
+DEST_FIRST = ("cp", "mv", "ln", "install", "ginstall", "rsync", "gcp", "gmv", "gln", "ditto")
+INPLACE_FLAG = _L(r"^-[A-Za-z]*i|^--in-place")
+FALLBACK_WRAPPERS = ("xargs", "gxargs", "find", "gfind", "busybox", "parallel", "watch")
+FALLBACK_VERB = _L(r"\b(?:cp|mv|ln|tee|install|rsync|dd|truncate|sed|perl|python[0-9.]*|node|ruby|awk)\b")
+
+
+def _names_protected(a, ctx, dest_plant):
+    """True when word `a` (or the value of a `key=value` word such as dd of=) names a protected target."""
+    for v in {a, a.split("=", 1)[-1]}:
+        if PROT_RAW.search(v):
+            return True
+        e = expand(v, ctx)
+        if e is None:
+            continue
+        p = rp(e, ctx)
+        if is_settings_file(p) or os.path.basename(p) == "sudo":
+            return True
+        if dest_plant and is_sudo_plant(p):
+            return True
+    return False
+
+
+def copy_write_guard(base, args, raw, body, ctx):
+    if base in READERS or base in ("git", "tf-land"):
+        return
+    inplace = base in ("sed", "gsed", "perl", "ruby") and any(INPLACE_FLAG.match(a) for a in args)
+    interp = bool(INTERP.match(base))
+    if not (base in COPY_WRITERS or inplace or interp or base in FALLBACK_WRAPPERS):
+        return
+    text = raw + "\n" + body
+    pos = [a for a in args if not a.startswith("-")]
+    hit = any(_names_protected(a, ctx, a is (pos[-1] if pos and base in DEST_FIRST else None)) for a in args)
+    if not hit and PROT_RAW.search(text):
+        hit = True
+    if not hit and base in DEST_FIRST and len(pos) >= 2:
+        # `cp settings.json ~/.claude/`: the target folder is .claude and a source is named like a settings file
+        e = expand(pos[-1], ctx)
+        if e is not None and os.path.basename(rp(e, ctx).rstrip("/")) == ".claude" and any(SETTINGS_ARG.match(os.path.basename(x)) for x in pos[:-1]):
+            hit = True
+    if not hit:
+        return
+    if interp and not WRITE_TOK.search(text) and (base in ("awk", "gawk") or any(a in ("-c", "-e", "-E", "-r", "--eval", "-p", "--print", "-pe", "-ne") for a in args)):
+        return   # an inline read such as print(open(...).read())
+    if base in FALLBACK_WRAPPERS and not FALLBACK_VERB.search(text):
+        return
+    ctx.add("floor", "a %s command names a Claude settings file or a file named sudo (copy-type write into a protected target)" % base)
 
 
 def handle_redirects(reds, words, body, ctx, disk, raw):
@@ -1154,6 +1209,7 @@ def dispatch(base, cmd0, args, words, seg, body, pipe_in, pre_env, ctx, depth, d
         return
     if base in ("source", "."):
         if args:
+            _deploy_script(args[0], ctx)
             scan_file(args[0], ctx, depth, "shell")
         return
     if base == "script":
@@ -1257,11 +1313,19 @@ def dispatch(base, cmd0, args, words, seg, body, pipe_in, pre_env, ctx, depth, d
         return do_tools(base, args, body, raw, ctx)
     # a script run by path
     if "/" in cmd0 or cmd0.startswith("."):
-        pth = rp(cmd0, ctx)
-        if re.match(r"^(deploy|release|publish)(\.\w+)?$|^deploy[-_]", os.path.basename(pth)):
-            ctx.add("deploy", "runs a deploy script (%s)" % os.path.basename(pth), repo=_repo_root(ctx), ref="script:" + pth,
-                    sha=_script_sha(ctx, pth))
+        _deploy_script(cmd0, ctx)
         scan_file(cmd0, ctx, depth, "auto")
+
+
+def _deploy_script(path, ctx):
+    """`./deploy.sh`, `bash scripts/deploy.sh`, `sh x.sh`, `source deploy.sh` and `. deploy.sh` all hit the deploy switch the same way."""
+    e = expand(path, ctx)
+    if e is None:
+        return
+    pth = rp(e, ctx)
+    if re.match(r"^(deploy|release|publish)(\.\w+)?$|^deploy[-_]", os.path.basename(pth)):
+        ctx.add("deploy", "runs a deploy script (%s)" % os.path.basename(pth), repo=_repo_root(ctx), ref="script:" + pth,
+                sha=_script_sha(ctx, pth))
 
 
 def do_shell(args, body, pipe_in, seg, ctx, depth, disk):
@@ -1286,6 +1350,7 @@ def do_shell(args, body, pipe_in, seg, ctx, depth, disk):
         analyze_text(text, ctx, depth + 1, disk)
         return
     if i < len(args):
+        _deploy_script(args[i], ctx)
         scan_file(args[i], ctx, depth, "shell")
         return
     stdin = body or pipe_in
@@ -1687,6 +1752,8 @@ def do_git(args, pre_env, ctx):
         _git_unknown(ctx, "`git %s` pushes objects and refs" % sub)
         return
     repo = find_repo(cwd, gitdir, work)
+    if sub == "push" and cfgs:
+        _push_cfg_main(cfgs, repo, ctx)
     if sub in ("push", "merge", "rebase", "cherry-pick", "am", "update-ref", "branch", "checkout", "switch", "pull"):
         pass
     elif sub in ("commit", "add", "status", "log", "diff", "fetch", "show", "stash", "tag", "clone", "init", "config", "remote", "reset",
@@ -1784,8 +1851,8 @@ def _push_norepo(rest, ctx):
     pos = [a for a in rest if not a.startswith("-")]
     for spec in pos[1:]:
         dst = spec.lstrip("+").split(":")[-1]
-        dst = re.sub(r"^refs/heads/", "", dst)
-        if dst in MAIN_NAMES or dst.startswith("release/") or dst in INTEG_NAMES:
+        dst = _strip_heads(dst)
+        if dst in MAIN_NAMES or dst.startswith("release/") or dst in INTEG_NAMES or "main" in dst.split("/") or "master" in dst.split("/"):
             ctx.add("merge-main" if dst in MAIN_NAMES or dst.startswith("release/") else "merge-integration",
                     "push to the protected branch %s" % dst, ref="refs/heads/" + dst, sha="unknown")
 
@@ -1950,6 +2017,8 @@ def _push(rest, repo, ctx, cur, cfgs):
         ref = "refs/heads/" + name
         sha = "delete" if d else (_sha_or_unknown(repo, ctx, src) if src and "\x00" not in src else "unknown")
         cls = protected_class(name, repo, rname or remote, st)
+        if not cls and ("main" in name.split("/") or "master" in name.split("/")):
+            cls = "merge-main"   # main as a path segment (feat/main, remotes/origin/main) counts as main
         base = {"repo": root, "remote_url": url, "ref": ref, "sha": sha, "remote": rname or remote}
         if cls:
             ctx.add(cls, "push %s the protected branch %s" % ("deletes" if d else "to", name), **base)
@@ -1960,7 +2029,19 @@ def _push(rest, repo, ctx, cur, cfgs):
 
 
 def _strip_heads(x):
-    return re.sub(r"^refs/heads/", "", x)
+    return re.sub(r"^(?:refs/)?heads/", "", x)
+
+
+MAIN_SEG = _L(r"(?:^|[/:+\s=,])(?:main|master)(?=$|[/:\s,])")
+
+
+def _push_cfg_main(cfgs, repo, ctx):
+    """`git -c remote.x.push=...main... push`: any -c value with main as a path segment counts as a push to main."""
+    for k, v in cfgs.items():
+        if not k.startswith("alias.") and MAIN_SEG.search(v or ""):
+            ctx.add("merge-main", "`git -c %s=…` sets a push refspec that names main" % k[:40], repo=repo.root if repo else "",
+                    ref="refs/heads/main", sha="unknown")
+            return
 
 
 def _sub_text(s, ctx):
@@ -2080,6 +2161,11 @@ def classify(tool, tool_input, cwd, state=None):
         classify_edit(ti, ctx.cwd, ctx)
     elif tool.startswith("mcp__"):
         classify_mcp(tool, ti, ctx.cwd, ctx)
+        # round L: an MCP shell tool (mcp__terminal__run_in_terminal {"command": ...}) runs real commands: every string field is judged too
+        for s in _strings(ti):
+            if len(s) > 1:
+                analyze_text(s, ctx)
+                text_fail_closed(s, ctx)
     elif tool not in SAFE_TOOLS and tool not in ("Agent", "Task", "Workflow"):
         # Monitor, PowerShell, future tools: every string in the input is run through the command classifier
         for s in _strings(ti):

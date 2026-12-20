@@ -114,6 +114,11 @@ def sub(v):
     return v
 rows = [json.loads(l) for l in open(os.environ["SW_CORPUS"]) if l.strip()]
 nd = npass = 0; t_git = []; t_no = []; r_git = []; r_no = []
+# Timing note (round L): the installed hook runs from a byte-code cache (pyc), so the corpus does too. A shell that sets
+# PYTHONDONTWRITEBYTECODE=1 made every call recompile the 105 KB core (about 20 ms) and read as a slow hook. The cache lives in the temp
+# dir (PYTHONPYCACHEPREFIX) and is warmed by one call; nothing in the repo is written.
+os.environ.pop("PYTHONDONTWRITEBYTECODE", None); os.environ["PYTHONPYCACHEPREFIX"] = os.path.join(os.environ["SW_T"], "pyc")
+run_hook({"session_id": "s-warm", "cwd": R["R"], "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "ls"}})
 before = len(events())
 for r in rows:
     inp = sub(r["input"]); cwd = sub(r["cwd_sub"]) if r.get("cwd_sub") else R[r["cwd"]]
