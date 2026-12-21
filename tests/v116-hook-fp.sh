@@ -64,8 +64,10 @@ def run_hook(root, cmd, env=None, cwd=None, hook=None):
     if not out.strip(): return "pass", ""
     try:
         h = json.loads(out)["hookSpecificOutput"]
-        if h["permissionDecision"] == "deny" and "updatedInput" not in out and '"allow"' not in out:
+        if h.get("permissionDecision") == "deny" and "updatedInput" not in out and '"allow"' not in out:
             return "deny", h.get("permissionDecisionReason", "")
+        if "permissionDecision" not in h and "updatedInput" not in out and '"allow"' not in out and h.get("additionalContext"):
+            return "warn", h["additionalContext"]   # 1.21 SOFT: allow + one warning line
     except Exception:
         pass
     return "bad", out
@@ -73,6 +75,10 @@ def denies(root, cmd, want=None, **kw):
     v, why = run_hook(root, cmd, **kw)
     check(v == "deny", "should DENY %r -> %s [%s]" % (cmd, v, why[:200]))
     if want: check(want in why, "reason for %r lacks %r: %s" % (cmd, want, why[:300]))
+    return why
+def warns(root, cmd, **kw):
+    v, why = run_hook(root, cmd, **kw)
+    check(v == "warn", "should WARN (soft) %r -> %s [%s]" % (cmd, v, why[-300:]))
     return why
 def passes(root, cmd, **kw):
     v, why = run_hook(root, cmd, **kw)
@@ -97,23 +103,26 @@ passes(r, "tf-land --help")
 good = os.path.join(FPT, "good.py")
 open(good, "w").write('import os, subprocess\nenv = os.environ.get("TF_STATE")  # state dir\nsubprocess.run(["ls", "--force"], env=env)\n"""Install from main. Pass --force to allow a git worktree."""\n')
 passes(r, "python3 " + good)
-# must stay denied
-denies(r, PUSH, "[merge-main]")
-denies(r, 'ev' + 'al "git push origin main"')
-denies(r, 'X=main; ev' + 'al "git push origin $X"')
-denies(r, 'ev' + 'al "$X" push origin main')
-denies(r, "$CMD push origin main")
+# must stay flagged: 1.21 makes a push to main and unreadable shell text SOFT (one warning), and a HARD word still denies
+warns(r, PUSH)
+warns(r, 'ev' + 'al "git push origin main"')
+warns(r, 'X=main; ev' + 'al "git push origin $X"')
+warns(r, 'ev' + 'al "$X" push origin main')
+warns(r, "$CMD push origin main")
+denies(r, 'X=ls; ev' + 'al "sudo $X"', "[sudo]")
+denies(r, "$CMD sudo ls")
 # not denied by this hook before or after 1.16 (no hard-stop word in the text; other layers judge them): bare eval of a variable,
 # the base64 form, and install-lock.sh. They are listed so a change in their verdict shows up in review.
-for c_ in ('ev' + 'al "$X"', 'bash -c "$(echo Z2l0IHB1c2g= | base64 -d)"', "sudo install-lock.sh --apply", "lock/install-lock.sh --apply"):
+for c_ in ('ev' + 'al "$X"', 'bash -c "$(echo Z2l0IHB1c2g= | base64 -d)"', "lock/install-lock.sh --apply"):
     check(run_hook(r, c_)[0] == "pass", "verdict of %r changed" % c_)
 # a script on disk that really pushes, or runs a switch tool through a variable, is still unreadable and denied
 bad1 = os.path.join(FPT, "bad1.py")
 open(bad1, "w").write('import subprocess\nsubprocess.run(["git", "push", "origin", "main"])\n')
-denies(r, "python3 " + bad1)
+warns(r, "python3 " + bad1)
 bad2 = os.path.join(FPT, "bad2.py")
 open(bad2, "w").write('import os, sys\nos.system(sys.argv[1] + " tf-switch off merge-main")\n')
-denies(r, "python3 " + bad2)
+denies(r, "python3 " + bad2)    # names a gate-integrity word (tf-switch off): HARD
+denies(r, "sudo install-lock.sh --apply", "[sudo]")
 for r_ in ROOTS: shutil.rmtree(r_, ignore_errors=True)
 print("hook-fp checks: %d" % N[0])
 PYEOF

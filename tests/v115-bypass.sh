@@ -361,7 +361,7 @@ outs = [p.communicate(hpl, timeout=60)[0] for p in procs]
 check(sum(1 for o in outs if not o.strip()) == 1, "8 parallel hooks on one permit: exactly 1 pass, got %d" % sum(1 for o in outs if not o.strip()))
 check(sum(1 for o in outs if '"deny"' in o) == 7, "the other 7 are denied")
 check(open(os.path.join(r3, "used.log")).read().count("used %s " % led.item_key(it3)) == 1, "used.log holds exactly one line for the permit")
-denies(r3, PUSH, "[merge-main]")                                                             # and a later call is denied too
+denies(r3, PUSH, "[deploy]")                                                             # and a later call is denied too
 # --- 5. deploy permit binds the script content
 sd = os.path.join(BPT, "dep"); os.mkdir(sd); dsh = os.path.join(sd, "deploy.sh")
 open(dsh, "w").write("#!/bin/sh\necho ship v1\n"); os.chmod(dsh, 0o755)

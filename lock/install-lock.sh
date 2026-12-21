@@ -217,12 +217,16 @@ else
   trap 'rm -rf "$STAGE"' EXIT
 fi
 chmod 0700 "$STAGE"
-FILES="tf_lock_hook.py tf_lock_core.py tf_lock_ledger.py tf-lockctl stamp.py sudoers.tierflow managed-tierflow.json"
+FILES="tf_lock_hook.py tf_lock_core.py tf_lock_ledger.py tf-lockctl stamp.py sudoers.tierflow managed-tierflow.json hard.json"
+# hard.json (the 1.21 hard list) is the plugin's policy/hard.json; the lock reads its own root-owned copy next to the core
+HARD_SRC="$SRC/hard.json"
+[ -e "$HARD_SRC" ] || [ -L "$HARD_SRC" ] || HARD_SRC="$SRC/../plugins/tierflow/policy/hard.json"
 MISSING=""
 : > "$STAGE/.manifest"
 for f in $FILES; do
-  if [ -f "$SRC/$f" ] && [ ! -L "$SRC/$f" ]; then
-    cp "$SRC/$f" "$STAGE/$f"
+  from="$SRC/$f"; [ "$f" != "hard.json" ] || from="$HARD_SRC"
+  if [ -f "$from" ] && [ ! -L "$from" ]; then
+    cp "$from" "$STAGE/$f"
     h=$(sha "$STAGE/$f")
     printf '  SHA256 %s  %s\n' "$h" "$f"
     printf '%s  %s\n' "$h" "$f" >> "$STAGE/.manifest"
@@ -274,7 +278,7 @@ run install -d -o root -g "$GROUP" -m 0755 "$D_LIBEXEC" "$D_LOCKPARENT" "$D_LOCK
 run install -d -o root -g "$GROUP" -m 0700 "$D_LOCKROOT/secret"
 
 step "install the code (root-owned)"
-run install -o root -g "$GROUP" -m 0644 "$STAGE/tf_lock_hook.py" "$STAGE/tf_lock_core.py" "$STAGE/tf_lock_ledger.py" "$D_LIBEXEC/"
+run install -o root -g "$GROUP" -m 0644 "$STAGE/tf_lock_hook.py" "$STAGE/tf_lock_core.py" "$STAGE/tf_lock_ledger.py" "$STAGE/hard.json" "$D_LIBEXEC/"
 run install -o root -g "$GROUP" -m 0755 "$STAGE/tf-lockctl" "$D_LIBEXEC/"
 
 step "stamp INSTALLED=True, LOCK_ROOT and PY into the installed copies"
