@@ -1,6 +1,6 @@
 # Human steps
 
-Read this only when a human-only step comes up: secret entry, `sudo` or the human's own credentials, a GUI action you cannot drive, or an approval boundary. Every other step is yours: run it, never hand it over.
+Read this only when a human-only step comes up: secret entry, `sudo` or the human's own credentials, deleting real files, a prod deploy, or a GUI action you cannot drive. Every other step is yours: run it, never hand it over. Budget, stop, resume, merge and force-push are not human steps: decide them yourself (`tf-coord pause|resume`). Questions are never asked mid-work: batch them in one list at the end.
 
 ## Rules
 1. Plan all human steps privately. Show only the current step. Never print future commands.

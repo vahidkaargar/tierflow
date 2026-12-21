@@ -24,6 +24,10 @@ Usage:
                                       RECLAIM to local), blocked receipts (a lead), free cloud slots (--apply dispatches),
                                       LOCAL-HEAVY LAUNCH|WAIT, TRAIN / TRAIN-DUE (merge train; tick never merges or
                                       deploys), LOST watched jobs (once each). Reads no transcript or log.
+  tf-coord pause --reason "<why>" [--session ID]    stop work (the stop file for all, or one session); logs a tf.decision record. No human gate.
+  tf-coord resume --reason "<why>" [--session ID]   clear a stop the guard, the budget watch or a coordinator set. An OWNER stop
+                                      (tf-stop at a terminal) is left alone. Both run tf-jade verify when `tf-jade available`
+                                      passes and log the verdict (advisory: never waits for a human).
   tf-coord tail [-n N]                cap a worker's report or output from stdin: last N lines, each short
 
 Data lives in <repo>/.tierflow/ (a whitelist .gitignore inside keeps it out of git; only the contract files
@@ -628,6 +632,79 @@ def cmd_digest(d, r):
     return 0
 
 
+RESUMABLE_BY = ("guard", "ladder", "budget", "coord", "agent")
+
+
+def _jade(action, reason, evidence):
+    """-> short verdict text. Never blocks on a human: unavailable or any failure is logged as such."""
+    rc, out = run_tool("tf-jade", "available", timeout=30)
+    if rc != 0:
+        return "jade=unavailable"
+    import tempfile
+    fd, p = tempfile.mkstemp(prefix="tf-coord-ev-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(evidence[:8000] or "no evidence")
+        rc, out = run_tool("tf-jade", "verify", "--claim", ("coordinator %s: %s" % (action, reason))[:380], "--evidence-file", p,
+                           "--risk", "low", timeout=130)
+    finally:
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+    return "jade=rc%d %s" % (rc, short(out.splitlines()[0] if out else "", 80))
+
+
+def cmd_pause_resume(d, action, reason, session):
+    ev = _load("tf_events_coord", "tf-events")
+    reason = (reason or "").strip()
+    if not reason:
+        die("--reason is required")
+    sdir = os.path.join(ev.state_dir(), "stop")
+    name = ev.safe_id(session) if session else "ALL"
+    try:
+        have = sorted(x for x in os.listdir(sdir) if not x.startswith("."))
+    except OSError:
+        have = []
+    evid = ["action=%s" % action, "reason=%s" % ev.mask_secrets(reason)[:300], "stops_now=%s" % ",".join(have)]
+    note = ""
+    if action == "pause":
+        if name in have:
+            note = "already stopped"
+        else:
+            os.makedirs(sdir, mode=0o700, exist_ok=True)
+            p = os.path.join(sdir, name)
+            tmp = p + ".%d.tmp" % os.getpid()
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"ts": round(time.time(), 3), "reason": ev.mask_secrets(reason)[:200], "by": "coord"}, f)
+            os.replace(tmp, p)
+            note = "paused " + ("everything" if name == "ALL" else "one session")
+    else:
+        todo, kept = [], []
+        for nm in have:
+            if session and nm != name:
+                continue
+            by = (rjson(os.path.join(sdir, nm), {}) or {}).get("by", "")
+            (todo if by in RESUMABLE_BY else kept).append(nm)
+            evid.append("stop %s by=%s" % (nm, by or "?"))
+        for nm in todo:
+            try:
+                os.unlink(os.path.join(sdir, nm))
+            except OSError:
+                pass
+        note = "resumed %d stop%s" % (len(todo), "" if len(todo) == 1 else "s")
+        if kept:
+            note += "; left %d owner stop%s (the owner resumes: tf-stop --resume)" % (len(kept), "" if len(kept) == 1 else "s")
+        if not have:
+            note = "nothing is stopped"
+    verdict = _jade(action, reason, "\n".join(evid))
+    ev.append({"event": "tf.decision", "class": "coord", "rule": "coord-" + action, "verdict": action, "status": short(reason + " | " + verdict, 200),
+               "session_id": session or ""})
+    cmd_did(d, "pause" if action == "pause" else "resume", "%s: %s (%s)" % (note, reason, verdict))
+    print("%s. %s" % (note, verdict))
+    return 0
+
+
 def cmd_tail(r, n):
     n = max(1, min(n or r["tail"], 200))
     data = sys.stdin.read().splitlines()
@@ -673,6 +750,10 @@ def main(argv):
     s.add_argument("value", choices=("pass", "fail", "show"))
     s = sp.add_parser("tick")
     s.add_argument("--apply", action="store_true")
+    for nm_ in ("pause", "resume"):
+        s = sp.add_parser(nm_)
+        s.add_argument("--reason", required=True)
+        s.add_argument("--session", default="")
     s = sp.add_parser("tail")
     s.add_argument("-n", type=int, default=0)
     a = ap.parse_args(argv)
@@ -720,6 +801,8 @@ def main(argv):
         return cmd_digest(d, r)
     if a.cmd == "gate":
         return cmd_gate(d, a.id, a.value)
+    if a.cmd in ("pause", "resume"):
+        return cmd_pause_resume(d, a.cmd, a.reason, a.session)
     if a.cmd == "tick":
         return cmd_tick(d, r, a.apply)
     return cmd_tail(r, a.n)

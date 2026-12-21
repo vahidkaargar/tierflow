@@ -73,6 +73,7 @@ SW = ("merge-main", "merge-integration", "deploy", "delete", "force-push", "wipe
 # Items that are never a state switch (no on/off) but can get an owner allow-once permit. `tf-switch allow-once` must accept
 # `it["switch"] in SW + PERMIT_ONLY` (bin/tf-switch cmd_allow checks only SW today: open item, see the 1.11 spec).
 PERMIT_ONLY = ("plugin-code",)
+HARD_PERMIT = ("hard",)   # one exact HARD-class call (the id the deny prints); `tf-switch allow-once` accepts it
 TOP_KEYS = {"v", "seq", "switches", "protected", "spend_cap", "by", "ts", "chain"}
 MAIN_NAMES = ("main", "master")
 INTEG_NAMES = ("v2", "integration")
@@ -2334,6 +2335,18 @@ def _lazy_state():
 
 
 # --------------------------------------------------------------------------------------------- hook main
+def hard_item(denied, pol, cmd_hash, tool):
+    """One permit item for the whole denied call: its hard classes + the hash of the exact tool input. None for spend (no permit)."""
+    if any(it["switch"] == "spend" for it in denied):
+        return None
+    try:
+        cls = sorted({str(pol.item_class(it) or it["switch"]) for it in denied})
+    except Exception:  # noqa: BLE001
+        return None
+    why = "; ".join(sorted({str(it.get("why", "")) for it in denied}))[:200]
+    return {"switch": "hard", "repo": ",".join(cls), "remote_url": "", "ref": cmd_hash, "sha": cmd_hash, "why": "%s call: %s" % (tool, why)}
+
+
 def reason_for(denied, st):
     lines = []
     for it in denied:
@@ -2479,11 +2492,20 @@ def main():
                 (denied if is_hard else warned).append(it)
         cmd_hash = _hl().sha256(json.dumps(ti, sort_keys=True, default=str).encode()).hexdigest()[:12]
         if denied:
+            hid = hard_item(denied, pol, cmd_hash, tool)
+            if hid is not None and permit_ok(hid, now):   # the owner ran `tf-switch allow-once <id>` for this exact call
+                use_permit(hid)
+                log_event(sid, tool, [dict(hid, why="owner allow-once " + item_key(hid))], st, cmd_hash)
+                os._exit(0)
             for it in denied:
                 if it["switch"] in SW and it["switch"] not in ("spend",) and not unpinned(it):
                     write_pending(it, cmd_txt, sid)
+            hint = ""
+            if hid is not None:
+                hint = (" Owner can allow this one exact call once (1 hour, single use) with `tf-switch allow-once %s`; then repeat the same call."
+                        % write_pending(hid, cmd_txt or tool, sid))
             log_event(sid, tool, denied, st, cmd_hash)
-            emit_deny(reason_for(denied, st))
+            emit_deny(reason_for(denied, st) + hint)
             os._exit(0)
         if warned:
             verdict, text = pol.decide(warned)
