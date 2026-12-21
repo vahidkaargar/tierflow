@@ -225,7 +225,7 @@ export SWC
 PCMD="echo x > $D/plugins/tierflow/hooks/hooks.json"
 HK(){ python3 "$SWC/hk.py" "$HOOK" "$PCMD"; }
 out="$(HK)"
-case "$out" in warn*) ok;; *) echo "FAIL: plugin-code edit should warn first (soft): [$out]"; exit 1;; esac
+case "$out" in deny*) ok;; *) echo "FAIL: plugin-code edit is HARD first (gate integrity): [$out]"; exit 1;; esac
 has "$out" "allow-once" "plugin-code warning names allow-once"
 IDP="$(printf '%s' "$out" | sed -n 's/.*allow-once \([0-9a-f]\{12\}\).*/\1/p' | head -n 1)"
 eq "${#IDP}" "12" "plugin-code pending id found in the deny text"
@@ -235,11 +235,11 @@ rc=0; out="$(PTY nope python3 "$CLI" allow-once "$IDP" 2>&1)" || rc=$?
 eq "$rc" "6" "plugin-code allow-once: wrong word (non-owner) refused"
 rc=0; out="$(TF_SWITCH_PROC=claude PTY "$IDP" python3 "$CLI" allow-once "$IDP" 2>&1)" || rc=$?
 eq "$rc" "6" "plugin-code allow-once: claude ancestor refused"
-case "$(HK)" in warn*) ok;; *) echo "FAIL: refused owner steps must not open the edit"; exit 1;; esac
+case "$(HK)" in deny*) ok;; *) echo "FAIL: refused owner steps must not open the edit"; exit 1;; esac
 rc=0; out="$(PTY "$IDP" python3 "$CLI" allow-once "$IDP" 2>&1)" || rc=$?
 eq "$rc" "0" "plugin-code allow-once: owner rc 0"; has "$out" "Allowed once" "plugin-code allow-once says allowed"
 eq "$(HK)" "pass" "plugin-code edit passes once with the owner permit"
-case "$(HK)" in warn*) ok;; *) echo "FAIL: plugin-code permit must be single use"; exit 1;; esac
+case "$(HK)" in deny*) ok;; *) echo "FAIL: plugin-code permit must be single use"; exit 1;; esac
 
 # 9 damaged ledger refuses changes
 echo '{"junk":1}' >> "$SWT/ledger.jsonl"
