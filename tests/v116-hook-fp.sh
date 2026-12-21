@@ -113,7 +113,8 @@ denies(r, 'X=ls; ev' + 'al "sudo $X"', "[sudo]")
 denies(r, "$CMD sudo ls")
 # not denied by this hook before or after 1.16 (no hard-stop word in the text; other layers judge them): bare eval of a variable,
 # the base64 form, and install-lock.sh. They are listed so a change in their verdict shows up in review.
-for c_ in ('ev' + 'al "$X"', 'bash -c "$(echo Z2l0IHB1c2g= | base64 -d)"', "lock/install-lock.sh --apply"):
+denies(r, 'bash -c "$(echo Z2l0IHB1c2g= | base64 -d)"')   # 1.21 R1: decoded text run by a shell is HARD (gate integrity)
+for c_ in ('ev' + 'al "$X"', "lock/install-lock.sh --apply"):
     check(run_hook(r, c_)[0] == "pass", "verdict of %r changed" % c_)
 # a script on disk that really pushes, or runs a switch tool through a variable, is still unreadable and denied
 bad1 = os.path.join(FPT, "bad1.py")

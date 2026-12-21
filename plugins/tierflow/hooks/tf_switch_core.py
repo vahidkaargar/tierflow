@@ -124,6 +124,71 @@ POL_BASES = frozenset(("cat head tail less more bat nl tac strings xxd od hexdum
                        "ip6tables-restore nft nftables pfctl firewall-cmd pwsh powershell pwsh.exe powershell.exe dsadd dsmod dsrm dsmove "
                        "dsquery dsget samba-tool").split())
 _pol = None
+OWNER_BIN = ("tf-switch", "tf-lockctl")
+DECODE = _L(r"\b(?:base64\s+(?:-\w*[dD]\w*|--decode)|openssl\s+(?:enc|base64)\b[^|;\n]*\s-d\b|xxd\s+-\w*r|basenc\s+--decode|uudecode)")
+_DEPLOY_SAFE = _L(r"^deploy[-_.]?(?:check|checks|test|tests|lint|dry|dryrun|plan|status|verify|validate|help|docs?|list|diff|preview|info|notes)(?![A-Za-z0-9])", re.I)
+_DECODE_USE = _L(r"b64decode|base64|unhexlify|fromhex|codecs\.decode|rot13|zlib\.decompress|atob\(|Buffer\.from\([^)]*(?:base64|hex)", re.I)
+_INTERP_READ = _L(r"\b(?:open|read_text|read_bytes|read|readFile\w*|load|loads|getenv|environ)\b|Path\(")
+
+
+def _hard_kw(text):
+    pol = _policy()
+    return pol.hard_keyword(text) if pol is not None else "unknown"
+
+
+def _hard_hits(base, args):
+    pol = _policy()
+    return pol.command_hits(base, args) if pol is not None else []
+
+
+def _state_root(p):
+    """True for the TierFlow state folder itself (the parent of the audit trail folders): `find <it> -delete` would wipe the trail."""
+    try:
+        q = os.path.normpath(p)
+        return any(os.path.dirname(d) == q for d in trail_dirs())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _interp_hard(text, ctx):
+    """Inline interpreter text (python -c, node -e ...): a hard-class command in a spawn string, a secret file it opens, or decoded
+    text that it runs, is a HARD finding. Scripts on disk are not judged here (they have their own, softer path)."""
+    spawn = bool(SPAWN.search(text))
+    cls = _hard_kw(text)
+    if cls and (spawn or (cls == "secrets" and _INTERP_READ.search(text))):
+        ctx.add("floor", "script text runs or reads something in a hard class (%s)" % cls, cls=cls)
+    if spawn and _DECODE_USE.search(text):
+        ctx.add("floor", "script text decodes hidden text and runs it", cls="gate-integrity")
+
+
+def hard_text_checks(base, args, raw, seg, prev, ctx, depth, disk):
+    """Whole-segment HARD checks the word-by-word reader misses: alias of a hard command, decoded text piped into a shell, and owner
+    tools run through an interpreter (`python3 .../tf-switch allow-once`)."""
+    if disk:
+        return
+    if base == "alias":
+        cls = _hard_kw(" ".join(a.replace("=", " ", 1) for a in args))
+        if cls:
+            ctx.add("floor", "defines an alias for a hard-class command (%s)" % cls, cls=cls)
+    is_int = bool(INTERP.match(base))
+    if prev is not None and prev["op"] == "(" and prev["raw"].endswith("<") and DECODE.search(raw):   # <(base64 -d ...) fed to a shell or interpreter
+        pw = prev["raw"].split()
+        pb = os.path.basename(pw[0]) if pw else ""
+        if pb in SHELLS or pb in ("eval", "source", ".") or INTERP.match(pb):
+            ctx.add("floor", "runs decoded text (a hidden command)", cls="gate-integrity")
+    if base in SHELLS or base in ("eval", "source", ".") or is_int:
+        subs = seg.get("subs") or []
+        has_script = any(not a.startswith("-") for a in args) or any(re.fullmatch(r"-[a-zA-Z]*[ceEr][a-zA-Z]*", a) for a in args)
+        piped = prev is not None and prev["op"] == "|" and bool(DECODE.search(prev["raw"])) and not has_script and base not in ("eval", "source", ".")
+        if piped or any(DECODE.search(s) for s in subs):
+            ctx.add("floor", "runs decoded text (a hidden command)", cls="gate-integrity")
+    if base in SHELLS or is_int:
+        first = next((a for a in args if not a.startswith("-")), None)
+        nm = os.path.basename(first) if first else ""
+        if nm in OWNER_BIN and depth < MAX_DEPTH:
+            analyze_words([nm] + args[args.index(first) + 1:], ctx, depth + 1, disk)
+
+
 _RAW = ""
 
 
@@ -530,33 +595,21 @@ def permit_ok(it, now=None):
         return False
 
 
-def use_permit(it):
-    """plugin-code permits are single use: the hook marks one used when it lets the call through."""
-    if lock_installed():
-        mark_permit_used(it)
-        return
-    try:
-        p = os.path.join(sw_dir(), "permits", item_key(it) + ".json")
-        with open(p, "r", encoding="utf-8") as f:
-            d = json.load(f)
-        d["used"] = True
-        tmp = p + ".%d.tmp" % os.getpid()
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(d, f)
-        os.replace(tmp, p)
-    except Exception:  # noqa: BLE001
-        pass
-
-
 def mark_permit_used(it):
-    """Spend a permit. Lock installed: append `used <permit-id> <sha>` to used.log (the root permit file is not ours to edit).
-    Not installed: set used=true in the user permit file. True when recorded."""
+    """Spend a permit. True only for the ONE caller that wins the claim. Lock installed: append `used <permit-id> <sha>` to used.log (the
+    root permit file is not ours to edit). Not installed: claim the user permit file with an atomic rename (of two parallel hooks exactly
+    one gets the file, the other gets ENOENT and fails closed), then write it back with used=true."""
     key = item_key(it)
     if lock_installed():
         return lock_log_append("used.log", "used %s %s" % (key, it.get("sha", "") or "-"))
+    p = os.path.join(sw_dir(), "permits", key + ".json")
+    claim = "%s.claim.%d" % (p, os.getpid())
     try:
-        p = os.path.join(sw_dir(), "permits", key + ".json")
-        with open(p, "r", encoding="utf-8") as f:
+        os.rename(p, claim)
+    except Exception:  # noqa: BLE001  fail closed: no file, or somebody else won the claim
+        return False
+    try:
+        with open(claim, "r", encoding="utf-8") as f:
             d = json.load(f)
         d["used"] = True
         d["used_ts"] = time.time()
@@ -564,7 +617,19 @@ def mark_permit_used(it):
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(d, f)
         os.replace(tmp, p)
-        return True
+    except Exception:  # noqa: BLE001  the claim is ours; the permit file stays gone, so nobody else can spend it
+        pass
+    try:
+        os.unlink(claim)
+    except OSError:
+        pass
+    return True
+
+
+def use_permit(it):
+    """Owner permits are single use: True only when this call won the atomic claim."""
+    try:
+        return bool(mark_permit_used(it))
     except Exception:  # noqa: BLE001
         return False
 
@@ -922,6 +987,8 @@ class Ctx:
         self.subtexts = {}
         self.last_pipe = None
         self.repos = {}
+        self.in_reds = []
+        self.depth_hit = False
 
     def add(self, switch, why, repo="", remote_url="", ref="", sha="", **extra):
         it = {"switch": switch, "repo": repo or "", "remote_url": remote_url or "", "ref": ref or "", "sha": sha or "", "why": why}
@@ -982,7 +1049,7 @@ def in_repo(path):
 
 def trail_dirs():
     s = os.path.realpath(state_dir())
-    return [os.path.join(s, x) for x in ("switches", "events", "help", "arbiter", "owner")] + [os.path.join(state_dir(), x) for x in ("switches", "events", "help", "arbiter", "owner")]
+    return [os.path.join(s, x) for x in ("switches", "events", "help", "arbiter", "owner", "stop")] + [os.path.join(state_dir(), x) for x in ("switches", "events", "help", "arbiter", "owner", "stop")]
 
 
 def _owner_path(path):
@@ -1007,23 +1074,23 @@ def is_trail(path):
 
 
 def trail_text(s):
-    return bool(re.search(r"(?:\$\{?TF_STATE\}?|\.claude/tierflow)/(?:switches|events|help|arbiter|owner)(?![A-Za-z0-9_-])|\.tierflow/decisions", s)) \
+    return bool(re.search(r"(?:\$\{?TF_STATE\}?|\.claude/tierflow)/(?:switches|events|help|arbiter|owner|stop)(?![A-Za-z0-9_-])|\.tierflow/decisions", s)) \
         or bool(OWNER_PATH.search(s)) or any(d in s for d in trail_dirs())
 
 
 # ---- the plugin's own code is part of the floor (hooks, gate, owner tools, manifests): editing it needs an owner allow-once
 CODE_TOOLS = ("tf-switch", "tf-land", "tf-stop", "tf-takeover", "tf-fable", "tf-improve", "tf-units", "tf-undo", "tf-lease")
 CODE_MANIFESTS = ("plugin.json", "marketplace.json")
-_CODE_REL = _L(r"^(?:hooks(?:/.*)?|bin/tf_gate\.py|bin/(?:%s)|\.claude-plugin(?:/.*)?|(?:.*/)?(?:%s))$"
+_CODE_REL = _L(r"^(?:hooks(?:/.*)?|policy(?:/.*)?|bin/tf_gate\.py|bin/(?:%s)|\.claude-plugin(?:/.*)?|(?:.*/)?(?:%s))$"
                % ("|".join(re.escape(t) for t in CODE_TOOLS), "|".join(re.escape(m) for m in CODE_MANIFESTS)))
 # text that names protected plugin code, also when a path is split into string pieces (checked on a compacted copy too)
-CODE_TEXT = _L(r"tf_switch_core|tf_gate|tf-switch\.py|hooks\.json|plugin\.json|marketplace\.json|tierflow/hooks|tierflow/bin|\.claude-plugin"
+CODE_TEXT = _L(r"tf_switch_core|tf_gate|tf-switch\.py|hooks\.json|plugin\.json|marketplace\.json|tierflow/hooks|tierflow/bin|tierflow/policy|tf_policy|hard\.json|tf_lock_\w+|tf-lockctl|\.local/share/tierflow|libexec/tierflow|\.claude-plugin"
                r"|/hooks/tf-|bin/(?:%s)\b" % "|".join(re.escape(t) for t in CODE_TOOLS), re.I)
 WRITE_TOK = _L(r"open\([^)]*[,=]\s*['\"][rbt]*[wax+]|\.(?:write|write_text|write_bytes|writelines|truncate)\(|"
                r"\bos\.(?:remove|unlink|rename|replace|truncate|chmod|chown|symlink|link|system|popen|exec\w*|spawn\w*|mkdir|makedirs|removedirs)\b"
                r"|\bshutil\b|\b(?:rmtree|unlink|rename|copyfile|copy2|copytree|appendFile\w*|writeFile\w*|FileUtils|subprocess|system|popen|exec)\b"
                r"|\bFile\.(?:write|delete|open|rename)\b|\bIO\.write\b|\b(?:sed|tee|dd|cp|mv|ln|rm|chmod|install)\b|\s-[A-Za-z]*i\b|>", re.I)
-_CACHE_CODE = _L(r"/(?:hooks(?:/[^/]+)?|bin/(?:tf_gate\.py|%s)|\.claude-plugin(?:/.*)?|plugin\.json|marketplace\.json)$" % "|".join(re.escape(t) for t in CODE_TOOLS))
+_CACHE_CODE = _L(r"/(?:hooks(?:/[^/]+)?|policy(?:/[^/]+)?|bin/(?:tf_gate\.py|%s)|\.claude-plugin(?:/.*)?|plugin\.json|marketplace\.json)$" % "|".join(re.escape(t) for t in CODE_TOOLS))
 INTERP = _L(r"^(?:python[0-9.]*|node|nodejs|deno|bun|ruby|perl|php|lua|awk|gawk|osascript|pwsh|tclsh|swift|Rscript)$")
 GIT_MUT = ("checkout", "restore", "reset", "rm", "mv", "apply", "am", "stash", "switch", "clean", "cherry-pick", "merge", "rebase",
            "revert", "update-index", "checkout-index", "read-tree", "pull", "sparse-checkout", "worktree", "commit", "add")
@@ -1064,7 +1131,36 @@ def code_roots():
     return out
 
 
+_gate_cache = []
+
+
+def gate_dirs():
+    """Whole folders that are the gate itself: the install kit, the repo lock/ folder and the lock roots. A write inside is a gate-integrity item."""
+    if _gate_cache:
+        return _gate_cache
+    from pathlib import Path
+    cands = [str(Path(__file__).resolve().parent.parent.parent.parent / "lock"), LOCK_LIBEXEC] + list(LOCK_ROOTS.values())
+    try:
+        lr = lock_root()
+        if lr:
+            cands.append(lr)
+    except Exception:  # noqa: BLE001
+        pass
+    for h in _home_dirs():
+        cands.append(os.path.join(h, ".local", "share", "tierflow"))
+    for r in cands:
+        for x in (os.path.normpath(r), os.path.realpath(r)):
+            if x not in _gate_cache:
+                _gate_cache.append(x)
+    return _gate_cache
+
+
+
+
 def _code_one(p):
+    for g in gate_dirs():
+        if p == g or p.startswith(g + os.sep):
+            return True
     for root in code_roots():
         if p == root:
             return True
@@ -1093,7 +1189,7 @@ def under_code_root(path):
 
 def code_item(ctx, why, ref):
     root = code_roots()[0]
-    ctx.add("plugin-code", why + " (the plugin's own code; the owner can pre-approve it with `tf-switch allow-once`)", repo=root, ref=ref, sha="code")
+    ctx.add("plugin-code", why + " (the plugin's own code; the owner can pre-approve it with `tf-switch allow-once`)", repo=root, ref=ref, sha="code", cls="gate-integrity")
 
 
 def _cands(a, ctx):
@@ -1304,6 +1400,10 @@ def redirects(words, ctx):
             i += 1
             continue
         if re.fullmatch(r"\d*>&\d*-?|\d*<.*", w) or w in ("<", "<<<"):
+            if w == "<" and i + 1 < len(words):
+                ctx.in_reds.append(words[i + 1])
+            elif re.match(r"^\d*<(?![<&(])(.+)$", w):
+                ctx.in_reds.append(re.match(r"^\d*<(?![<&(])(.+)$", w).group(1))
             i += 2 if w in ("<", "<<<") and i + 1 < len(words) else 1
             continue
         out.append(w)
@@ -1314,6 +1414,7 @@ def redirects(words, ctx):
 def analyze_text(text, ctx, depth=0, disk=False):
     if depth > MAX_DEPTH:
         ctx.opaque.append(text)
+        ctx.depth_hit = True
         return
     if len(text) > MAX_TEXT:
         ctx.opaque.append(text[:MAX_TEXT])
@@ -1346,7 +1447,10 @@ def analyze_seg(seg, prev, ctx, depth, disk):
     ctx.last_pipe = None
     floor_msgs = []
     floor = floor_msgs.append
+    ctx.in_reds = []
     words, reds = redirects(words, ctx)
+    ins = ctx.in_reds
+    ctx.in_reds = []
     # leading assignments
     pre_env = {}
     k = 0
@@ -1364,6 +1468,9 @@ def analyze_seg(seg, prev, ctx, depth, disk):
     for msg in floor_msgs:
         ctx.add("floor", msg)
     handle_redirects(reds, words, body, ctx, disk, raw)
+    if ins and not disk:
+        for hcls, hwhy in _hard_hits("cat", [expand(x, ctx) or x for x in ins]):
+            ctx.add(hcls, hwhy)
     if not words:
         return
     cmd0 = expand(words[0], ctx)
@@ -1389,6 +1496,7 @@ def analyze_seg(seg, prev, ctx, depth, disk):
                 ctx.add("floor", "changes the switch files or the audit trail (%s)" % base)
     elif not disk and re.search(r"(?:^|[\s/='\"])(?:switches|permits)/|\bswitches/state\.json", raw):
         ctx.add("floor", "reads the switch or permit files", cls="soft")
+    hard_text_checks(base, args, raw, seg, prev, ctx, depth, disk)
     if not disk:
         code_guard(base, args, raw, body, ctx)
         trail_delete_guard(base, raw, body, ctx)
@@ -1499,6 +1607,10 @@ def dispatch(base, cmd0, args, words, seg, body, pipe_in, pre_env, ctx, depth, d
             return
         ctx.add("floor", "owner command `tf-switch %s`: only the owner may change switches" % sub)
         return
+    if base == "tf-lockctl":
+        if (next((a for a in args if not a.startswith("-")), None) or "show") != "show":
+            ctx.add("floor", "owner command `tf-lockctl`: only the owner may change the lock")
+        return
     if base == "tf-fable" and "leader" in args:
         ctx.add("floor", "owner command `tf-fable leader`")
         return
@@ -1540,6 +1652,8 @@ def dispatch(base, cmd0, args, words, seg, body, pipe_in, pre_env, ctx, depth, d
         return
     if base in ("cp", "mv") and len(args) >= 2:
         pos = [a for a in args if not a.startswith("-")]
+        if base == "mv" and len(pos) >= 2 and expand(pos[-1], ctx) == "/dev/null":
+            do_rm(pos[:-1], ctx)
         if len(pos) >= 2:
             s, d = expand(pos[0], ctx), expand(pos[-1], ctx)
             if s and d and rp(s, ctx) in ctx.written:
@@ -1573,7 +1687,7 @@ def dispatch(base, cmd0, args, words, seg, body, pipe_in, pre_env, ctx, depth, d
     # a script run by path
     if "/" in cmd0 or cmd0.startswith("."):
         pth = rp(cmd0, ctx)
-        if re.match(r"^(deploy|release|publish)(\.\w+)?$|^deploy[-_]", os.path.basename(pth)):
+        if re.match(r"^(deploy|release|publish)(\.\w+)?$|^deploy[-_]", os.path.basename(pth)) and not _DEPLOY_SAFE.search(os.path.basename(pth)):
             ctx.add("deploy", "runs a deploy script (%s)" % os.path.basename(pth), repo=_repo_root(ctx), ref="script:" + pth, sha=_head_sha(ctx))
         scan_file(cmd0, ctx, depth, "auto")
 
@@ -1636,6 +1750,8 @@ def do_interp(base, args, body, pipe_in, seg, ctx, depth, disk):
 def interp_body(text, ctx, depth, raw, disk=False):
     if not text:
         return
+    if not disk:
+        _interp_hard(text, ctx)
     if not SPAWN.search(text):
         if trail_text(text) and re.search(r"\b(open|write|remove|unlink|rename|replace|rmtree|move|writeFile|appendFile)\b", text):
             ctx.add("floor", "a script changes the switch files or the audit trail")
@@ -1717,6 +1833,10 @@ def do_rm(args, ctx):
             if in_temp(pth) or in_repo(pth) or any(c in KNOWN_CACHES for c in pth.split(os.sep)):
                 continue
             ctx.add("delete", "recursive delete outside the repo, temp and known caches", repo=_repo_root(ctx), ref=pth)
+        elif os.path.isabs(os.path.expanduser(a)) or a.startswith(("$HOME", "${HOME}")):
+            if in_temp(pth) or in_repo(pth) or any(c in KNOWN_CACHES for c in pth.split(os.sep)):
+                continue
+            ctx.add("delete", "removes a file by absolute path outside the repo, temp and known caches", repo=_repo_root(ctx), ref=pth)
 
 
 def do_find(args, ctx, depth, disk):
@@ -1729,7 +1849,7 @@ def do_find(args, ctx, depth, disk):
     if "-delete" in args:
         for s in starts:
             pth = rp(s, ctx)
-            if is_trail(pth):
+            if is_trail(pth) or _state_root(pth):
                 ctx.add("floor", "deletes the switch files or the audit trail")
             elif any("log" in a for a in args if not a.startswith("-")) and not log_free(pth):
                 ctx.add("wipe-logs", "deletes log files", repo=_repo_root(ctx), ref=pth)
@@ -1811,10 +1931,10 @@ def do_tools(base, args, body, raw, ctx):
                 or (sub == "compose" and "down" in pos and ("-v" in args or "--volumes" in args)):
             d("delete", "docker volume delete")
     elif base in ("npm", "pnpm", "yarn", "bun"):
-        if sub == "publish" or (sub == "run" and len(pos) > 1 and _DEPLOY_SCRIPT.match(pos[1])):
+        if (sub == "publish" and "--dry-run" not in args) or (sub == "run" and len(pos) > 1 and _DEPLOY_SCRIPT.match(pos[1])):
             d("deploy", "%s publish/deploy" % base)
     elif base in ("cargo", "poetry", "mvn", "gradle"):
-        if sub in ("publish", "deploy"):
+        if sub in ("publish", "deploy") and "--dry-run" not in args:
             d("deploy", "%s %s" % (base, sub))
     elif base == "twine" and sub == "upload":
         d("deploy", "twine upload")
@@ -2310,6 +2430,8 @@ def classify(tool, tool_input, cwd, state=None):
         classify_edit(ti, ctx.cwd, ctx)
     elif tool.startswith("mcp__"):
         classify_mcp(tool, ti, ctx.cwd, ctx)
+    if ctx.depth_hit and tool == "Bash":   # nesting limit hit: the rest is opaque, so the WHOLE text is judged (normalized) for hard words
+        ctx.opaque.append(str(ti.get("command") or ""))
     pol = _policy()
     hit = [t for t in ctx.opaque if KW.search(t) or (pol is not None and pol.hard_keyword(t))] + [t for t in ctx.opaque_disk if KW_DISK.search(t)]
     if hit:
@@ -2492,16 +2614,14 @@ def main():
                 (denied if is_hard else warned).append(it)
             elif st["switches"].get(sw, "on") == "off":
                 continue
-            elif permit_ok(it, now):
-                use_permit(it)   # every owner permit is single use
+            elif permit_ok(it, now) and use_permit(it):   # every owner permit is single use (atomic claim; a lost race is a deny)
                 continue
             else:
                 (denied if is_hard else warned).append(it)
         cmd_hash = _hl().sha256(json.dumps(ti, sort_keys=True, default=str).encode()).hexdigest()[:12]
         if denied:
             hid = hard_item(denied, pol, cmd_hash, tool)
-            if hid is not None and permit_ok(hid, now):   # the owner ran `tf-switch allow-once <id>` for this exact call
-                use_permit(hid)
+            if hid is not None and permit_ok(hid, now) and use_permit(hid):   # the owner ran `tf-switch allow-once <id>` for this exact call
                 log_event(sid, tool, [dict(hid, why="owner allow-once " + item_key(hid))], st, cmd_hash)
                 os._exit(0)
             for it in denied:   # pending files stay (tf-land reads them); only ONE id is printed, and every permit is single use

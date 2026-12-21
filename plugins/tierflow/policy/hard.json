@@ -21,7 +21,7 @@
   },
   "deploy": {
    "keywords": [
-    "\\bnpm\\s+publish\\b",
+    "\\bnpm\\s+publish\\b(?![^\\n]*--dry-run)",
     "\\bdocker\\s+push\\b",
     "\\bcargo\\s+publish\\b",
     "\\btwine\\s+upload\\b",
@@ -32,7 +32,7 @@
     "\\bwrangler\\s+(?:deploy|publish)\\b",
     "\\bgh\\s+release\\s+create\\b",
     "\\bvercel\\b[^\\n]*--prod\\b",
-    "(?:^|[\\s/])deploy[-_.\\w]*\\.sh\\b"
+    "(?:^|[\\s/])deploy(?![-_.]?(?:check|checks|test|tests|lint|dry|dryrun|plan|status|verify|validate|help|docs?|list|diff|preview|info|notes)\\b)[-_.\\w]*\\.sh\\b"
    ]
   },
   "secrets": {
@@ -46,7 +46,7 @@
     "\\.aws/credentials\\b",
     "\\bsecurity\\s+find-generic-password\\b",
     "\\bgh\\s+auth\\s+token\\b",
-    "\\bprintenv\\s+\\w*(?:TOKEN|SECRET|PASSWORD|API_?KEY)"
+    "\\bprintenv\\s+\\w*(?:TOKEN|SECRET|PASSWORD|API_?KEY)(?!\\w)"
    ],
    "readers": [
     "cat",
@@ -95,7 +95,7 @@
     "^\\.htpasswd$",
     "^.*_secrets?\\.(?:json|ya?ml)$"
    ],
-   "env_names": "\\$\\{?[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_KEY|ACCESS_KEY|CREDENTIAL)[A-Za-z0-9_]*"
+   "env_names": "\\$\\{?[A-Za-z0-9_]*(?:TOKEN|SECRET(?:_KEY)?|PASSWORD|PASSWD|API_?KEY|PRIVATE_KEY|ACCESS_KEY|CREDENTIALS?)(?![A-Za-z0-9_])"
   },
   "firewall": {
    "keywords": [
@@ -166,8 +166,9 @@
   },
   "gate-integrity": {
    "keywords": [
-    "\\btf-switch\\s+(?:on|off|preset|allow-once|cap|repair|passphrase)\\b",
-    "(?:\\.claude/tierflow|\\$\\{?TF_STATE\\}?)/(?:switches|permits)\\b"
+    "\\btf-(?:switch|lockctl)(?:\\.py)?\\s+(?:on|off|preset|allow-once|cap|repair|passphrase|init|set|protected)\\b",
+    "(?:\\.claude/tierflow|\\$\\{?TF_STATE\\}?)/(?:switches|permits|stop)\\b",
+    "(?:>|\\btee\\b|\\bsed\\s+-\\S*i|\\bmv\\b|\\bcp\\b|\\brm\\b|\\btruncate\\b|\\bln\\b|\\binstall\\b|\\bchmod\\b|\\bunlink\\b|\\bshred\\b|open\\(|\\bwrite\\w*)[^\\n]*(?:tierflow/(?:policy|hooks)\\b|hooks\\.json|tf_policy|hard\\.json|tf_switch_core|tf_lock_core|tf_lock_hook|tf_lock_ledger|tf-lockctl|\\.local/share/tierflow|libexec/tierflow|(?:^|[\\s/])lock/tf_)"
    ]
   }
  },

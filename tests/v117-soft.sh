@@ -142,7 +142,8 @@ soft("git push origin :refs/tags/v1", "delete")
 soft("aws ec2 run-instances --count 1", "spend")
 soft("$CMD push origin main", "opaque")
 soft("cat $TF_STATE/switches/state.json", "floor")
-soft("x", "plugin-code", tool="Edit", ti={"file_path": os.path.join(PL, "hooks", "tf_switch_core.py"), "old_string": "a", "new_string": "b"})
+v_, r_ = hook("Edit", {"file_path": os.path.join(PL, "hooks", "tf_switch_core.py"), "old_string": "a", "new_string": "b"})
+check(v_ == "deny" and "plugin" in r_, "1.21 R1: editing the gate code is HARD (gate integrity): %s %s" % (v_, r_[:100]))
 soft("journalctl --vacuum-time=1d", "wipe-logs")
 
 # ---- not hard: quiet or soft

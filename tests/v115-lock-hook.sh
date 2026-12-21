@@ -200,9 +200,9 @@ r = mkroot(); put_permit(r, pc)
 edit = {"file_path": PR + "/hooks/tf_switch_core.py", "old_string": "a", "new_string": "b"}
 v, why = call(r, None, cwd=R["T"], tool="Edit", ti=edit); check(v == "pass", "plugin-code permit should pass once: %s" % why)
 ul = open(os.path.join(r, "used.log")).read(); check(ul.startswith("used %s " % core.item_key(pc)) and ul.endswith("\n"), "used line: %r" % ul)
-v, why = call(r, None, cwd=R["T"], tool="Edit", ti=edit); check(v == "warn" and "plugin's own code" in why, "second use is a soft warning: %s" % why)
+v, why = call(r, None, cwd=R["T"], tool="Edit", ti=edit); check(v == "deny" and "plugin's own code" in why, "second use is denied (gate code is HARD): %s" % why)
 r = mkroot(); put_permit(r, pc); os.chmod(os.path.join(r, "used.log"), 0o440)        # append impossible -> the permit is not used up: warning only
-v, why = call(r, None, cwd=R["T"], tool="Edit", ti=edit); check(v == "warn", "failed used-append: soft warning, no silent pass: %s" % v)
+v, why = call(r, None, cwd=R["T"], tool="Edit", ti=edit); check(v == "deny", "failed used-append: denied (gate code is HARD), no silent pass: %s" % v)
 check(open(os.path.join(r, "used.log")).read() == "", "failed used-append left used.log empty")
 # pending item file (test dir only)
 pend = os.path.join(LKT, "pend"); r = mkroot(pending=pend); denies(r, DEPLOY)
