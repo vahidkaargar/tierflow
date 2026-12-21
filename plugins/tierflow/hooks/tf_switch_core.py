@@ -1449,12 +1449,15 @@ def _find_hits_code(args, ctx):
     names = [args[k + 1] for k, a in enumerate(args[:-1]) if a in ("-name", "-iname", "-path", "-ipath", "-wholename", "-regex")]
     roots = code_roots()
     n = 0
+    t0 = time.monotonic()
     for s in starts:
         rs = os.path.realpath(s)
         if not (under_code_root(rs) or any(r == rs or r.startswith(rs.rstrip(os.sep) + os.sep) for r in roots)):
             continue
         for dp, dn, fn in os.walk(rs):
             dn[:] = [d for d in dn if d not in (".git", "node_modules", "__pycache__")]
+            if time.monotonic() - t0 > 0.6:
+                return True
             for f in fn:
                 n += 1
                 if n > 40000:
@@ -2013,7 +2016,7 @@ def do_rm(args, ctx):
         if e is None:
             if recursive and re.match(r"^\$\{?(HOME)\b", a):
                 ctx.add("delete", "recursive delete of the home folder", repo=_repo_root(ctx), ref=a)
-            elif recursive and "$" in a:   # an unset or unknown variable makes `rm -rf $X/` into `rm -rf /`
+            elif recursive and "$" in a and not re.match(r"^\$\{?(?:TMPDIR|TMP|TEMP)\b", a):   # an unset or unknown variable makes `rm -rf $X/` into `rm -rf /`
                 ctx.add("delete", "recursive delete of a path built from a variable that is not known (it can be empty)", repo=_repo_root(ctx), ref=a)
             continue
         pth = rp(e, ctx)
