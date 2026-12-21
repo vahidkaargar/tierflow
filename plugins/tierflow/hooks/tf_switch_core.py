@@ -2369,7 +2369,7 @@ def reason_for(denied, st, single=False):
         else:
             pid = item_key(it)
             if single:
-                lines.append("TierFlow blocked this call: %s. Switch '%s' is ON. Stop and ask the owner. Do not try another route; every route is checked." % (it["why"], sw))
+                lines.append("TierFlow blocked this call: %s. Switch '%s' is ON. Stop and ask the owner; the single allow-once id is given below. Then run the same step as `tf-land -- <command>`. Do not try another route; every route is checked." % (it["why"], sw))
             else:
                 lines.append("TierFlow blocked this call: %s. Switch '%s' is ON. Stop and ask the owner. Recommended answer: approve only if the arbiter verify record for this commit is accepted. "
                              "Owner step: `tf-switch allow-once %s`. Then run the same step as `tf-land -- <command>`. Do not try another route; every route is checked."
