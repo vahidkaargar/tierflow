@@ -239,16 +239,78 @@ def touches_stop(text):
     return False
 
 
+COORD_RESUME = re.compile(r"^\s*tf-coord\s+resume(?:\s+(?:--reason\s+(?:\"[^\"`$\\]*\"|'[^'`$\\]*'|[\w.,-]+)|--session\s+[\w.-]+))+\s*$")
+
+
+def _installed_coord():
+    """True when the bare name `tf-coord` resolves (absolute PATH entries only) to the plugin bin dir or the installed kit bin dir."""
+    try:
+        import shutil
+        path = os.pathsep.join(d for d in os.environ.get("PATH", "").split(os.pathsep) if d and os.path.isabs(d))
+        p = shutil.which("tf-coord", path=path)
+        if not p:
+            return False
+        good = [os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "bin"))]
+        homes = {os.path.expanduser("~")}
+        try:
+            import pwd
+            homes.add(pwd.getpwuid(os.getuid()).pw_dir)
+        except Exception:  # noqa: BLE001
+            pass
+        good += [os.path.realpath(os.path.join(h, ".local", "share", "tierflow", "plugins", "tierflow", "bin")) for h in homes]
+        return os.path.dirname(os.path.realpath(p)) in good
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def coord_resume(tool, ti):
+    """True for exactly one plain `tf-coord resume --reason ...` Bash call (bare command name, no path, no shell chaining) whose name
+    resolves to the installed tf-coord, so a stop cannot trap the coordinator and a planted ./tf-coord is no exemption."""
+    try:
+        return tool == "Bash" and bool(COORD_RESUME.match(str((ti or {}).get("command", "")))) and _installed_coord()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+_STOP_READ = re.compile(r"^\s*(?:cat|ls|head|tail|stat|wc|grep|file|test)\b[^;&|<>`$()]*$")
+
+
 def protects_stop(tool, ti):
     if tool not in WRITE_TOOLS or not isinstance(ti, dict):
         return False
     if tool == "Bash":
-        return touches_stop(ti.get("command") if isinstance(ti.get("command"), str) else "")
+        c = ti.get("command") if isinstance(ti.get("command"), str) else ""
+        return touches_stop(c) and not _STOP_READ.match(c)
     p = ti.get("file_path") or ti.get("notebook_path")
     if not isinstance(p, str):
         return False
     p = os.path.expanduser(p)
     return touches_stop(p) or touches_stop(os.path.realpath(p))
+
+
+def _policy():
+    """policy/tf_policy.py (1.21 soft gates), loaded on demand. None when it cannot load."""
+    try:
+        import importlib.util
+        p = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "policy", "tf_policy.py")
+        sp = importlib.util.spec_from_file_location("tf_policy_hook", os.path.normpath(p))
+        m = importlib.util.module_from_spec(sp)
+        sp.loader.exec_module(m)
+        return m
+    except BaseException:  # noqa: BLE001
+        return None
+
+
+def warn(text, rule, tool, sid, h):
+    """SOFT (1.21): the call goes through with one warning line and one tf.decision record."""
+    try:
+        pol = _policy()
+        if pol is not None:
+            pol.log_decision(state_dir(), rule, tool, sid, "", h)
+    except BaseException:  # noqa: BLE001
+        pass
+    sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text}}))
+    sys.stdout.flush()
 
 
 def deny(text, end_turn):
@@ -315,13 +377,16 @@ def handle(mode, inp, lib, now):
     hb_state, hb_tool, hb_since = "busy", None, None
     tokens_total = prev_hb.get("tokens_total") or 0
     denied = None
+    soft_msg = None
 
     if mode == "pre":
         reason = lib.stopped(sid)
+        if reason and coord_resume(tool, tool_input):   # 1.21: the coordinator may clear a guard/budget stop (tf-coord checks who set it)
+            reason = None
         if reason:
             denied = ("stop", "TierFlow is stopped: %s. Owner resumes with tf-stop --resume." % reason.rstrip("."))
         elif protects_stop(tool, tool_input):
-            denied = ("guard", "The TierFlow stop file belongs to the owner. Use tf-stop --status to read it.")
+            denied = ("guard", "TierFlow blocked this call: it writes, deletes or relabels the stop folder, which is part of the gate. Only the owner (tf-stop) or tf-coord may change it. Use tf-stop --status to read it.")
         else:
             try:
                 helped = ladder_help(sid, now)
@@ -329,6 +394,8 @@ def handle(mode, inp, lib, now):
                 helped = None
             if helped:
                 denied = ("help", "TierFlow help for this job (this call did not run; go on with the advice): " + helped)
+        if denied and denied[0] == "help":   # 1.21: the help hand-off is SOFT; the stop-folder guard is HARD (gate integrity, R1)
+            soft_msg, denied = denied, None
         rec["loop_count"] = int(loop.get("count") or 0) if loop.get("hash") == rec["repeat_hash"] else 0
         if denied:
             rec["verdict"], rec["status"] = "deny", "error"
@@ -393,6 +460,9 @@ def handle(mode, inp, lib, now):
         if agent_id:
             hb["agent_id"] = agent_id
         write_json(os.path.join(state_dir(), "heartbeats", key + ".json"), hb)
+    if soft_msg:
+        warn("TierFlow warning: " + soft_msg[1],
+             "tf-pulse-" + soft_msg[0], tool, sid, rec.get("repeat_hash") or "")
     if denied:
         deny(denied[1], denied[0] == "stop")
 

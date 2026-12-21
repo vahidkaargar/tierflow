@@ -323,7 +323,7 @@ def cmd_allow(h, pid):
             continue
     if it is None:
         return refuse("No pending item %s." % pid)
-    if not isinstance(it, dict) or it.get("switch") not in tuple(h.SW) + tuple(h.PERMIT_ONLY) or h.item_key(it) != pid:
+    if not isinstance(it, dict) or it.get("switch") not in tuple(h.SW) + tuple(h.PERMIT_ONLY) + tuple(getattr(h, "HARD_PERMIT", ())) or h.item_key(it) != pid:
         return refuse("Pending item %s is damaged." % pid)
     if it["switch"] == "spend":
         return refuse("spend has no safe off yet, so it cannot be allowed once.")

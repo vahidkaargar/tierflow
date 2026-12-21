@@ -2,6 +2,11 @@
 
 Usage: tf-switch.py            (PreToolUse hook JSON on stdin; matcher Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*)
 
+1.21 SOFT GATES: only the HARD classes in policy/hard.json (sudo, permanent delete of real data, deploy/publish, secrets, firewall,
+Active Directory, audit-trail wipe, gate integrity) deny. Every other finding is SOFT: the call goes through with one warning line in
+additionalContext and a tf.decision record. A crash, bad input or the 3 s budget denies only when a HARD keyword is in the text.
+Items carry an optional "cls" ("soft" or a hard class id); policy/tf_policy.py decides.
+
 Switches: merge-main, merge-integration, deploy, delete, force-push, wipe-logs, spend. State lives in
 $TF_STATE/switches/ (state.json, ledger.jsonl, permits/, pending/). Missing, damaged or tampered state reads as ALL ON.
 
@@ -68,10 +73,12 @@ SW = ("merge-main", "merge-integration", "deploy", "delete", "force-push", "wipe
 # Items that are never a state switch (no on/off) but can get an owner allow-once permit. `tf-switch allow-once` must accept
 # `it["switch"] in SW + PERMIT_ONLY` (bin/tf-switch cmd_allow checks only SW today: open item, see the 1.11 spec).
 PERMIT_ONLY = ("plugin-code",)
+HARD_PERMIT = ("hard",)   # one exact HARD-class call (the id the deny prints); `tf-switch allow-once` accepts it
 TOP_KEYS = {"v", "seq", "switches", "protected", "spend_cap", "by", "ts", "chain"}
 MAIN_NAMES = ("main", "master")
 INTEG_NAMES = ("v2", "integration")
 MAX_STDIN = 8 * 1024 * 1024
+MAX_STDIN_BIG = 64 * 1024 * 1024
 MAX_SCRIPT = 64 * 1024
 MAX_TEXT = 400 * 1024
 MAX_DEPTH = 6
@@ -95,6 +102,7 @@ OWNER_PATH = _L(r"(?:\$\{?TF_STATE\}?|\.claude/tierflow|/tierflow)/owner(?![A-Za
 OWNER_FILES = (".tf-test-marker", ".tf-real")
 ASSIGN = _L(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
 VAR_RE = _L(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+DEF_RE = _L(r"\$\{([A-Za-z_][A-Za-z0-9_]*):?-([^}$`\\\n\x00]*)\}")
 SPECIAL = _L(r"[;&|()<>`$'\"\\\n]")
 LOG_RE = _L(r"(\.log(\.\d+|\.gz|\.old)?$|/logs?(/|$)|^logs?/|\bjournal\b)")
 KW = _L(
@@ -103,12 +111,110 @@ KW = _L(
     r"|\b(?:kubectl|helm|terraform|tofu|pulumi|wrangler)\b|rm\s+-[a-zA-Z]*[rR]|\bDROP\s+(?:TABLE|DATABASE)\b|\bFLUSHALL\b"
     r"|--force\b|\bnpm\s+publish\b|\bmerge\b[^\n]{0,40}\b(?:main|master)\b|--vacuum|TF_STATE|\bswitches/|tf-switch|tf-land"
     r"|\bdocker\s+push\b|\bcargo\s+publish\b", re.I)
+# A script on disk that merely names TF_STATE or --force (an option it parses, an env var it passes on) is not unreadable text.
+# The strong words stay in KW_DISK, and a script that names the switch files or the audit trail is a floor item elsewhere.
+KW_DISK = _L(KW.pattern.replace(r"|--force\b", "").replace("|TF_STATE", ""), re.I)
 SPAWN = _L(r"\b(?:system|popen|Popen|subprocess|child_process|exec|execSync|spawn|spawnSync|Kernel|Open3|shell_exec|"
                    r"passthru|proc_open|check_output|check_call)\b|`")
 EMBED = _L(r"""(?:^|[\"'(\[\s])((?:git|gh|glab|kubectl|helm|terraform|tofu|rm|docker|npm|make|tf-switch|tf-stop|tf-land|"""
                    r"""wrangler|psql|truncate|journalctl)\s[^\"'\n;)]*)""")
 
 _ev_mod = None
+# commands the policy classifiers look at (keeps the policy module unloaded for every other command: the hook runs on each call)
+POL_BASES = frozenset(("cat head tail less more bat nl tac strings xxd od hexdump base64 cp scp rsync source . grep egrep fgrep rg ag awk sed cut "
+                       "sort jq yq curl openssl ssh-add gpg tar zip 7z 7za echo printf print printenv security gh ufw iptables ip6tables iptables-restore "
+                       "ip6tables-restore nft nftables pfctl firewall-cmd pwsh powershell pwsh.exe powershell.exe dsadd dsmod dsrm dsmove "
+                       "dsquery dsget samba-tool").split())
+_pol = None
+OWNER_BIN = ("tf-switch", "tf-lockctl")
+DECODE = _L(r"\b(?:base64\s+(?:-\w*[dD]\w*|--decode)|openssl\s+(?:enc|base64)\b[^|;\n]*\s-d\b|xxd\s+-\w*r|basenc\s+--decode|uudecode)")
+_DEPLOY_SAFE = _L(r"^deploy[-_.]?(?:check|checks|test|tests|lint|dry|dryrun|plan|status|verify|validate|help|docs?|list|diff|preview|info|notes)(?![A-Za-z0-9])", re.I)
+_DECODE_USE = _L(r"b64decode|base64|unhexlify|fromhex|codecs\.decode|rot13|zlib\.decompress|atob\(|Buffer\.from\([^)]*(?:base64|hex)", re.I)
+_INTERP_READ = _L(r"\b(?:open|read_text|read_bytes|read|readFile\w*|load|loads|getenv|environ)\b|Path\(")
+
+
+def _hard_kw(text):
+    pol = _policy()
+    return pol.hard_keyword(text) if pol is not None else "unknown"
+
+
+def _hard_hits(base, args):
+    pol = _policy()
+    return pol.command_hits(base, args) if pol is not None else []
+
+
+def _state_root(p):
+    """True for the TierFlow state folder itself (the parent of the audit trail folders): `find <it> -delete` would wipe the trail."""
+    try:
+        q = os.path.normpath(p)
+        return any(os.path.dirname(d) == q for d in trail_dirs())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _interp_hard(text, ctx):
+    """Inline interpreter text (python -c, node -e ...): a hard-class command in a spawn string, a secret file it opens, or decoded
+    text that it runs, is a HARD finding. Scripts on disk are not judged here (they have their own, softer path)."""
+    spawn = bool(SPAWN.search(text))
+    cls = _hard_kw(text)
+    if cls and (spawn or (cls == "secrets" and _INTERP_READ.search(text))):
+        ctx.add("floor", "script text runs or reads something in a hard class (%s)" % cls, cls=cls)
+    if spawn and _DECODE_USE.search(text):
+        ctx.add("floor", "script text decodes hidden text and runs it", cls="gate-integrity")
+
+
+def hard_text_checks(base, args, raw, seg, prev, ctx, depth, disk):
+    """Whole-segment HARD checks the word-by-word reader misses: alias of a hard command, decoded text piped into a shell, and owner
+    tools run through an interpreter (`python3 .../tf-switch allow-once`)."""
+    if disk:
+        return
+    if base == "alias":
+        cls = _hard_kw(" ".join(a.replace("=", " ", 1) for a in args))
+        if cls:
+            ctx.add("floor", "defines an alias for a hard-class command (%s)" % cls, cls=cls)
+    is_int = bool(INTERP.match(base))
+    if prev is not None and prev["op"] == "(" and prev["raw"].endswith("<") and DECODE.search(raw):   # <(base64 -d ...) fed to a shell or interpreter
+        pw = prev["raw"].split()
+        pb = os.path.basename(pw[0]) if pw else ""
+        if pb in SHELLS or pb in ("eval", "source", ".") or INTERP.match(pb):
+            ctx.add("floor", "runs decoded text (a hidden command)", cls="gate-integrity")
+    if prev is not None and prev["op"] == "(" and prev["raw"].endswith("<") and base in ("echo", "printf") and depth < MAX_DEPTH:   # source <(echo sudo ls)
+        pw = prev["raw"].split()
+        pb = os.path.basename(pw[0]) if pw else ""
+        if pb in SHELLS or pb in ("eval", "source", ".") or INTERP.match(pb):
+            analyze_text(" ".join(args), ctx, depth + 1, disk)
+    if base in SHELLS or base in ("eval", "source", ".") or is_int:
+        subs = seg.get("subs") or []
+        has_script = any(not a.startswith("-") for a in args) or any(re.fullmatch(r"-[a-zA-Z]*[ceEr][a-zA-Z]*", a) for a in args)
+        piped = prev is not None and prev["op"] == "|" and bool(DECODE.search(prev["raw"])) and not has_script and base not in ("eval", "source", ".")
+        if piped or any(DECODE.search(s) for s in subs):
+            ctx.add("floor", "runs decoded text (a hidden command)", cls="gate-integrity")
+    if base in SHELLS or is_int:
+        first = next((a for a in args if not a.startswith("-")), None)
+        nm = os.path.basename(first) if first else ""
+        if nm in OWNER_BIN and depth < MAX_DEPTH:
+            analyze_words([nm] + args[args.index(first) + 1:], ctx, depth + 1, disk)
+
+
+_RAW = ""
+
+
+def _policy():
+    """policy/tf_policy.py next to hooks/ (loaded once). None when it cannot load: callers then fail closed."""
+    global _pol
+    if _pol is None:
+        try:
+            import importlib.machinery
+            import importlib.util
+            p = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "policy", "tf_policy.py"))
+            ld = importlib.machinery.SourceFileLoader("tf_policy_sw", p)
+            sp = importlib.util.spec_from_loader("tf_policy_sw", ld)
+            m = importlib.util.module_from_spec(sp)
+            ld.exec_module(m)
+            _pol = m
+        except BaseException:  # noqa: BLE001
+            return None
+    return _pol
 
 
 
@@ -496,41 +602,44 @@ def permit_ok(it, now=None):
         return False
 
 
-def use_permit(it):
-    """plugin-code permits are single use: the hook marks one used when it lets the call through."""
-    if lock_installed():
-        mark_permit_used(it)
-        return
-    try:
-        p = os.path.join(sw_dir(), "permits", item_key(it) + ".json")
-        with open(p, "r", encoding="utf-8") as f:
-            d = json.load(f)
-        d["used"] = True
-        tmp = p + ".%d.tmp" % os.getpid()
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(d, f)
-        os.replace(tmp, p)
-    except Exception:  # noqa: BLE001
-        pass
-
-
 def mark_permit_used(it):
-    """Spend a permit. Lock installed: append `used <permit-id> <sha>` to used.log (the root permit file is not ours to edit).
-    Not installed: set used=true in the user permit file. True when recorded."""
+    """Spend a permit. True only for the ONE caller that wins the claim. Lock installed: append `used <permit-id> <sha>` to used.log (the
+    root permit file is not ours to edit). Not installed: claim the user permit file with an atomic rename (of two parallel hooks exactly
+    one gets the file, the other gets ENOENT and fails closed), then write it back with used=true."""
     key = item_key(it)
     if lock_installed():
         return lock_log_append("used.log", "used %s %s" % (key, it.get("sha", "") or "-"))
+    p = os.path.join(sw_dir(), "permits", key + ".json")
+    claim = "%s.claim.%d" % (p, os.getpid())
     try:
-        p = os.path.join(sw_dir(), "permits", key + ".json")
-        with open(p, "r", encoding="utf-8") as f:
+        os.rename(p, claim)
+    except Exception:  # noqa: BLE001  fail closed: no file, or somebody else won the claim
+        return False
+    try:
+        with open(claim, "r", encoding="utf-8") as f:
             d = json.load(f)
+        if d.get("used"):   # spent before: put it back untouched and fail closed
+            os.replace(claim, p)
+            return False
         d["used"] = True
         d["used_ts"] = time.time()
         tmp = p + ".%d.tmp" % os.getpid()
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(d, f)
         os.replace(tmp, p)
-        return True
+    except Exception:  # noqa: BLE001  the claim is ours; the permit file stays gone, so nobody else can spend it
+        pass
+    try:
+        os.unlink(claim)
+    except OSError:
+        pass
+    return True
+
+
+def use_permit(it):
+    """Owner permits are single use: True only when this call won the atomic claim."""
+    try:
+        return bool(mark_permit_used(it))
     except Exception:  # noqa: BLE001
         return False
 
@@ -555,7 +664,7 @@ def write_pending(it, cmd_text="", sid=""):
         os.makedirs(d, mode=0o700, exist_ok=True)
         rec = {"id": item_key(it), "switch": it["switch"], "repo": it.get("repo", ""), "remote_url": it.get("remote_url", ""),
                "ref": it.get("ref", ""), "sha": it.get("sha", ""), "why": it.get("why", ""), "ts": round(time.time(), 3),
-               "sid": ev.safe_id(sid), "cmd": ev.mask_secrets(cmd_text)[:160], "status": "pending",
+               "sid": ev.safe_id(sid), "cmd": ev.mask_secrets(cmd_text[:1000])[:160], "status": "pending",
                "recommend": "approve only if the verify record for this sha is accepted"}
         with open(os.path.join(d, rec["id"] + ".json"), "w", encoding="utf-8") as f:
             json.dump(rec, f)
@@ -881,12 +990,17 @@ class Ctx:
         self.written = {}
         self.items = []
         self.opaque = []
+        self.opaque_disk = []  # text of scripts read from disk: judged with KW_DISK
         self.cwd_unsure = False
         self.branch_override = {}
         self.disk_level = 0
         self.subtexts = {}
         self.last_pipe = None
         self.repos = {}
+        self.in_reds = []
+        self.depth_hit = False
+        self.big = []        # texts over the size limit: scanned in full for hard words, never by the word reader
+        self.dynamic = False  # a command word that cannot be resolved was seen: the whole text is judged for hard words
 
     def add(self, switch, why, repo="", remote_url="", ref="", sha="", **extra):
         it = {"switch": switch, "repo": repo or "", "remote_url": remote_url or "", "ref": ref or "", "sha": sha or "", "why": why}
@@ -904,8 +1018,21 @@ def expand(w, ctx):
         return w
     bad = []
 
+    def dflt(m):   # ${NAME:-default}: the value when it is known and not empty, else the default text
+        nm = m.group(1)
+        if nm in ctx.vars:
+            if ctx.vars[nm] is None:
+                bad.append(1)
+                return ""
+            return ctx.vars[nm] or m.group(2)
+        return (os.environ.get(nm) if nm in SAFE_ENV else None) or m.group(2)
+    if "${" in w:
+        w = DEF_RE.sub(dflt, w)
+
     def r(m):
         name = m.group(1) or m.group(2)
+        if name == "PWD" and name not in ctx.vars:
+            return ctx.cwd
         if name in ctx.vars:
             if ctx.vars[name] is None:
                 bad.append(1)
@@ -920,6 +1047,19 @@ def expand(w, ctx):
     if bad or "$" in out:
         return None
     return out
+
+
+def _assign_val(nm, val, ctx):
+    """Value of NAME=VAL. `NAME=$(mktemp -d)` is a fresh path in the temp folder; the rest goes through expand()."""
+    m = re.fullmatch(r"\x00(\d+)\x00", val or "")
+    if m and int(m.group(1)) < len(ctx.subtexts):
+        try:
+            w = _sx().split(ctx.subtexts[int(m.group(1))].strip())
+        except ValueError:
+            w = []
+        if w and w[0] == "mktemp" and all(a in ("-d", "-q", "-t", "--directory", "--quiet") or re.match(r"^(?:/tmp|/var/tmp|/private/tmp)/[\w.X-]+$", a) for a in w[1:]):
+            return "/tmp/tf-mktemp-" + nm
+    return expand(val, ctx)
 
 
 def rp(path, ctx):
@@ -947,7 +1087,7 @@ def in_repo(path):
 
 def trail_dirs():
     s = os.path.realpath(state_dir())
-    return [os.path.join(s, x) for x in ("switches", "events", "help", "arbiter", "owner")] + [os.path.join(state_dir(), x) for x in ("switches", "events", "help", "arbiter", "owner")]
+    return [os.path.join(s, x) for x in ("switches", "events", "help", "arbiter", "owner", "stop")] + [os.path.join(state_dir(), x) for x in ("switches", "events", "help", "arbiter", "owner", "stop")]
 
 
 def _owner_path(path):
@@ -972,23 +1112,23 @@ def is_trail(path):
 
 
 def trail_text(s):
-    return bool(re.search(r"(?:\$\{?TF_STATE\}?|\.claude/tierflow)/(?:switches|events|help|arbiter|owner)(?![A-Za-z0-9_-])|\.tierflow/decisions", s)) \
+    return bool(re.search(r"(?:\$\{?TF_STATE\}?|\.claude/tierflow)/(?:switches|events|help|arbiter|owner|stop)(?![A-Za-z0-9_-])|\.tierflow/decisions", s)) \
         or bool(OWNER_PATH.search(s)) or any(d in s for d in trail_dirs())
 
 
 # ---- the plugin's own code is part of the floor (hooks, gate, owner tools, manifests): editing it needs an owner allow-once
 CODE_TOOLS = ("tf-switch", "tf-land", "tf-stop", "tf-takeover", "tf-fable", "tf-improve", "tf-units", "tf-undo", "tf-lease")
 CODE_MANIFESTS = ("plugin.json", "marketplace.json")
-_CODE_REL = _L(r"^(?:hooks(?:/.*)?|bin/tf_gate\.py|bin/(?:%s)|\.claude-plugin(?:/.*)?|(?:.*/)?(?:%s))$"
+_CODE_REL = _L(r"^(?:hooks(?:/.*)?|policy(?:/.*)?|bin/tf_gate\.py|bin/(?:%s)|\.claude-plugin(?:/.*)?|(?:.*/)?(?:%s))$"
                % ("|".join(re.escape(t) for t in CODE_TOOLS), "|".join(re.escape(m) for m in CODE_MANIFESTS)))
 # text that names protected plugin code, also when a path is split into string pieces (checked on a compacted copy too)
-CODE_TEXT = _L(r"tf_switch_core|tf_gate|tf-switch\.py|hooks\.json|plugin\.json|marketplace\.json|tierflow/hooks|tierflow/bin|\.claude-plugin"
+CODE_TEXT = _L(r"tf_switch_core|tf_gate|tf-switch\.py|hooks\.json|plugin\.json|marketplace\.json|tierflow/hooks|tierflow/bin|tierflow/policy|tf_policy|hard\.json|tf_lock_\w+|tf-lockctl|\.local/share/tierflow|libexec/tierflow|\.claude-plugin"
                r"|/hooks/tf-|bin/(?:%s)\b" % "|".join(re.escape(t) for t in CODE_TOOLS), re.I)
 WRITE_TOK = _L(r"open\([^)]*[,=]\s*['\"][rbt]*[wax+]|\.(?:write|write_text|write_bytes|writelines|truncate)\(|"
                r"\bos\.(?:remove|unlink|rename|replace|truncate|chmod|chown|symlink|link|system|popen|exec\w*|spawn\w*|mkdir|makedirs|removedirs)\b"
                r"|\bshutil\b|\b(?:rmtree|unlink|rename|copyfile|copy2|copytree|appendFile\w*|writeFile\w*|FileUtils|subprocess|system|popen|exec)\b"
                r"|\bFile\.(?:write|delete|open|rename)\b|\bIO\.write\b|\b(?:sed|tee|dd|cp|mv|ln|rm|chmod|install)\b|\s-[A-Za-z]*i\b|>", re.I)
-_CACHE_CODE = _L(r"/(?:hooks(?:/[^/]+)?|bin/(?:tf_gate\.py|%s)|\.claude-plugin(?:/.*)?|plugin\.json|marketplace\.json)$" % "|".join(re.escape(t) for t in CODE_TOOLS))
+_CACHE_CODE = _L(r"/(?:hooks(?:/[^/]+)?|policy(?:/[^/]+)?|bin/(?:tf_gate\.py|%s)|\.claude-plugin(?:/.*)?|plugin\.json|marketplace\.json)$" % "|".join(re.escape(t) for t in CODE_TOOLS))
 INTERP = _L(r"^(?:python[0-9.]*|node|nodejs|deno|bun|ruby|perl|php|lua|awk|gawk|osascript|pwsh|tclsh|swift|Rscript)$")
 GIT_MUT = ("checkout", "restore", "reset", "rm", "mv", "apply", "am", "stash", "switch", "clean", "cherry-pick", "merge", "rebase",
            "revert", "update-index", "checkout-index", "read-tree", "pull", "sparse-checkout", "worktree", "commit", "add")
@@ -1029,7 +1169,36 @@ def code_roots():
     return out
 
 
+_gate_cache = []
+
+
+def gate_dirs():
+    """Whole folders that are the gate itself: the install kit, the repo lock/ folder and the lock roots. A write inside is a gate-integrity item."""
+    if _gate_cache:
+        return _gate_cache
+    from pathlib import Path
+    cands = [str(Path(__file__).resolve().parent.parent.parent.parent / "lock"), LOCK_LIBEXEC] + list(LOCK_ROOTS.values())
+    try:
+        lr = lock_root()
+        if lr:
+            cands.append(lr)
+    except Exception:  # noqa: BLE001
+        pass
+    for h in _home_dirs():
+        cands.append(os.path.join(h, ".local", "share", "tierflow"))
+    for r in cands:
+        for x in (os.path.normpath(r), os.path.realpath(r)):
+            if x not in _gate_cache:
+                _gate_cache.append(x)
+    return _gate_cache
+
+
+
+
 def _code_one(p):
+    for g in gate_dirs():
+        if p == g or p.startswith(g + os.sep):
+            return True
     for root in code_roots():
         if p == root:
             return True
@@ -1038,6 +1207,23 @@ def _code_one(p):
     for h in _home_dirs():
         for c in (os.path.join(h, ".claude", "plugins"), os.path.realpath(os.path.join(h, ".claude", "plugins"))):
             if p.startswith(c + os.sep) and "tierflow" in p.lower() and _CACHE_CODE.search(p):
+                return True
+    return False
+
+
+SETTINGS_NAME = _L(r"^settings[^/]*\.json$")
+
+
+def is_settings_file(path):
+    """Claude config an agent must never write: settings*.json in a .claude folder, ~/.claude.json, ~/.claude/CLAUDE.md, ~/.claude/hooks/*.
+    A CLAUDE.md inside a project stays editable."""
+    for p in (os.path.normpath(path), os.path.realpath(path)):
+        b = os.path.basename(p)
+        if b == ".claude.json" or (SETTINGS_NAME.match(b) and os.path.basename(os.path.dirname(p)) == ".claude"):
+            return True
+        for h in _home_dirs():
+            ch = os.path.join(h, ".claude")
+            if p == os.path.join(ch, "CLAUDE.md") or p == os.path.join(ch, "hooks") or p.startswith(os.path.join(ch, "hooks") + os.sep):
                 return True
     return False
 
@@ -1058,7 +1244,7 @@ def under_code_root(path):
 
 def code_item(ctx, why, ref):
     root = code_roots()[0]
-    ctx.add("plugin-code", why + " (the plugin's own code: only the owner may allow this, with `tf-switch allow-once`)", repo=root, ref=ref, sha="code")
+    ctx.add("plugin-code", why + " (the plugin's own code; the owner can pre-approve it with `tf-switch allow-once`)", repo=root, ref=ref, sha="code", cls="gate-integrity")
 
 
 def _cands(a, ctx):
@@ -1087,12 +1273,15 @@ def code_guard(base, args, raw, body, ctx):
     for a in args:
         if a.startswith("-") and "=" not in a:
             continue
-        paths += _cands(a, ctx)
+        for c in _cands(a, ctx):
+            paths += _glob_paths(c) if re.search(r"[*?\[]", c) else [c]
     if base == "sed" or base in ("awk", "gawk"):
         if not any(re.match(r"^-[A-Za-z]*i|^--in-place|^-i$", a) or a == "inplace" for a in args):
             return
     if base == "find":
         if not any(a in ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls") for a in args):
+            return
+        if _find_hits_code(args, ctx):
             return
     if base == "git":
         pos, k = [], 0
@@ -1141,6 +1330,43 @@ def code_guard(base, args, raw, body, ctx):
             return
 
 
+CFG_TEXT = _L(r"\.claude(?:\.json\b|/(?:settings[^/\s'\"]*\.json|CLAUDE\.md|hooks\b))", re.I)
+CFG_WRITERS = frozenset(("mv", "ln", "tee", "sed", "dd", "truncate", "touch", "chmod", "chown", "rm", "unlink", "shred", "install", "patch",
+                         "ed", "ex", "vi", "vim", "nvim", "nano", "emacs", "code", "cursor", "sponge", "cp", "rsync", "scp"))
+
+
+def cfg_guard(base, args, raw, body, ctx):
+    """Claude config files (see is_settings_file) are HARD for any write route: interpreter text that writes, cp/mv/tee/sed -i/dd/rm and
+    editors. Reads (cat, jq, grep, a cp whose source it is) stay open."""
+    text = raw + "\n" + body
+    if INTERP.match(base):
+        if (CFG_TEXT.search(text) or CFG_TEXT.search(compact(text))) and WRITE_TOK.search(text):
+            ctx.add("floor", "writes a Claude settings or config file through %s text" % base)
+        return
+    if base not in CFG_WRITERS:
+        return
+    if base == "sed" and not any(re.match(r"^-[A-Za-z]*i|^--in-place", a) for a in args):
+        return
+    paths = []
+    if base in ("cp", "rsync", "scp", "install"):
+        pos = [a for a in args if not a.startswith("-")]
+        tdir = None
+        for k, a in enumerate(args):
+            if a in ("-t", "--target-directory") and k + 1 < len(args):
+                tdir = args[k + 1]
+            elif a.startswith("--target-directory="):
+                tdir = a.split("=", 1)[1]
+        for a in ([tdir] if tdir else pos[-1:] if len(pos) >= 2 else []):
+            paths += _cands(a, ctx)
+    else:
+        for a in args:
+            if a.startswith("-") and "=" not in a:
+                continue
+            paths += _cands(a, ctx)
+    if any(is_settings_file(p) for p in paths):
+        ctx.add("floor", "writes a Claude settings or config file (hooks and permissions live there) with %s" % base)
+
+
 def trail_delete_guard(base, raw, body, ctx):
     """An interpreter one-liner that removes, renames or truncates files and names the trail folders (events, switches, owner,
     decisions) is the sibling of `rm` on the trail: floor. Names built from string pieces are caught on the compacted text."""
@@ -1161,6 +1387,169 @@ def log_free(path):
     return in_temp(path) and find_repo(path) is None
 
 
+DATA_EXT = _L(r"\.(?:db|sqlite3?|sql|mdb|rdb|ldb|dump|bak|parquet|csv|tsv|ibd|frm|myd)$", re.I)
+DEV_OK = ("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/stdin", "/dev/tty", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom")
+LOADER_TEXT = _L(r"(?:^|[\s;&|(`=])(?:LD_PRELOAD|LD_AUDIT|DYLD_[A-Z_]+)=")
+STATE_DESTROY = ("rm", "rmdir", "mv", "unlink", "shred", "trash", "truncate")
+_DESTROY = _L(r"\b(?:rmtree|rmSync|rmdirSync|unlinkSync|renameSync|rimraf|shutil\.move|remove|unlink|rmdir|rename|removedirs|trashItem|rm)\b", re.I)
+SAFE_EXEC = frozenset(READERS) | frozenset(("echo", "printf", "wc", "diff", "file", "stat", "ls", "test", "["))
+
+
+def _exempt(path):
+    """Temp, a work tree or a known cache folder: the path and what it really points to (a temp symlink to a real folder is not temp)."""
+    def one(p):
+        return in_temp(p) or in_repo(p) or any(c in KNOWN_CACHES for c in p.split(os.sep))
+    try:
+        r = os.path.realpath(path)
+    except (OSError, ValueError):
+        r = path
+    return one(path) and (r == path or one(r))
+
+
+def real_data(path):
+    """A file outside the work tree, temp and caches that holds real data: an existing non-empty file, a database/dump name, or a device."""
+    if path in DEV_OK or path.startswith("/dev/fd/"):
+        return False
+    if path.startswith("/dev/"):
+        return True
+    if _exempt(path):
+        return False
+    try:
+        r = os.path.realpath(path)
+        if os.path.isfile(r) and os.path.getsize(r) > 0:
+            return True
+    except (OSError, ValueError):
+        pass
+    return bool(DATA_EXT.search(path))
+
+
+def _state_roots():
+    try:
+        sd = state_dir()
+        return [x for x in dict.fromkeys((os.path.normpath(sd), os.path.realpath(sd))) if x] if sd else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _state_hit(p):
+    """The TierFlow state folder itself, or a folder above it (`rm -rf ~/.claude` wipes the audit trail too)."""
+    for q in dict.fromkeys((os.path.normpath(p), os.path.realpath(p))):
+        for sd in _state_roots():
+            if q == sd or (q != os.sep and sd.startswith(q.rstrip(os.sep) + os.sep)):
+                return True
+    return False
+
+
+def _root_text(text):
+    return any(sd in text for sd in _state_roots()) or bool(re.search(r"\.claude/tierflow(?![\w-])|\bTF_STATE\b", text))
+
+
+def _glob_paths(c):
+    import glob as _g
+    out = []
+    try:
+        for k, h in enumerate(_g.iglob(c)):
+            out.append(h)
+            if k > 400:
+                break
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def state_guard(base, args, ctx):
+    """rm, mv, rmdir ... on the state folder or a folder above it: the whole audit trail goes with it."""
+    if base not in STATE_DESTROY:
+        return
+    for a in args:
+        if a.startswith("-"):
+            continue
+        e = expand(a, ctx)
+        if e is None:
+            if "TF_STATE" in a:
+                ctx.add("floor", "removes or moves the TierFlow state folder (the audit trail)")
+                return
+            continue
+        if _state_hit(rp(e, ctx)):
+            ctx.add("floor", "removes or moves the TierFlow state folder (the audit trail)")
+            return
+
+
+def data_guard(base, args, ctx):
+    """Overwriting or emptying real data outside the work tree and temp: dd of=, truncate, cp /dev/null, rsync --delete."""
+    pos = [a for a in args if not a.startswith("-")]
+
+    def hit(a, why):
+        e = expand(a, ctx)
+        if e is None:
+            return
+        p = rp(e, ctx)
+        if real_data(p):
+            ctx.add("delete", why, repo=_repo_root(ctx), ref=p)
+    if base == "dd":
+        for a in args:
+            if a.startswith("of="):
+                hit(a[3:], "dd overwrites a file or device outside the repo and temp")
+    elif base == "truncate":
+        for a in pos:
+            hit(a, "truncates a data file outside the repo and temp")
+    elif base == "cp" and len(pos) >= 2 and any(expand(s, ctx) == "/dev/null" for s in pos[:-1]):
+        hit(pos[-1], "empties a data file outside the repo and temp (cp /dev/null)")
+    elif base == "rsync" and len(pos) >= 2 and any(a.startswith("--delete") or a == "--remove-source-files" for a in args):
+        e = expand(pos[-1], ctx)
+        if e is None or ":" in e or not _exempt(rp(e, ctx)):
+            ctx.add("delete", "rsync --delete outside the repo and temp", repo=_repo_root(ctx), ref=e or pos[-1])
+
+
+def prod_script(path, ctx):
+    e = expand(path, ctx) or path
+    if PROD_PATH.search(e):
+        ctx.add("deploy", "runs a deploy, release or publish script (%s)" % os.path.basename(e), repo=_repo_root(ctx), ref="script " + e, sha=_head_sha(ctx))
+
+
+PROD_PATH = _L(r"(?:^|/)(?:deploy|release|publish)(?![-_.]?(?:check|checks|test|tests|lint|dry|dryrun|plan|status|verify|validate|help|docs?|list|diff|preview|info|notes|changelog)(?![A-Za-z0-9]))[-\w.]*(?:/|\.sh|\.bash|$)", re.I)
+
+
+def _find_hits_code(args, ctx):
+    """find ... -delete / -exec <writer> over a folder that holds plugin code: walk it (bounded) and match the -name/-path patterns."""
+    import fnmatch
+    starts = []
+    for a in args:
+        if a.startswith("-") or a in ("(", ")", "!"):
+            break
+        starts.append(a)
+    starts = [rp(expand(s, ctx) or ".", ctx) for s in starts] or [ctx.cwd]
+    mut = False
+    for k, a in enumerate(args):
+        if a in ("-delete", "-fprint", "-fprintf", "-fls"):
+            mut = True
+        elif a in ("-exec", "-execdir", "-ok", "-okdir") and k + 1 < len(args) and os.path.basename(args[k + 1]) not in SAFE_EXEC:
+            mut = True
+    if not mut:
+        return False
+    names = [args[k + 1] for k, a in enumerate(args[:-1]) if a in ("-name", "-iname", "-path", "-ipath", "-wholename", "-regex")]
+    roots = code_roots()
+    n = 0
+    t0 = time.monotonic()
+    for s in starts:
+        rs = os.path.realpath(s)
+        if not (under_code_root(rs) or any(r == rs or r.startswith(rs.rstrip(os.sep) + os.sep) for r in roots)):
+            continue
+        for dp, dn, fn in os.walk(rs):
+            dn[:] = [d for d in dn if d not in (".git", "node_modules", "__pycache__")]
+            if time.monotonic() - t0 > 0.6:
+                return True
+            for f in fn:
+                n += 1
+                if n > 40000:
+                    return True
+                full = os.path.join(dp, f)
+                if is_code(full) and (not names or any(fnmatch.fnmatch(f, x) or fnmatch.fnmatch(full, x) for x in names)):
+                    code_item(ctx, "find changes plugin code", "path:" + os.path.realpath(full))
+                    return True
+    return False
+
+
 # --------------------------------------------------------------------------------------------- command analysis
 PREFIX = {
     "sudo": ({"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U", "-D", "-R", "--user", "--group"}, 0),
@@ -1174,6 +1563,51 @@ PREFIX = {
 
 
 KEYWORDS = ("do", "then", "else", "elif", "if", "while", "until", "!", "{", "}", "(", ")")
+
+
+_RUN_VAL = frozenset(("-p", "--package", "--from", "--with", "-w", "--python", "--spec", "--pip-args", "--index", "--index-url", "--extra-index-url",
+                      "--constraint", "-c", "--call", "--with-requirements", "--with-editable", "--env-file", "--suffix"))
+
+
+def _runner_strip(base, rest):
+    """npx / pnpm dlx / yarn dlx / bunx / bun x / corepack / uvx / uv tool run / pipx run: -> the words of the tool they run (version
+    suffix removed), [] when none, None when `base` is no runner."""
+    if base in ("npx", "bunx", "uvx"):
+        pass
+    elif base in ("pnpm", "yarn") and rest[:1] in (["dlx"], ["exec"]):
+        rest = rest[1:]
+    elif base == "npm" and rest[:1] == ["exec"]:
+        rest = rest[1:]
+    elif base == "bun" and rest[:1] == ["x"]:
+        rest = rest[1:]
+    elif base == "pipx" and rest[:1] == ["run"]:
+        rest = rest[1:]
+    elif base == "uv" and rest[:2] == ["tool", "run"]:
+        rest = rest[2:]
+    elif base == "corepack":
+        while rest and rest[0].startswith("-"):
+            rest = rest[1:]
+        return rest
+    else:
+        return None
+    while rest:
+        x = rest[0]
+        if x == "--":
+            rest = rest[1:]
+            break
+        if x in _RUN_VAL and len(rest) > 1:
+            rest = rest[2:]
+        elif x.startswith("-") and len(x) > 1:
+            rest = rest[1:]
+        else:
+            break
+    if not rest:
+        return []
+    c = rest[0]
+    if c.startswith("@") and "/" in c:   # @scope/pkg@1.2
+        c = c.split("/", 1)[1]
+    c = re.split(r"@|==", c, 1)[0] or rest[0]
+    return [c] + rest[1:]
 
 
 def strip_prefix(words, ctx, pre_env, floor):
@@ -1228,6 +1662,12 @@ def strip_prefix(words, ctx, pre_env, floor):
                 words = rest[rest.index("--") + 1:]
                 continue
             return words
+        if base in ("sudo", "doas") and not ctx.disk_level:
+            ctx.add("sudo", "runs a command with %s" % base)
+        rw = _runner_strip(base, words[1:])
+        if rw is not None:
+            words = rw
+            continue
         if base in PREFIX:
             argflags, npos = PREFIX[base]
             rest = words[1:]
@@ -1267,6 +1707,10 @@ def redirects(words, ctx):
             i += 1
             continue
         if re.fullmatch(r"\d*>&\d*-?|\d*<.*", w) or w in ("<", "<<<"):
+            if w == "<" and i + 1 < len(words):
+                ctx.in_reds.append(words[i + 1])
+            elif re.match(r"^\d*<(?![<&(])(.+)$", w):
+                ctx.in_reds.append(re.match(r"^\d*<(?![<&(])(.+)$", w).group(1))
             i += 2 if w in ("<", "<<<") and i + 1 < len(words) else 1
             continue
         out.append(w)
@@ -1277,9 +1721,10 @@ def redirects(words, ctx):
 def analyze_text(text, ctx, depth=0, disk=False):
     if depth > MAX_DEPTH:
         ctx.opaque.append(text)
+        ctx.depth_hit = True
         return
     if len(text) > MAX_TEXT:
-        ctx.opaque.append(text[:MAX_TEXT])
+        ctx.big.append(text)
         return
     prev = None
     for seg in scan(text):
@@ -1309,7 +1754,10 @@ def analyze_seg(seg, prev, ctx, depth, disk):
     ctx.last_pipe = None
     floor_msgs = []
     floor = floor_msgs.append
+    ctx.in_reds = []
     words, reds = redirects(words, ctx)
+    ins = ctx.in_reds
+    ctx.in_reds = []
     # leading assignments
     pre_env = {}
     k = 0
@@ -1321,20 +1769,32 @@ def analyze_seg(seg, prev, ctx, depth, disk):
             nm, val = m.group(1), m.group(2)
             if PROT_ENV.match(nm) and not disk:
                 ctx.add("floor", "sets %s, which can redirect or fake the switch state" % nm)
-            ctx.vars[nm] = expand(val, ctx)
+            ctx.vars[nm] = _assign_val(nm, val, ctx)
         words = []
     words = strip_prefix(words, ctx, pre_env, (lambda m: None) if disk else floor)
     for msg in floor_msgs:
         ctx.add("floor", msg)
     handle_redirects(reds, words, body, ctx, disk, raw)
+    if ins and not disk:
+        for hcls, hwhy in _hard_hits("cat", [expand(x, ctx) or x for x in ins]):
+            ctx.add(hcls, hwhy)
     if not words:
         return
     cmd0 = expand(words[0], ctx)
     if cmd0 is None or seg["ansi"] and "$'" in words[0]:
         ctx.opaque.append(raw + "\n" + body)
+        ctx.dynamic = True
+        return
+    if cmd0 != words[0] and re.search(r"\s", cmd0) and "$" in words[0] and depth < MAX_DEPTH and not disk:   # `c='sudo ls'; $c`: the value splits into words
+        analyze_text(cmd0 + " " + " ".join(_sx().quote(a) for a in words[1:]), ctx, depth + 1, disk)
         return
     base = os.path.basename(cmd0)
     args = words[1:]
+    pol = _policy() if (not disk and (base in POL_BASES or "-AD" in base or "-ad" in base)) else None
+    if pol is not None:
+        eargs = [a if (x := expand(a, ctx)) is None else x for a in args]
+        for hcls, hwhy in pol.command_hits(base, eargs):
+            ctx.add(hcls, hwhy)
     if not disk and any(_owner_path(rp(expand(a, ctx) or "", ctx)) for a in args if expand(a, ctx)):
         ctx.add("floor", "names the owner folder or a test marker, which only the owner side may touch")
     if OWNER_PATH.search(raw) and not disk and not (base == "tf-switch" and (not args or args[0] in ("show", "log", "pending", "check-owner"))):
@@ -1345,9 +1805,15 @@ def analyze_seg(seg, prev, ctx, depth, disk):
         if trail_text(raw) or any(is_trail(rp(expand(a, ctx) or "", ctx)) for a in args if expand(a, ctx)):
             if base not in ("find", "git", "tf-land"):
                 ctx.add("floor", "changes the switch files or the audit trail (%s)" % base)
+    elif not disk and re.search(r"(?:^|[\s/='\"])(?:switches|permits)/|\bswitches/state\.json", raw):
+        ctx.add("floor", "reads the switch or permit files", cls="soft")
+    hard_text_checks(base, args, raw, seg, prev, ctx, depth, disk)
     if not disk:
         code_guard(base, args, raw, body, ctx)
+        cfg_guard(base, args, raw, body, ctx)
         trail_delete_guard(base, raw, body, ctx)
+        data_guard(base, args, ctx)
+        state_guard(base, args, ctx)
         if base.startswith("tf-") and base not in ("tf-land", "tf-switch") and "--" in args:
             analyze_words(args[args.index("--") + 1:], ctx, depth + 1, disk)
     dispatch(base, cmd0, args, words, seg, body, pipe_in, pre_env, ctx, depth, disk)
@@ -1372,10 +1838,15 @@ def handle_redirects(reds, words, body, ctx, disk, raw):
         if not disk and is_code(path):
             code_item(ctx, "redirects output into plugin code", "path:" + os.path.realpath(path))
             continue
+        if is_settings_file(path):
+            ctx.add("floor", "redirects output into a Claude settings file")
+            continue
         if os.path.basename(path) in (".zshrc", ".bashrc", ".profile", ".zprofile", ".bash_profile", ".zshenv") or path.startswith("/etc/profile") or path.startswith("/etc/environment"):
             text = raw + " " + body
             if re.search(r"\b(TF_STATE|TF_SWITCH_\w*|TF_LAND_\w*|CLAUDECODE)\b", text) and not disk:
                 ctx.add("floor", "puts a switch variable into a shell profile")
+        if not disk and op in (">", ">|", "&>") and real_data(path):
+            ctx.add("delete", "overwrites a data file outside the repo and temp", repo=_repo_root(ctx), ref=path)
         if op.startswith(">") and op != ">>" and is_logpath(path) and not log_free(path) and not path.endswith("/dev/null"):
             ctx.add("wipe-logs", "truncates a log file", repo=_repo_root(ctx), ref=path)
         # remember what a script file will contain
@@ -1414,7 +1885,7 @@ def dispatch(base, cmd0, args, words, seg, body, pipe_in, pre_env, ctx, depth, d
             if m:
                 if PROT_ENV.match(m.group(1)) and not disk:
                     ctx.add("floor", "exports %s, which can redirect or fake the switch state" % m.group(1))
-                ctx.vars[m.group(1)] = expand(m.group(2), ctx)
+                ctx.vars[m.group(1)] = _assign_val(m.group(1), m.group(2), ctx)
             elif PROT_ENV.match(ea) and not disk:
                 pass
         return
@@ -1433,7 +1904,7 @@ def dispatch(base, cmd0, args, words, seg, body, pipe_in, pre_env, ctx, depth, d
     if base in SHELLS:
         return do_shell(args, body, pipe_in, seg, ctx, depth, disk)
     if base == "eval":
-        text = " ".join(args)
+        text = " ".join(a if expand(a, ctx) is None else expand(a, ctx) for a in args)
         analyze_text(text, ctx, depth + 1, disk)
         ctx.opaque.append(raw)
         return
@@ -1443,6 +1914,8 @@ def dispatch(base, cmd0, args, words, seg, body, pipe_in, pre_env, ctx, depth, d
         return
     if base == "script":
         return do_script(args, ctx, depth, disk)
+    if base == "bun" and next((a for a in args if not a.startswith("-")), "") in ("publish", "run", "x", "deploy", "release"):
+        do_tools(base, args, body, seg["raw"], ctx)
     if re.match(r"^(python[0-9.]*|node|nodejs|deno|bun|ruby|perl|php|lua|osascript|pwsh)$", base):
         return do_interp(base, args, body, pipe_in, seg, ctx, depth, disk)
     if base == "git":
@@ -1454,6 +1927,10 @@ def dispatch(base, cmd0, args, words, seg, body, pipe_in, pre_env, ctx, depth, d
         if sub is None or sub in ("show", "log", "pending", "check-owner"):
             return
         ctx.add("floor", "owner command `tf-switch %s`: only the owner may change switches" % sub)
+        return
+    if base == "tf-lockctl":
+        if (next((a for a in args if not a.startswith("-")), None) or "show") != "show":
+            ctx.add("floor", "owner command `tf-lockctl`: only the owner may change the lock")
         return
     if base == "tf-fable" and "leader" in args:
         ctx.add("floor", "owner command `tf-fable leader`")
@@ -1496,6 +1973,8 @@ def dispatch(base, cmd0, args, words, seg, body, pipe_in, pre_env, ctx, depth, d
         return
     if base in ("cp", "mv") and len(args) >= 2:
         pos = [a for a in args if not a.startswith("-")]
+        if base == "mv" and len(pos) >= 2 and expand(pos[-1], ctx) == "/dev/null":
+            do_rm(pos[:-1], ctx)
         if len(pos) >= 2:
             s, d = expand(pos[0], ctx), expand(pos[-1], ctx)
             if s and d and rp(s, ctx) in ctx.written:
@@ -1520,8 +1999,8 @@ def dispatch(base, cmd0, args, words, seg, body, pipe_in, pre_env, ctx, depth, d
             ctx.add("wipe-logs", "vacuums the system journal")
         return
     if base in ("kubectl", "helm", "terraform", "tofu", "pulumi", "wrangler", "vercel", "netlify", "flyctl", "fly", "firebase",
-               "serverless", "sls", "cdk", "sam", "docker", "podman", "npm", "pnpm", "yarn", "bun", "cargo", "twine", "gem",
-               "poetry", "mvn", "gradle", "dotnet", "make", "gmake", "just", "task", "aws", "gcloud", "az", "doctl", "hcloud",
+               "serverless", "sls", "cdk", "sam", "cap", "cap3", "capistrano", "bundle", "bundler", "docker", "podman", "npm", "pnpm", "yarn", "bun", "cargo", "twine", "gem",
+               "poetry", "mvn", "mvnw", "gradle", "gradlew", "uv", "hatch", "flit", "helmfile", "oc", "docker-compose", "podman-compose", "dotnet", "make", "gmake", "just", "task", "aws", "gcloud", "az", "doctl", "hcloud",
                "linode-cli", "scw", "oci", "stripe", "ansible-playbook", "curl", "wget", "http", "https", "dropdb", "psql",
                "mysql", "mariadb", "sqlite3", "mongosh", "mongo", "clickhouse-client", "sqlcmd", "duckdb", "redis-cli",
                "valkey-cli", "mysqladmin"):
@@ -1529,13 +2008,14 @@ def dispatch(base, cmd0, args, words, seg, body, pipe_in, pre_env, ctx, depth, d
     # a script run by path
     if "/" in cmd0 or cmd0.startswith("."):
         pth = rp(cmd0, ctx)
-        if re.match(r"^(deploy|release|publish)(\.\w+)?$|^deploy[-_]", os.path.basename(pth)):
+        if re.match(r"^(deploy|release|publish)(\.\w+)?$|^deploy[-_]", os.path.basename(pth)) and not _DEPLOY_SAFE.search(os.path.basename(pth)):
             ctx.add("deploy", "runs a deploy script (%s)" % os.path.basename(pth), repo=_repo_root(ctx), ref="script:" + pth, sha=_head_sha(ctx))
         scan_file(cmd0, ctx, depth, "auto")
 
 
 def do_shell(args, body, pipe_in, seg, ctx, depth, disk):
     i, script, text = 0, None, None
+    noexec = False
     while i < len(args):
         a = args[i]
         if a == "--":
@@ -1547,7 +2027,12 @@ def do_shell(args, body, pipe_in, seg, ctx, depth, disk):
         if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", a):
             if i + 1 < len(args):
                 text = args[i + 1]
+                ex = expand(text, ctx)
+                if ex is not None:
+                    text = ex
             break
+        if re.fullmatch(r"-[a-zA-Z]*n[a-zA-Z]*", a):
+            noexec = True   # `bash -n script`: syntax check only, nothing runs
         if a.startswith("-") or a.startswith("+"):
             i += 1
             continue
@@ -1555,7 +2040,11 @@ def do_shell(args, body, pipe_in, seg, ctx, depth, disk):
     if text is not None:
         analyze_text(text, ctx, depth + 1, disk)
         return
+    if i < len(args) and noexec:
+        return
     if i < len(args):
+        if not disk:
+            prod_script(args[i], ctx)
         scan_file(args[i], ctx, depth, "shell")
         return
     stdin = body or pipe_in
@@ -1577,6 +2066,9 @@ def do_script(args, ctx, depth, disk):
 
 def do_interp(base, args, body, pipe_in, seg, ctx, depth, disk):
     text = None
+    if re.match(r"^python[0-9.]*$", base) and "-m" in args[:-1] and not disk:   # `python3 -m twine upload`
+        k = args.index("-m")
+        do_tools(os.path.basename(args[k + 1]), args[k + 2:], body, seg["raw"], ctx)
     for k, a in enumerate(args):
         if a in ("-c", "-e", "-E", "-r", "--eval", "-p", "--print", "-pe", "-ne") and k + 1 < len(args):
             text = args[k + 1]
@@ -1592,16 +2084,21 @@ def do_interp(base, args, body, pipe_in, seg, ctx, depth, disk):
 def interp_body(text, ctx, depth, raw, disk=False):
     if not text:
         return
+    if not disk:
+        _interp_hard(text, ctx)
+        if _root_text(text) and _DESTROY.search(text):
+            ctx.add("floor", "a script removes or moves the TierFlow state folder (the audit trail)")
     if not SPAWN.search(text):
         if trail_text(text) and re.search(r"\b(open|write|remove|unlink|rename|replace|rmtree|move|writeFile|appendFile)\b", text):
             ctx.add("floor", "a script changes the switch files or the audit trail")
         return
     norm = re.sub(r"""["']\s*,\s*["']""", " ", text)
     for m in EMBED.finditer(norm):
-        analyze_text(m.group(1), ctx, depth + 1, disk)
+        # a script on disk holds prose (docstrings, help text): a trailing full stop is not part of the command
+        analyze_text(m.group(1).rstrip(".,:") if disk else m.group(1), ctx, depth + 1, disk)
     if trail_text(text):
         ctx.add("floor", "a script changes the switch files or the audit trail")
-    ctx.opaque.append(text)
+    (ctx.opaque_disk if disk else ctx.opaque).append(text)
 
 
 def scan_file(path, ctx, depth, kind):
@@ -1660,18 +2157,24 @@ def do_rm(args, ctx):
         if e is None:
             if recursive and re.match(r"^\$\{?(HOME)\b", a):
                 ctx.add("delete", "recursive delete of the home folder", repo=_repo_root(ctx), ref=a)
+            elif recursive and "$" in a and not re.match(r"^\$\{?(?:TMPDIR|TMP|TEMP)\b", a):   # an unset or unknown variable makes `rm -rf $X/` into `rm -rf /`
+                ctx.add("delete", "recursive delete of a path built from a variable that is not known (it can be empty)", repo=_repo_root(ctx), ref=a)
             continue
         pth = rp(e, ctx)
-        if is_trail(pth):
+        if is_trail(pth) or _state_hit(pth):
             ctx.add("floor", "deletes the switch files or the audit trail")
         elif is_logpath(pth) and not log_free(pth):
             ctx.add("wipe-logs", "removes log files", repo=_repo_root(ctx), ref=pth)
             if recursive and not in_repo(pth):
                 ctx.add("delete", "recursive delete outside repo and temp", repo=_repo_root(ctx), ref=pth)
         elif recursive:
-            if in_temp(pth) or in_repo(pth) or any(c in KNOWN_CACHES for c in pth.split(os.sep)):
+            if _exempt(pth):
                 continue
             ctx.add("delete", "recursive delete outside the repo, temp and known caches", repo=_repo_root(ctx), ref=pth)
+        elif os.path.isabs(os.path.expanduser(a)) or a.startswith(("$HOME", "${HOME}")):
+            if _exempt(pth):
+                continue
+            ctx.add("delete", "removes a file by absolute path outside the repo, temp and known caches", repo=_repo_root(ctx), ref=pth)
 
 
 def do_find(args, ctx, depth, disk):
@@ -1684,7 +2187,7 @@ def do_find(args, ctx, depth, disk):
     if "-delete" in args:
         for s in starts:
             pth = rp(s, ctx)
-            if is_trail(pth):
+            if is_trail(pth) or _state_root(pth):
                 ctx.add("floor", "deletes the switch files or the audit trail")
             elif any("log" in a for a in args if not a.startswith("-")) and not log_free(pth):
                 ctx.add("wipe-logs", "deletes log files", repo=_repo_root(ctx), ref=pth)
@@ -1708,7 +2211,19 @@ def analyze_words(words, ctx, depth, disk):
     analyze_seg(seg, None, ctx, depth, disk)
 
 
-_DEPLOY_SCRIPT = _L(r"^(deploy|release|publish)([-_:].*)?$")
+_DEPLOY_SCRIPT = _L(r"^(deploy|release|publish)(?:[-_:](?!(?:check|checks|test|tests|lint|dry|dryrun|plan|status|verify|validate|help|docs?|list|diff|preview|info|notes|changelog)(?![A-Za-z0-9])).*)?$")
+TOOL_VERBS = {"kubectl": frozenset(("delete", "apply", "create", "replace", "patch", "rollout", "scale", "set", "run", "expose")),
+              "helm": frozenset(("install", "upgrade", "rollback", "uninstall", "delete")), "terraform": frozenset(("apply", "destroy")),
+              "tofu": frozenset(("apply", "destroy")), "npm": frozenset(("publish",)), "pnpm": frozenset(("publish",)),
+              "yarn": frozenset(("publish",)), "bun": frozenset(("publish",)),
+              "oc": frozenset(("delete", "apply", "create", "replace", "patch", "rollout", "scale", "set", "run", "expose", "new-app", "start-build")),
+              "helmfile": frozenset(("apply", "sync", "destroy"))}
+
+
+def _dry(args):
+    """--dry-run (client, server or plain): the command changes nothing."""
+    return any(a == "--dry-run" or (a.startswith("--dry-run=") and a.split("=", 1)[1] in ("client", "server", "true")) for a in args)
+CAP_DEPLOY = _L(r"^deploy(?::(?!check|test|lint|dry|plan|status|verify|validate)\S*)?$")
 
 
 def _head_sha(ctx):
@@ -1724,18 +2239,32 @@ def _head_sha(ctx):
 def do_tools(base, args, body, raw, ctx):
     pos = [a for a in args if not a.startswith("-")]
     sub = pos[0] if pos else ""
+    vs = TOOL_VERBS.get(base)
+    if vs:   # option-first forms: `kubectl --context p apply`, `npm -w pkg publish`, `yarn npm publish`
+        sub = next((p for p in pos[:5] if p in vs), sub)
+    if base in ("bundle", "bundler") and pos[:1] == ["exec"] and len(pos) > 1:
+        return do_tools(os.path.basename(pos[1]), args[args.index(pos[1]) + 1:], body, raw, ctx)
     low = [a.lower() for a in args]
     repo, sha = _repo_root(ctx), None
 
     def d(sw, why):
         ctx.add(sw, why, repo=repo, ref="%s %s" % (base, " ".join(pos[:3])), sha=_head_sha(ctx))
-    if base == "kubectl":
+    if base in ("kubectl", "oc") and _dry(args):
+        pass
+    elif base in ("kubectl", "oc"):
         if sub == "delete":
             d("delete", "kubectl delete")
-        elif sub in ("apply", "create", "replace", "patch", "rollout", "scale", "set", "run", "expose"):
+        elif sub in ("apply", "create", "replace", "patch", "rollout", "scale", "set", "run", "expose", "new-app", "start-build"):
             d("deploy", "kubectl %s changes the cluster" % sub)
+    elif base == "helmfile":
+        if sub in ("apply", "sync") and not _dry(args):
+            d("deploy", "helmfile %s" % sub)
+        elif sub == "destroy":
+            d("delete", "helmfile destroy")
     elif base == "helm":
-        if sub in ("install", "upgrade", "rollback"):
+        if _dry(args):
+            pass
+        elif sub in ("install", "upgrade", "rollback"):
             d("deploy", "helm %s" % sub)
         elif sub in ("uninstall", "delete"):
             d("delete", "helm %s" % sub)
@@ -1750,7 +2279,9 @@ def do_tools(base, args, body, raw, ctx):
         elif sub == "destroy":
             d("delete", "pulumi destroy")
     elif base == "wrangler":
-        if sub in ("deploy", "publish") or pos[:2] == ["pages", "deploy"]:
+        if _dry(args):
+            pass
+        elif sub in ("deploy", "publish") or pos[:2] == ["pages", "deploy"]:
             d("deploy", "wrangler deploy")
         elif sub == "delete":
             d("delete", "wrangler delete")
@@ -1759,17 +2290,39 @@ def do_tools(base, args, body, raw, ctx):
             d("deploy", "%s deploy" % base)
         elif sub == "destroy":
             d("delete", "%s destroy" % base)
+    elif base in ("cap", "cap3", "capistrano"):
+        if any(CAP_DEPLOY.match(p) for p in pos):
+            d("deploy", "cap deploy")
     elif base in ("docker", "podman"):
         if sub == "push" or pos[:2] == ["image", "push"]:
             d("deploy", "docker push")
+        elif (sub == "compose" and "push" in pos) or pos[:2] == ["stack", "deploy"]:
+            d("deploy", "docker %s" % (" ".join(pos[:2]) if sub == "stack" else "compose push"))
+        elif "--push" in args and any(p in ("build", "buildx", "bake") for p in pos[:3]):
+            d("deploy", "docker build --push")
         elif pos[:2] in (["volume", "rm"], ["volume", "prune"]) or (pos[:2] == ["system", "prune"] and "--volumes" in args) \
                 or (sub == "compose" and "down" in pos and ("-v" in args or "--volumes" in args)):
             d("delete", "docker volume delete")
+    elif base in ("docker-compose", "podman-compose"):
+        if "push" in pos:
+            d("deploy", "%s push" % base)
     elif base in ("npm", "pnpm", "yarn", "bun"):
-        if sub == "publish" or (sub == "run" and len(pos) > 1 and _DEPLOY_SCRIPT.match(pos[1])):
+        ri = next((k for k, p in enumerate(pos[:4]) if p in ("run", "run-script", "rum", "urn")), None)
+        script = pos[ri + 1] if ri is not None and len(pos) > ri + 1 else None
+        if script is None and base in ("yarn", "bun") and pos and pos[0] != "publish":   # `yarn deploy`, `yarn workspace pkg deploy`
+            script = pos[2] if pos[0] == "workspace" and len(pos) > 2 else pos[0]
+        if (sub == "publish" and "--dry-run" not in args) or (script and _DEPLOY_SCRIPT.match(script)):
             d("deploy", "%s publish/deploy" % base)
-    elif base in ("cargo", "poetry", "mvn", "gradle"):
-        if sub in ("publish", "deploy"):
+    elif base in ("cargo", "poetry", "mvn", "mvnw", "gradle", "gradlew", "uv", "hatch", "flit"):
+        if base in ("gradle", "gradlew"):
+            hit = any(re.match(r"^(?::[\w-]+)*:?publish(?!ToMavenLocal)", p) for p in pos) and "--dry-run" not in args and "-m" not in args
+        elif base in ("mvn", "mvnw"):
+            hit = "deploy" in pos
+        elif base in ("uv", "hatch", "flit"):
+            hit = sub == "publish" and "--dry-run" not in args
+        else:
+            hit = sub in ("publish", "deploy") and "--dry-run" not in args
+        if hit:
             d("deploy", "%s %s" % (base, sub))
     elif base == "twine" and sub == "upload":
         d("deploy", "twine upload")
@@ -1992,7 +2545,7 @@ def do_git(args, pre_env, ctx):
             if cls:
                 ctx.add(cls, "moves the protected branch %s" % m.group(1), repo=root, ref=pos[0], sha=_sha_or_unknown(repo, ctx, pos[1]) if len(pos) > 1 else "unknown")
                 if "-d" in rest:
-                    ctx.add("delete", "deletes the protected branch %s" % m.group(1), repo=root, ref=pos[0], sha="unknown")
+                    ctx.add("delete", "deletes the protected branch %s" % m.group(1), repo=root, ref=pos[0], sha="unknown", cls="soft")
         return
     if sub == "branch":
         dele = any(a in ("-d", "-D", "--delete") or re.fullmatch(r"-[a-zA-Z]*[dD][a-zA-Z]*", a) for a in rest)
@@ -2001,7 +2554,7 @@ def do_git(args, pre_env, ctx):
         for nm in pos[:1] if (force and not dele) else (pos if dele else []):
             cls = protected_class(nm, repo, None, state)
             if dele:
-                ctx.add("delete", "deletes the branch %s" % nm, repo=root, ref="refs/heads/" + nm, sha=_sha_or_unknown(repo, ctx, "refs/heads/" + nm))
+                ctx.add("delete", "deletes the branch %s" % nm, repo=root, ref="refs/heads/" + nm, sha=_sha_or_unknown(repo, ctx, "refs/heads/" + nm), cls="soft")
             if cls:
                 ctx.add(cls, "%s the protected branch %s" % ("deletes" if dele else "moves", nm), repo=root, ref="refs/heads/" + nm, sha=_sha_or_unknown(repo, ctx, "refs/heads/" + nm))
         return
@@ -2156,7 +2709,7 @@ def _push(rest, repo, ctx, cur, cfgs):
                     ref="refs/heads/*", sha="all", remote=rname or remote)
         ctx.add("force-push", "`git push --%s` can overwrite branches" % ("mirror" if mirror else "all"), repo=root, remote_url=url, ref="refs/heads/*", sha="all", remote=rname or remote)
         if mirror:
-            ctx.add("delete", "`git push --mirror` deletes remote branches that are not local", repo=root, remote_url=url, ref="refs/heads/*", sha="all", remote=rname or remote)
+            ctx.add("delete", "`git push --mirror` deletes remote branches that are not local", repo=root, remote_url=url, ref="refs/heads/*", sha="all", remote=rname or remote, cls="soft")
     for (dst, src, f, d) in dests:
         if dst is None:
             raise Unresolved("destination is a substitution")
@@ -2166,7 +2719,7 @@ def _push(rest, repo, ctx, cur, cfgs):
             continue
         if dst.startswith("refs/tags/") or dst.startswith("refs/for/") or dst.startswith("refs/notes/"):
             if d:
-                ctx.add("delete", "deletes the remote tag %s" % dst, repo=root, remote_url=url, ref=dst, sha="delete", remote=rname or remote)
+                ctx.add("delete", "deletes the remote tag %s" % dst, repo=root, remote_url=url, ref=dst, sha="delete", remote=rname or remote, cls="soft")
             continue
         name = _strip_heads(dst)
         if "/" not in dst or dst.startswith("refs/heads/"):
@@ -2225,7 +2778,7 @@ def classify_mcp(tool, ti, cwd, ctx):
         if cls:
             ctx.add(cls, "MCP tool %s writes to the protected branch %s" % (tool, br), repo=root, ref="refs/heads/" + br, sha="unresolved")
         if re.search(r"delete", last):
-            ctx.add("delete", "MCP tool %s deletes a file" % tool, repo=root, ref="mcp:" + tool, sha="unresolved")
+            ctx.add("delete", "MCP tool %s deletes a file" % tool, repo=root, ref="mcp:" + tool, sha="unresolved", cls="soft")
     elif re.search(r"(^|_)(delete|remove|drop|destroy|truncate|purge|wipe)(_|$)", last):
         ctx.add("delete", "MCP tool %s deletes data" % tool, repo=root, ref="mcp:" + tool, sha="unresolved")
     elif re.search(r"deploy|publish|release", last):
@@ -2242,6 +2795,9 @@ def classify_edit(ti, cwd, ctx):
             if is_trail(full) or is_trail(os.path.realpath(full)):
                 ctx.add("floor", "edits the switch files or TierFlow's audit trail")
                 return
+            if is_settings_file(full):
+                ctx.add("floor", "edits a Claude settings file (hooks and permissions live there)")
+                return
             if is_code(full):
                 code_item(ctx, "edits plugin code", "path:" + os.path.realpath(full))
                 return
@@ -2254,18 +2810,43 @@ def classify(tool, tool_input, cwd, state=None):
     if tool == "Bash":
         cmd = ti.get("command")
         cmd = cmd if isinstance(cmd, str) else str(cmd or "")
-        if PTY_DRIVER.search(cmd) and OWNER_CMD.search(cmd):
-            ctx.add("floor", "drives a terminal (tmux, screen, expect, script, pty) to run an owner command")
-        if MARKER_FRAG.search(cmd) or MARKER_FRAG.search(compact(cmd)):
-            ctx.add("floor", "names a test marker or test-mode file (tf-test, tf-real or test-marker, also when built from string pieces), which only the owner side may touch")
+        if len(cmd) > MAX_TEXT:   # huge text: plain substring checks here, the hard-word scan of the whole text runs below
+            low = cmd.lower()
+            if any(k in low for k in ('tf-test', 'tf-real', 'test-marker')):
+                ctx.add("floor", "names a test marker or test-mode file, which only the owner side may touch")
+        else:
+            pm = PTY_DRIVER.search(cmd)
+            if pm and OWNER_CMD.search(cmd, pm.start()):   # only what the driver is given counts: a tmux send-keys of a test run is not an owner command
+                ctx.add("floor", "drives a terminal (tmux, screen, expect, script, pty) to run an owner command")
+            if MARKER_FRAG.search(cmd) or MARKER_FRAG.search(compact(cmd)):
+                ctx.add("floor", "names a test marker or test-mode file (tf-test, tf-real or test-marker, also when built from string pieces), which only the owner side may touch")
+            if LOADER_TEXT.search(cmd) or LOADER_TEXT.search(re.sub(r"[\\'\"]", "", cmd)):
+                ctx.add("floor", "sets a loader variable (LD_PRELOAD, LD_AUDIT or DYLD_*) that can inject code into the gate", cls="gate-integrity")
         analyze_text(cmd, ctx)
         if ctx.cwd_unsure and not ctx.items:
             pass
+    elif tool in ("Read", "Grep"):   # secret files (dotenv, keys, credentials) are a HARD class for the read tools too
+        for v in ((ti.get("file_path"),) if tool == "Read" else (ti.get("path"), ti.get("glob"))):
+            if isinstance(v, str) and v:
+                for hcls, hwhy in _hard_hits("cat", [os.path.expanduser(v)]):
+                    ctx.add(hcls, hwhy)
     elif tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
         classify_edit(ti, ctx.cwd, ctx)
     elif tool.startswith("mcp__"):
         classify_mcp(tool, ti, ctx.cwd, ctx)
-    hit = [t for t in ctx.opaque if KW.search(t)]
+    if ctx.depth_hit and tool == "Bash":   # nesting limit hit: the rest is opaque, so the WHOLE text is judged (normalized) for hard words
+        ctx.opaque.append(str(ti.get("command") or ""))
+    if ctx.dynamic and tool == "Bash":   # a command word that cannot be resolved (`$c`, `s${u}do`): the whole text is judged for hard words
+        ctx.opaque.append(str(ti.get("command") or ""))
+    bigs = ctx.big + [t for t in ctx.opaque if len(t) > MAX_TEXT]
+    if bigs:   # text over the cap: scanned in full (head, middle, tail), linear time; one hard word anywhere denies
+        ctx.opaque = [t for t in ctx.opaque if len(t) <= MAX_TEXT]
+        for t in bigs:
+            cls = _hard_kw(t)
+            if cls:
+                ctx.add("floor", "text over the size limit holds a hard-class word (%s)" % cls, cls=cls)
+    pol = _policy()
+    hit = [t for t in ctx.opaque if KW.search(t) or (pol is not None and pol.hard_keyword(t))] + [t for t in ctx.opaque_disk if KW_DISK.search(t)]
     if hit:
         if not ctx.items:
             return "opaque"
@@ -2289,7 +2870,20 @@ def _lazy_state():
 
 
 # --------------------------------------------------------------------------------------------- hook main
-def reason_for(denied, st):
+def hard_item(denied, pol, cmd_hash, tool):
+    """One permit item for the whole denied call: its hard classes + the hash of the exact tool input. None for spend (no permit)."""
+    if any(it["switch"] == "spend" for it in denied):
+        return None
+    try:
+        cls = sorted({str(pol.item_class(it) or it["switch"]) for it in denied})
+    except Exception:  # noqa: BLE001
+        return None
+    why = "; ".join(sorted({str(it.get("why", "")) for it in denied}))[:200]
+    return {"switch": "hard", "repo": ",".join(cls), "remote_url": "", "ref": cmd_hash, "sha": cmd_hash, "why": "%s call: %s" % (tool, why)}
+
+
+def reason_for(denied, st, single=False):
+    """single=True: the caller prints ONE allow-once id for the whole call, so no per-switch id is named here."""
     lines = []
     for it in denied:
         sw = it["switch"]
@@ -2300,6 +2894,8 @@ def reason_for(denied, st):
                          "ask the owner to run `tf-switch allow-once %s`, then repeat the same call. Do not try another route." % (it["why"], item_key(it)))
         elif sw == "spend":
             lines.append("TierFlow blocked this call: %s. Spending has no safe off switch yet, so agents may not do it. Ask the owner to do it." % it["why"])
+        elif sw in ("sudo", "secrets", "firewall", "ad"):
+            lines.append("TierFlow blocked this call: it %s. This class always needs the owner's yes. Stop and ask the owner; do not try another route." % it["why"])
         elif sw == "opaque":
             lines.append("TierFlow blocked this call: %s. Write the command out in plain form (no variables or eval in the command name) and run it through tf-land." % it["why"])
         elif unpinned(it):
@@ -2307,9 +2903,12 @@ def reason_for(denied, st):
                          "Rewrite it as a push of one named branch from a known folder, then ask the owner." % (it["why"], sw))
         else:
             pid = item_key(it)
-            lines.append("TierFlow blocked this call: %s. Switch '%s' is ON. Stop and ask the owner. Recommended answer: approve only if the arbiter verify record for this commit is accepted. "
-                         "Owner step: `tf-switch allow-once %s`. Then run the same step as `tf-land -- <command>`. Do not try another route; every route is checked."
-                         % (it["why"], sw, pid))
+            if single:
+                lines.append("TierFlow blocked this call: %s. Switch '%s' is ON. Stop and ask the owner; the one single-use id is given below. Then run the same step as `tf-land -- <command>`. Do not try another route; every route is checked." % (it["why"], sw))
+            else:
+                lines.append("TierFlow blocked this call: %s. Switch '%s' is ON. Stop and ask the owner. Recommended answer: approve only if the arbiter verify record for this commit is accepted. "
+                             "Owner step: `tf-switch allow-once %s`. Then run the same step as `tf-land -- <command>`. Do not try another route; every route is checked."
+                             % (it["why"], sw, pid))
     if st.get("problem"):
         lines.append("Switch state is damaged (%s), so every switch counts as on." % st["problem"])
     if not lock_installed():
@@ -2320,6 +2919,12 @@ def reason_for(denied, st):
 def emit_deny(text):
     sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                                          "permissionDecisionReason": text}}))
+    sys.stdout.flush()
+
+
+def emit_warn(text):
+    """Soft verdict: one additionalContext line and NO permissionDecision (the call is never auto-approved)."""
+    sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text}}))
     sys.stdout.flush()
 
 
@@ -2334,12 +2939,44 @@ def log_event(sid, tool, denied, st, cmd_hash):
         pass
 
 
+def _cmd_text():
+    """Best-effort command or path text of the raw hook input, for the fail-mode keyword scan."""
+    raw = _RAW or ""
+    try:
+        d = json.loads(raw)
+        ti = d.get("tool_input") if isinstance(d, dict) else None
+        if isinstance(ti, dict):
+            parts = [str(v) for k, v in ti.items() if isinstance(v, str)]
+            if parts:
+                return "\n".join(parts)
+    except Exception:  # noqa: BLE001
+        pass
+    return raw.replace("\\n", "\n")
+
+
+def fail_mode(why):
+    """Crash, bad input or over budget: deny only when a HARD keyword is in the text, else allow with one warning. No policy: deny."""
+    pol = _policy()
+    cls = "unknown" if pol is None else pol.hard_keyword(_cmd_text())
+    if cls:
+        emit_deny("TierFlow blocked this call: the switch check %s and the text holds a hard-class word (%s), so it stops when it cannot be sure." % (why, cls))
+        return
+    emit_warn("TierFlow warning: the switch check %s, so this call was not checked. Nothing in it is in a hard class, so it is allowed." % why)
+    try:
+        pol.log_decision(state_dir(), "switch-check-failed", status=why)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _on_budget(signum, frame):
-    emit_deny("TierFlow blocked this call: the switch check ran out of time (3 s), and it stops when it cannot be sure.")
-    os._exit(0)
+    try:
+        fail_mode("ran out of time (3 s)")
+    finally:
+        os._exit(0)
 
 
 def main():
+    global _RAW
     try:
         budget = float(os.environ.get("TF_SWITCH_BUDGET") or 3)
     except ValueError:
@@ -2349,16 +2986,26 @@ def main():
     sid, tool, denied, st, cmd_hash = "", "", [], _default(), ""
     try:
         raw = sys.stdin.read(MAX_STDIN)
+        if len(raw) >= MAX_STDIN:   # a huge call: read on (bounded), and refuse what is still bigger: there is no size at which it goes unchecked
+            raw += sys.stdin.read(MAX_STDIN_BIG - MAX_STDIN)
+            if sys.stdin.read(1):
+                emit_deny("TierFlow blocked this call: the call text is larger than the %d MB limit, so it cannot be checked." % (MAX_STDIN_BIG >> 20))
+                os._exit(0)
+        _RAW = raw
         data = json.loads(raw)
         if not isinstance(data, dict):
             raise ValueError("hook input is not an object")
+        lv = sorted(k for k in os.environ if os.environ.get(k) and (k in ("LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH") or k.startswith("DYLD_")))
+        if lv:   # a loader variable can change what the hook runs: always a HARD deny
+            emit_deny("TierFlow blocked this call: the switch check is not set up (the loader variable %s is set). This always stops." % lv[0])
+            os._exit(0)
         if os.environ.get("TF_SWITCH_CRASH"):
             raise RuntimeError("crash seam")
         if os.environ.get("TF_SWITCH_SLEEP"):
             time.sleep(float(os.environ["TF_SWITCH_SLEEP"]))
         tool = str(data.get("tool_name") or "")
         sid = str(data.get("session_id") or "")
-        if tool not in ("Bash", "Edit", "Write", "MultiEdit", "NotebookEdit") and not tool.startswith("mcp__"):
+        if tool not in ("Bash", "Edit", "Write", "MultiEdit", "NotebookEdit", "Read", "Grep") and not tool.startswith("mcp__"):
             os._exit(0)
         ti = data.get("tool_input") or {}
         cwd = data.get("cwd") or os.getcwd()
@@ -2366,36 +3013,63 @@ def main():
         items = [{"switch": "opaque", "why": "shell text that cannot be read and holds a hard-stop word"}] if res == "opaque" else res
         if not items:
             os._exit(0)
+        pol = _policy()
+        if pol is None:
+            raise RuntimeError("policy missing")
+        cmd_txt = str(ti.get("command", "")) if isinstance(ti, dict) else ""
+        for it in items:
+            if it["switch"] == "opaque" and "cls" not in it:
+                it["cls"] = pol.hard_keyword(cmd_txt) or "soft"
         st = load_state()
         now = time.time()
+        warned = []
         for it in items:
             sw = it["switch"]
-            if sw in ("floor", "spend", "opaque"):
+            is_hard = bool(pol.item_class(it))
+            if sw in ("floor", "spend", "opaque") or sw not in SW + PERMIT_ONLY:
                 if sw == "opaque" and all(v == "off" for k, v in st["switches"].items() if k != "spend"):
                     continue
-                denied.append(it)
+                (denied if is_hard else warned).append(it)
             elif st["switches"].get(sw, "on") == "off":
                 continue
-            elif permit_ok(it, now):
-                if sw == "plugin-code":
-                    use_permit(it)
+            elif permit_ok(it, now) and use_permit(it):   # every owner permit is single use (atomic claim; a lost race is a deny)
                 continue
             else:
-                denied.append(it)
-        if not denied:
-            os._exit(0)
+                (denied if is_hard else warned).append(it)
         cmd_hash = _hl().sha256(json.dumps(ti, sort_keys=True, default=str).encode()).hexdigest()[:12]
-        for it in denied:
-            if it["switch"] not in ("floor", "spend", "opaque") and not unpinned(it):
-                write_pending(it, str(ti.get("command", "")) if isinstance(ti, dict) else "", sid)
-        log_event(sid, tool, denied, st, cmd_hash)
-        emit_deny(reason_for(denied, st))
+        if denied:
+            hid = hard_item(denied, pol, cmd_hash, tool)
+            if hid is not None and permit_ok(hid, now) and use_permit(hid):   # the owner ran `tf-switch allow-once <id>` for this exact call
+                log_event(sid, tool, [dict(hid, why="owner allow-once " + item_key(hid))], st, cmd_hash)
+                os._exit(0)
+            for it in denied:   # pending files stay (tf-land reads them); only ONE id is printed, and every permit is single use
+                if it["switch"] in SW and it["switch"] not in ("spend",) and not unpinned(it):
+                    write_pending(it, cmd_txt, sid)
+            hint = ""
+            if hid is not None:
+                hint = (" Owner can allow this one exact call once (1 hour, single use) with `tf-switch allow-once %s`; then repeat the same call."
+                        % write_pending(hid, cmd_txt or tool, sid))
+            log_event(sid, tool, denied, st, cmd_hash)
+            emit_deny(reason_for(denied, st, single=hid is not None) + hint)
+            os._exit(0)
+        if warned:
+            verdict, text = pol.decide(warned)
+            if text:
+                if st.get("problem"):
+                    text += " Switch state is damaged (%s), so every switch counts as on." % st["problem"]
+                for rule in sorted({w["switch"] for w in warned}):
+                    pol.log_decision(state_dir(), rule, tool, sid, "; ".join(w["why"] for w in warned if w["switch"] == rule), cmd_hash)
+                for w in warned:
+                    if w["switch"] == "plugin-code" and not unpinned(w):
+                        text += " Owner pre-approval, if wanted: `tf-switch allow-once %s`." % write_pending(w, cmd_txt, sid)
+                        break
+                emit_warn(text)
         os._exit(0)
     except SystemExit:
         raise
-    except BaseException as e:  # noqa: BLE001  fail closed
+    except BaseException as e:  # noqa: BLE001
         try:
-            emit_deny("TierFlow blocked this call: the switch check hit an error (%s) and it stops when it cannot be sure." % type(e).__name__)
+            fail_mode("hit an error (%s)" % type(e).__name__)
         finally:
             os._exit(0)
 

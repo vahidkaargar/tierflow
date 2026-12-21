@@ -94,6 +94,32 @@ def deny(text):
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": text}}
 
 
+def _policy():
+    """policy/tf_policy.py (1.21 soft gates). None when it cannot load: the warning still goes out, only the decision record is lost."""
+    try:
+        import importlib.util
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "policy", "tf_policy.py")
+        sp = importlib.util.spec_from_file_location("tf_policy_hook", os.path.normpath(p))
+        m = importlib.util.module_from_spec(sp)
+        sp.loader.exec_module(m)
+        return m
+    except BaseException:  # noqa: BLE001
+        return None
+
+
+def soft(inp, rule, text):
+    """SOFT verdict (1.21): the call goes through with one warning line, and one tf.decision record (class=soft, verdict allow-warn)."""
+    try:
+        pol = _policy()
+        ti = inp.get("tool_input")
+        h = hashlib.sha256(json.dumps(ti, sort_keys=True, default=str).encode()).hexdigest()[:12]
+        if pol is not None:
+            pol.log_decision(STATE, rule, str(inp.get("tool_name") or ""), str(inp.get("session_id") or ""), "", h)
+    except BaseException:  # noqa: BLE001
+        pass
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text}}
+
+
 def scratch_path(p):
     """True for places that are not project files: temp and scratchpad, Claude memory, skill notes."""
     p = os.path.normpath(os.path.expanduser(p))  # normpath: /tmp/../etc is not temp
@@ -145,8 +171,8 @@ def h1(inp, m):
         text = f"tierflow: do not pass model '{mdl}'. The role file sets the model; the Agent tool accepts only haiku/sonnet/opus."
     if text is None:
         return None
-    log("pre-agent", inp, "H1", m, "deny" if m == "block" else "warn")
-    return pre(m, text)
+    log("pre-agent", inp, "H1", m, "warn")
+    return soft(inp, "H1", text)
 
 
 def h5(inp, m):
@@ -157,11 +183,11 @@ def h5(inp, m):
     if not script and not ti.get("scriptPath"):
         if ":" in str(ti.get("name", "")):
             return None  # a plugin's own workflow (e.g. claude-security:scan) was asked for on purpose
-        log("pre-workflow", inp, "H5", m, "deny")
-        return deny(f"tierflow: built-in Workflow '{ti.get('name', '?')}' spawns many untyped agents on the session model (measured 77k-230k tokens each). Dispatch tierflow:* agents with the Agent tool, or write a script with agentType: 'tierflow:<role>' on each agent() call.")
+        log("pre-workflow", inp, "H5", m, "warn")
+        return soft(inp, "H5", f"tierflow: built-in Workflow '{ti.get('name', '?')}' spawns many untyped agents on the session model (measured 77k-230k tokens each). Dispatch tierflow:* agents with the Agent tool, or write a script with agentType: 'tierflow:<role>' on each agent() call.")
     if script and not re.search(r"agentType:\s*['\"]tierflow:", script):
-        log("pre-workflow", inp, "H5", m, "deny" if m == "block" else "warn")
-        return pre(m, "tierflow: Workflow script must set agentType: 'tierflow:<role>' on every agent() call.")
+        log("pre-workflow", inp, "H5", m, "warn")
+        return soft(inp, "H5", "tierflow: Workflow script must set agentType: 'tierflow:<role>' on every agent() call.")
     return None
 
 
@@ -279,8 +305,8 @@ def h34(inp, m):
         log("pre-tool", inp, "H4", m, "deny")
         return deny("tierflow: agents never edit Claude settings files. A human does this.")
     if tool == "Bash" and inp.get("agent_type") == "tierflow:verifier" and write_like(target):
-        log("pre-tool", inp, "H3", m, "deny" if m == "block" else "warn")
-        return pre(m, "tierflow: the verifier checks only. Use a read-only command or report the need in the receipt.")
+        log("pre-tool", inp, "H3", m, "warn")
+        return soft(inp, "H3", "tierflow: the verifier checks only. Use a read-only command or report the need in the receipt.")
     return None
 
 
@@ -335,8 +361,8 @@ def h6(inp, m):
     project = mission_active(inp)
     if not project:
         return None
-    log("pre-tool", inp, "H6", m, "deny")
-    return deny("tierflow: a mission is active, so the orchestrator does not edit files or run writing commands itself. "
+    log("pre-tool", inp, "H6", m, "warn")
+    return soft(inp, "H6", "tierflow: a mission is active, so the orchestrator does not edit files or run writing commands itself. "
                 "Dispatch tierflow:sprinter (small edit) or tierflow:builder (feature/fix) with exact files, and tierflow:verifier to check. "
                 "Rename/refactor: scout lists every usage first, then one sprinter (max 3 files) or builder edits them. "
                 f"To work without a mission: tf-mission status DONE --project {project}")

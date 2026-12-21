@@ -297,7 +297,10 @@ def check_session(sid, hb, now_, c):
             key = "tokens"
             line = "%s used %d%% of its token budget with no new commit." % (who, int(tok * 100 / budget))
     if key:
-        out.append(("loop", "loop-guard", key, line + " It was stopped. Look at it before it continues."))
+        if key == "tokens":   # 1.21 SOFT: a token-budget finding never stops the session (no stop file, no Bash block)
+            out.append(("loop", "loop-guard", key, line + " It was not stopped. Suggest lean mode: fewer tool calls, short answers, commit or hand off."))
+        else:
+            out.append(("loop", "loop-guard", key, line + " It was stopped. Look at it before it continues."))
     return out
 
 
@@ -335,6 +338,19 @@ def load_ladder():
         return m if hasattr(m, "on_loop") else None
     except BaseException:  # noqa: BLE001
         return None
+
+
+def soft_record(sid, rule, line, now_):
+    """1.21: one tf.decision record (class=soft, verdict allow-warn) for a guard finding that does not stop anything."""
+    try:
+        p = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "policy", "tf_policy.py")
+        ld = importlib.machinery.SourceFileLoader("tf_policy_guard", os.path.normpath(p))
+        sp = importlib.util.spec_from_loader("tf_policy_guard", ld)
+        m = importlib.util.module_from_spec(sp)
+        ld.exec_module(m)
+        m.log_decision(state(), rule, "", sid, line[:200], "", now_)
+    except BaseException:  # noqa: BLE001
+        pass
 
 
 def loop_response(ladder, f, now_):
@@ -394,7 +410,9 @@ def step(core, now_):
         if mark.get(f["rule"]) == f["key"]:
             continue
         mark[f["rule"]] = f["key"]
-        if f["rule"] == "loop":
+        if f["rule"] == "loop" and f["key"] == "tokens":
+            soft_record(f["sid"], "tf-watch-guard-tokens", f["line"], now_)
+        elif f["rule"] == "loop":
             f["line"] = loop_response(ladder, f, now_)
         core.append_finding("guard", f["sid"], f["pattern"], f["sev"], f["line"], now_)
         emit(now_, f["sid"], f["project"], f["pattern"], f["sev"])

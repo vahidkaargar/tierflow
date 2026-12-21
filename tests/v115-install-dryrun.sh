@@ -31,11 +31,12 @@ fi
 # ---- stub sources: the real kit files plus stand-ins for the B1/B2 files
 S="$W/src"; mkdir -p "$S"
 for f in install-lock.sh stamp.py sudoers.tierflow managed-tierflow.json; do cp "$L/$f" "$S/$f" || fail "missing lock/$f"; done
+cp "$L/../plugins/tierflow/policy/hard.json" "$S/hard.json" || fail "missing plugins/tierflow/policy/hard.json"   # 1.21: the lock installs its own copy of the hard list
 printf 'INSTALLED = False\nLOCK_ROOT = None\nPY = None\n' > "$S/tf_lock_hook.py"
 printf 'LOCK_ROOT = None\n' > "$S/tf_lock_core.py"
 printf 'x = 1\n' > "$S/tf_lock_ledger.py"
 printf '#!@PY@ -IS\nINSTALLED = False\nLOCK_ROOT = None\nPY = None\n' > "$S/tf-lockctl"
-FILES="tf_lock_hook.py tf_lock_core.py tf_lock_ledger.py tf-lockctl stamp.py sudoers.tierflow managed-tierflow.json"
+FILES="tf_lock_hook.py tf_lock_core.py tf_lock_ledger.py tf-lockctl stamp.py sudoers.tierflow managed-tierflow.json hard.json"
 
 P="$W/pfx"; mkdir -p "$P"
 OUT="$W/out.txt"
@@ -183,7 +184,7 @@ IFS=$OLDIFS
 ok
 
 # ---- stamp.py on temp copies (no root needed)
-X="$W/lx"; mkdir -p "$X"; cp "$S/tf_lock_hook.py" "$S/tf_lock_core.py" "$S/tf_lock_ledger.py" "$S/tf-lockctl" "$X/"
+X="$W/lx"; mkdir -p "$X"; cp "$S/tf_lock_hook.py" "$S/tf_lock_core.py" "$S/tf_lock_ledger.py" "$S/tf-lockctl" "$S/hard.json" "$X/"
 "$PY" -IS "$L/stamp.py" "$X" /var/lib/tierflow/lock "$REALPY" > "$W/st.txt" 2>&1 || { cat "$W/st.txt"; fail "stamp.py"; }
 grep -qx 'INSTALLED = True' "$X/tf_lock_hook.py" || fail "INSTALLED not stamped"
 grep -qx 'LOCK_ROOT = "/var/lib/tierflow/lock"' "$X/tf_lock_hook.py" || fail "LOCK_ROOT not stamped"
@@ -191,6 +192,13 @@ grep -qx "PY = \"$REALPY\"" "$X/tf-lockctl" || fail "PY not stamped"
 [ "$(head -1 "$X/tf-lockctl")" = "#!$REALPY -IS" ] || fail "shebang not stamped"
 ok
 cp "$X/tf-lockctl" "$W/before"; "$PY" -IS "$L/stamp.py" "$X" /var/lib/tierflow/lock "$REALPY" >/dev/null 2>&1 || fail "stamp not idempotent"; cmp -s "$W/before" "$X/tf-lockctl" || fail "stamp changed a stamped file"; ok
+grep -q "checked hard.json" "$W/st.txt" || fail "stamp did not check hard.json"; ok
+cp "$X/hard.json" "$W/hard.keep"
+printf '{"classes": {}}' > "$X/hard.json"; "$PY" -IS "$L/stamp.py" "$X" /var/lib/tierflow/lock "$REALPY" >/dev/null 2>&1 && fail "stamp accepted an empty hard.json"; ok
+printf 'not json' > "$X/hard.json"; "$PY" -IS "$L/stamp.py" "$X" /var/lib/tierflow/lock "$REALPY" >/dev/null 2>&1 && fail "stamp accepted a damaged hard.json"; ok
+rm "$X/hard.json"; ln -s "$W/hard.keep" "$X/hard.json"; "$PY" -IS "$L/stamp.py" "$X" /var/lib/tierflow/lock "$REALPY" >/dev/null 2>&1 && fail "stamp accepted a symlinked hard.json"; ok
+rm "$X/hard.json"; cp "$W/hard.keep" "$X/hard.json"
+grep -q 'install .*tf_lock_core.py.* .*hard.json' "$OUT" || fail "hard.json is not installed next to the core"; ok
 printf 'nothing\n' > "$X/tf_lock_hook.py"
 "$PY" -IS "$L/stamp.py" "$X" /var/lib/tierflow/lock "$REALPY" >/dev/null 2>&1 && fail "stamp accepted a hook without INSTALLED"; ok
 "$PY" -IS "$L/stamp.py" "$X" "/var/lib/x y" "$REALPY" >/dev/null 2>&1 && fail "stamp accepted an unsafe path"; ok

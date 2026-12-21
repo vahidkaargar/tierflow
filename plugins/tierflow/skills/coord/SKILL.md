@@ -35,6 +35,13 @@ Roles: the LEADER (Claude Duet or another remote session) only decides. You run 
 3. `tf-coord flush`. If it prints a batch, send it to the leader (below). `WAIT` or `none`: send nothing.
 4. When the leader replies, `tf-coord answer "<reply>"` and act on each `OK` line.
 
+## Stop and resume (no human gate)
+- The coordinator owns stop and resume. `tf-coord pause --reason "<why>" [--session ID]` stops work; `tf-coord resume --reason "<why>" [--session ID]`
+  clears a stop the guard, the budget watch or a coordinator set. Both log a `tf.decision` record and run `tf-jade verify` when `tf-jade available`
+  passes (the verdict is logged; never wait on a person). A stop set by the owner at a terminal (`tf-stop`) is left alone.
+- Hard list (the only things the owner decides): `sudo`, deleting real files, prod deploy. Budget, merge, force-push and resume are yours.
+  Collect any real question and send it once, as one list, at the end. Never ask mid-work.
+
 ## Gates and rules keys
 - `tf-coord gate <id> pass|fail|show` records a gate result (for example a check that ran) in `.tierflow/gates.json`;
   `tf-coord rules show` prints `gates=<id:state,...>`.

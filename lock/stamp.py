@@ -9,6 +9,8 @@ In every *.py file and in tf-lockctl of LIBEXEC_DIR it rewrites, at column 0:
     PY = <anything>          ->  PY = "<PY>"
 and in the first line of tf-lockctl `#!@PY@ -IS` -> `#!<PY> -IS`.
 tf_lock_hook.py and tf-lockctl must each hold exactly one INSTALLED line, or the stamp fails (exit 1).
+When hard.json (the 1.21 hard list, root-owned copy next to the core) is in LIBEXEC_DIR it must be a regular file (no symlink) that parses
+as a JSON object with a "classes" map; otherwise the stamp fails (exit 1). A missing hard.json is allowed (the core then uses its built-in table).
 Idempotent. Python 3.9 compatible, stdlib only. Exit: 0 ok, 1 stamp failed, 2 usage.
 """
 import json
@@ -50,6 +52,19 @@ def main(argv):
         if must not in names:
             sys.stderr.write("stamp: missing %s\n" % must)
             return 1
+    hj = os.path.join(libexec, "hard.json")
+    if os.path.lexists(hj):
+        try:
+            if os.path.islink(hj):
+                raise ValueError("symlink")
+            with open(hj, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            if not isinstance(d, dict) or not isinstance(d.get("classes"), dict) or not d["classes"]:
+                raise ValueError("no classes map")
+        except (OSError, ValueError) as e:
+            sys.stderr.write("stamp: hard.json is not usable: %s\n" % e)
+            return 1
+        print("checked hard.json")
     for name in names:
         path = os.path.join(libexec, name)
         if os.path.islink(path):

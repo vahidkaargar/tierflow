@@ -74,6 +74,15 @@ def is_deny(rc, out):
             and h["permissionDecisionReason"] and set(h) == {"hookEventName", "permissionDecision", "permissionDecisionReason"})
 
 
+def is_warn(rc, out):
+    """1.21 soft: one additionalContext line, no permissionDecision."""
+    try:
+        h = json.loads(out)["hookSpecificOutput"]
+    except Exception:
+        return False
+    return rc == 0 and h.get("hookEventName") == "PreToolUse" and "permissionDecision" not in h and bool(h.get("additionalContext"))
+
+
 def agent(sid, model, aid=None, st="tierflow:builder", prompt="do it"):
     i = {"session_id": sid, "cwd": W, "tool_name": "Agent", "tool_input": {"description": "d", "prompt": prompt, "subagent_type": st}}
     if model is not None:
@@ -247,10 +256,10 @@ for label, inp in (
         ("tf-fable ask from a subagent of the leader", bash(LEADER, "tf-fable ask --workflow wf1 --question q", aid="sub-1")),
         ("tf-fable ask with no session id", {"cwd": W, "tool_name": "Bash", "tool_input": {"command": "tf-fable ask --workflow w --question q"}})):
     rc, out, err = hook(inp)
-    check(is_deny(rc, out), label + ": denied (rc %s out %r)" % (rc, out[:120]))
+    check(is_warn(rc, out), label + ": soft warning (rc %s out %r)" % (rc, out[:120]))
     seen.append(out)
 check(all("updatedInput" not in o and '"allow"' not in o and '"ask"' not in o for o in seen), "no deny output allows, asks or rewrites input")
-check(len([e for e in events() if e.get("verdict") == "deny"]) >= 1, "denials logged as tf.fable deny events")
+check(len([e for e in events() if e.get("verdict") == "warn"]) >= 1, "soft warnings logged as tf.fable warn events")
 
 # --- 4 hook: the leader's own tf-fable ask passes through silent; look-alikes are not Fable calls
 for label, inp in (
@@ -267,15 +276,15 @@ for label, inp in (
 
 # --- 5 hook fails closed after a keyword match
 rc, out, _ = hook(None, raw='{"tool_name": "Bash", "tool_input": {"command": "claude --model fable" ')
-check(is_deny(rc, out), "broken JSON with the keyword: denied")
+check(is_warn(rc, out), "broken JSON with the keyword: warns (no hard word)")
 rc, out, _ = hook(None, raw='["fable"]')
-check(is_deny(rc, out), "JSON that is not an object, with the keyword: denied")
+check(is_warn(rc, out), "JSON that is not an object, with the keyword: warns")
 rc, out, _ = hook({"tool_name": "Bash", "session_id": WORKER, "tool_input": {"command": 7, "x": "fable"}})
-check(is_deny(rc, out), "command that is not text, with the keyword: denied")
+check(is_warn(rc, out), "command that is not text, with the keyword: warns")
 rc, out, _ = hook({"tool_name": "Agent", "session_id": WORKER, "tool_input": "fable"})
-check(is_deny(rc, out), "Agent input that is not an object, with the keyword: denied")
+check(is_warn(rc, out), "Agent input that is not an object, with the keyword: warns")
 rc, out, _ = hook(bash(LEADER, "tf-fable ask --workflow wf1 --question q"), {"TF_FABLE_CRASH": "1"})
-check(is_deny(rc, out), "crash seam after the keyword match: denied, rc 0")
+check(is_warn(rc, out), "crash seam after the keyword match: warns, rc 0")
 rc, out, _ = hook(bash(LEADER, "ls"), {"TF_FABLE_CRASH": "1"})
 check(rc == 0 and out == "", "crash seam never fires without the keyword")
 rc, out, _ = hook(bash(LEADER, "tf-fable ask --workflow wf1 --question q"), {"TF_FABLE_CRASH": "1", "TF_TEST": ""})
@@ -283,13 +292,13 @@ check(rc == 0 and out == "", "crash seam is ignored without TF_TEST=1 (leader as
 good = open(LF).read()
 write(LF, "{broken")
 rc, out, _ = hook(bash(LEADER, "tf-fable ask --workflow wf1 --question q"))
-check(is_deny(rc, out), "corrupt leader file: denied")
+check(is_warn(rc, out), "corrupt leader file: warns")
 write(LF, json.dumps({"session_id": ""}))
 rc, out, _ = hook(bash("", "tf-fable ask --workflow wf1 --question q"))
-check(is_deny(rc, out), "empty leader and empty session never match: denied")
+check(is_warn(rc, out), "empty leader and empty session never match: warns")
 os.remove(LF)
 rc, out, _ = hook(bash(LEADER, "tf-fable ask --workflow wf1 --question q"))
-check(is_deny(rc, out), "no leader file: nobody is leader, denied")
+check(is_warn(rc, out), "no leader file: nobody is leader, warns")
 write(LF, good)
 rc, out, _ = hook(bash(LEADER, "tf-fable ask --workflow wf1 --question q"))
 check(rc == 0 and out == "", "leader file restored: leader ask passes silent")

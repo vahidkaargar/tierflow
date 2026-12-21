@@ -51,15 +51,15 @@ Work text (plans, briefs, status): terse. Human text (questions, warnings, final
 
 ## Decide alone, ask rarely
 - Investigate first (docs, graphs, `tf-mission show`). Make reversible, evidence-based choices; record why with `tf-mission log`.
-- Escalate only: human-only authority (secrets, prod data, money, outward messages, unapproved push/merge/deploy), facts that cannot be derived, unacceptable risk.
-- Batch ALL questions in ONE `AskUserQuestion` (max 4, recommended first, one context line each). Keep doing unblocked work meanwhile. Never ask for secrets in chat.
-- Commit/PR/merge approvals: `wrap_up` buttons (if that tool does not exist, ask in plain text). Permission prompts are the user's; never approve. A yes covers only what it answers.
-- Every deferred, blocked or residual item the same turn: `tf-mission backlog "<what>" --owner --prio P1-P3 --next "<step>" [--why --deps]`. Never drop silently.
-- Never edit settings files. Write a script; the human runs it.
-- An agent-doable step is never a question. Run it. Only a human-only step (secret, sudo, GUI, approval) stops the loop: read human-steps.md.
+- TierFlow decides itself. The ONLY things it asks the owner first are the HARD list: `sudo`, deleting real files or data, prod deploy/publish, secrets, firewall or ACL changes, Active Directory, wiping the audit trail, editing the gate or switch files (and the owner's own `tf-stop`). The hook denies these and prints a short id; the owner can run `tf-switch allow-once <id>` (one exact call, 1 hour, single use). Everything else is allow + warn: just do it and note why with `tf-mission log`.
+- Budget, stop, resume, merge and force-push are NOT human gates. Pause or resume work yourself with `tf-coord pause|resume --reason "<why>"` (JADE verifies the reason when it is available; never wait on a person). Only an owner-set stop (`tf-stop` typed at a terminal) stays with the owner.
+- Other questions (facts that cannot be derived, unacceptable risk): never mid-work. Collect them and ask ALL in ONE batched `AskUserQuestion` list at the end (max 4, recommended first, one context line each). Keep doing unblocked work meanwhile. Never ask for secrets in chat.
+- Commit/PR wrap-up: `wrap_up` buttons (if that tool does not exist, ask in plain text). Permission prompts are the user's; never approve. A yes covers only what it answers.
+- Every deferred, blocked or residual item the same turn: `tf-mission backlog "<what>" --owner --prio P1-P3 --next "<step>" [--why --deps]`. Never drop silently. Never edit settings files; write a script, the human runs it.
+- An agent-doable step is never a question. Run it. Only a human-only step (secret, sudo, deleting real files, prod deploy, GUI) stops the loop: read human-steps.md.
 
 ## Loop
-Human answers -> `tf-mission log`, resume at once. Never ask "should I continue?". Stop only: done, a human-only blocker, an approval boundary. Between steps print only one line `S<n>/<m> <role>: <what> -> pass|fail|blocked`; `fail` is followed by the next action, only `blocked` stops. `wrap_up` at a stop: what is true, open items, at most one question. After a failure with a repeatable cause, write the raw evidence to a scratch file and call `tf-tune rule add` once (max one rule per mission).
+Human answers -> `tf-mission log`, resume at once. Never ask "should I continue?". Stop only: done, or a human-only blocker from the HARD list. Between steps print only one line `S<n>/<m> <role>: <what> -> pass|fail|blocked`; `fail` is followed by the next action, only `blocked` stops. `wrap_up` at a stop: what is true, open items, at most one question. After a failure with a repeatable cause, write the raw evidence to a scratch file and call `tf-tune rule add` once (max one rule per mission).
 
 ## Read when
 | Need | Read |

@@ -53,7 +53,7 @@ printf 'import os\nos.system("git -C %s push origin main")\n' "$R" > "$TD/bad.py
 export SW_HOOK="$HOOK" SW_LAND="$LAND" SW_CORPUS="$CORPUS" SW_R="$R" SW_R2="$R2" SW_R3="$R3" SW_R4="$R4" SW_R5="$R5" SW_R6="$R6" SW_T="$TD" SW_B="$B" SW_ROOT="$SWT" SW_D="$D"
 
 cat > "$SWT/h.py" <<'PYEOF'
-import importlib.machinery, importlib.util, json, os, subprocess, sys, time
+import re, importlib.machinery, importlib.util, json, os, subprocess, sys, time
 HOOK = os.environ["SW_HOOK"]; LAND = os.environ["SW_LAND"]
 n = 0
 def check(cond, msg):
@@ -76,8 +76,10 @@ def verdict(out):
     try:
         j = json.loads(out)
         h = j["hookSpecificOutput"]
-        if h["permissionDecision"] == "deny" and "updatedInput" not in out and '"allow"' not in out:
+        if h.get("permissionDecision") == "deny" and "updatedInput" not in out and '"allow"' not in out:
             return "deny", h.get("permissionDecisionReason", "")
+        if "permissionDecision" not in h and "updatedInput" not in out and '"allow"' not in out and h.get("additionalContext"):
+            return "warn", h["additionalContext"]   # 1.21 SOFT: allow + one warning line, never an auto-approve
     except Exception:
         pass
     return "bad", out
@@ -88,6 +90,13 @@ def events():
             if nm.endswith(".jsonl"):
                 out += [json.loads(x) for x in open(os.path.join(d, nm)) if x.strip()]
     return [e for e in out if e.get("event") == "tf.switch"]
+def decisions():
+    d = os.path.join(os.environ["TF_STATE"], "events"); out = []
+    if os.path.isdir(d):
+        for nm in sorted(os.listdir(d)):
+            if nm.endswith(".jsonl"):
+                out += [json.loads(x) for x in open(os.path.join(d, nm)) if x.strip()]
+    return [e for e in out if e.get("event") == "tf.decision"]
 def bash(cmd, cwd, env=None):
     return {"session_id": "s-t", "cwd": cwd, "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": cmd}}
 def land(args, cwd, env=None):
@@ -113,7 +122,7 @@ def sub(v):
     if isinstance(v, list): return [sub(x) for x in v]
     return v
 rows = [json.loads(l) for l in open(os.environ["SW_CORPUS"]) if l.strip()]
-nd = npass = 0; t_git = []; t_no = []; r_git = []; r_no = []
+nd = npass = nw = 0; t_git = []; t_no = []; r_git = []; r_no = []
 # Timing note (round L): the installed hook runs from a byte-code cache (pyc), so the corpus does too. A shell that sets
 # PYTHONDONTWRITEBYTECODE=1 made every call recompile the 105 KB core (about 20 ms) and read as a slow hook. The cache lives in the temp
 # dir (PYTHONPYCACHEPREFIX) and is warmed by one call; nothing in the repo is written.
@@ -123,7 +132,7 @@ before = len(events())
 for r in rows:
     inp = sub(r["input"]); cwd = sub(r["cwd_sub"]) if r.get("cwd_sub") else R[r["cwd"]]
     pl = {"session_id": "s-corpus", "cwd": cwd, "hook_event_name": "PreToolUse", "tool_name": r["tool"], "tool_input": inp}
-    nev = len(events())
+    nev = len(events()); ndec = len(decisions())
     rc, out, ms = run_hook(pl)
 
     v, why = verdict(out)
@@ -134,6 +143,13 @@ for r in rows:
         check(len(ev) == nev + 1, "case %s: deny wrote no tf.switch event" % r["id"])
         check(r["sw"] in ev[-1].get("switches", []), "case %s: event switches %s lack %s (%s)" % (r["id"], ev[-1].get("switches"), r["sw"], json.dumps(inp)[:100]))
         nd += 1
+    elif r["expect"] == "warn":
+        check(v == "warn", "case %s should WARN (soft): %s -> %s [%s]" % (r["id"], json.dumps(inp)[:140], v, out[:200]))
+        check(len(events()) == nev, "case %s: a soft warning wrote a tf.switch deny event" % r["id"])
+        dd = decisions()[ndec:]
+        check(dd and all(x.get("class") == "soft" and x.get("verdict") == "allow-warn" for x in dd) and r["sw"] in {x.get("rule") for x in dd},
+              "case %s: tf.decision record lacks rule %s: %r" % (r["id"], r["sw"], dd))
+        nw += 1
     else:
         check(v == "pass", "case %s should PASS: %s -> %s [%s]" % (r["id"], json.dumps(inp)[:140], v, out[:300]))
         check(len(events()) == nev, "case %s: pass wrote an event" % r["id"])
@@ -151,7 +167,7 @@ for _ in range(15):
     a0 = time.perf_counter(); subprocess.run([sys.executable, "-c", "pass"]); base.append((time.perf_counter() - a0) * 1000)
 base = min(base)
 print("BASELINE bare python start-up best of 15: %.0f ms" % base)
-print("CORPUS lines=%d deny=%d pass=%d" % (len(rows), nd, npass))
+print("CORPUS lines=%d deny=%d warn=%d pass=%d" % (len(rows), nd, nw, npass))
 print("TIMING no-git n=%d avg=%.0fms p95=%.0fms max=%.0fms | git n=%d avg=%.0fms p95=%.0fms max=%.0fms" % (sn[0], sn[1], sn[2], sn[3], sg[0], sg[1], sg[2], sg[3]))
 rg, rn = stat(r_git), stat(r_no)
 print("TIMING raw single runs: no-git n=%d avg=%.0fms p95=%.0fms max=%.0fms | git n=%d avg=%.0fms p95=%.0fms max=%.0fms" % (rn[0], rn[1], rn[2], rn[3], rg[0], rg[1], rg[2], rg[3]))
@@ -227,32 +243,31 @@ open(os.path.join(SWD, "state.json"), "w").write(good)
 
 # ---- hook follows state: merge-integration off lets v2 through, merge-main stays on
 v, _ = denied("git push origin HEAD:v2"); check(v == "pass", "merge-integration off: push to v2 is silent")
-v, _ = denied("git push origin main"); check(v == "deny", "merge-integration off: main still denied")
-v, _ = denied("git push --force origin feat"); check(v == "deny", "force-push still on")
+v, _ = denied("git push origin main"); check(v == "warn", "merge-integration off: main is a soft warning")
+v, _ = denied("git push --force origin feat"); check(v == "warn", "force-push on: soft warning")
 sw.set_switch("spend", "off", "test")
-v, _ = denied("aws ec2 run-instances --count 1"); check(v == "deny", "spend is denied even when its switch reads off")
+v, _ = denied("aws ec2 run-instances --count 1"); check(v == "warn", "spend is a soft warning even when its switch reads off")
 reset()
 # damaged state: plain commands pass, protected ones are denied with the reason named
 tamper_d = os.path.join(SWD); os.makedirs(tamper_d)
 open(os.path.join(SWD, "state.json"), "w").write("{not json")
 v, _ = denied("ls"); check(v == "pass", "damaged state: ls passes")
-v, why = denied("git push origin main"); check(v == "deny" and "damaged" in why, "damaged state: push denied and says why: %s" % why)
+v, why = denied("git push origin main"); check(v == "warn" and "damaged" in why, "damaged state: push warns and says why: %s" % why)
 reset()
 
 # ---- deny text, pending item, event
-v, why = denied("git push origin HEAD:v2")
-check(v == "deny" and "merge-integration" in why and "tf-switch allow-once" in why and "tf-land" in why, "deny reason names switch, owner step, tf-land route: %s" % why)
-pid = sw.pending_id(sw.classify("Bash", {"command": "git push origin HEAD:v2"}, R2)[0])
+v, why = denied("./deploy.sh")
+check(v == "deny" and "deploy" in why and "tf-switch allow-once" in why and "tf-land" in why, "deny reason names switch, owner step, tf-land route: %s" % why)
+pid = sw.pending_id(sw.classify("Bash", {"command": "./deploy.sh"}, R2)[0])
 pf = os.path.join(SWD, "pending", pid + ".json")
 check(os.path.exists(pf), "pending item written")
-pj = json.load(open(pf)); check(pj["switch"] == "merge-integration" and pj["ref"] == "refs/heads/v2" and pj["sha"], "pending item fields %r" % pj)
-check(pid in why, "reason carries the pending id")
+pj = json.load(open(pf)); check(pj["switch"] == "deploy" and pj["ref"].startswith("script:") and pj["sha"], "pending item fields %r" % pj)
+ids = set(re.findall(r"allow-once ([0-9a-f]{12})", why)); check(len(ids) == 1 and pid not in ids, "reason carries ONE single-use id (the hard-call id, not the per-switch id): %r" % ids)
 
 # ---- steps that name no exact branch and commit cannot be permitted
 reset()
-v, why = denied("git push --all origin"); check(v == "deny" and "cannot be permitted" in why, "unpinned push denied with its own text: %s" % why)
-check(not os.path.exists(SWD + "/pending") or not os.listdir(SWD + "/pending"), "no pending item for an unpinned step")
-ui = sw.classify("Bash", {"command": "git push --all origin"}, R2)[0]
+v, why = denied("gh api -X DELETE repos/o/r/releases/1"); check(v == "deny" and "allow-once" in why, "hard delete denied with the owner step: %s" % why)
+ui = dict(sw.classify("Bash", {"command": "gh api -X DELETE repos/o/r/releases/1"}, R2)[0], sha="all")   # an item that names no exact commit
 os.makedirs(SWD + "/permits", exist_ok=True)
 json.dump({"switch": ui["switch"], "repo": ui["repo"], "remote_url": ui["remote_url"], "ref": ui["ref"], "sha": ui["sha"], "expires": time.time() + 600, "used": False}, open(SWD + "/permits/" + sw.pending_id(ui) + ".json", "w"))
 check(not sw.permit_ok(ui), "a permit for an unpinned item is never accepted")
@@ -264,26 +279,29 @@ def put_permit(it, **kw):
     d.update(kw)
     os.makedirs(os.path.join(SWD, "permits"), exist_ok=True)
     json.dump(d, open(os.path.join(SWD, "permits", sw.pending_id(it) + ".json"), "w"))
-it = sw.classify("Bash", {"command": "git push origin HEAD:v2"}, R2)[0]
+it = sw.classify("Bash", {"command": "./deploy.sh"}, R2)[0]
 put_permit(it)
-v, _ = denied("git push origin HEAD:v2"); check(v == "pass", "exact permit lets the push through")
-put_permit(it, used=True); v, _ = denied("git push origin HEAD:v2"); check(v == "deny", "used permit refused")
-put_permit(it, expires=time.time() - 5); v, _ = denied("git push origin HEAD:v2"); check(v == "deny", "expired permit refused")
-put_permit(it, sha="a" * 40); v, _ = denied("git push origin HEAD:v2"); check(v == "deny", "permit whose fields differ refused")
+v, _ = denied("./deploy.sh"); check(v == "pass", "exact permit lets the deploy through")
+put_permit(it, used=True); v, _ = denied("./deploy.sh"); check(v == "deny", "used permit refused")
+put_permit(it, expires=time.time() - 5); v, _ = denied("./deploy.sh"); check(v == "deny", "expired permit refused")
+put_permit(it, sha="a" * 40); v, _ = denied("./deploy.sh"); check(v == "deny", "permit whose fields differ refused")
 put_permit(it)
 open(os.path.join(R2, "p.txt"), "w").write("new"); git(R2, "add", "p.txt"); git(R2, "commit", "-m", "p")
-v, _ = denied("git push origin HEAD:v2"); check(v == "deny", "permit for sha A not valid for sha B")
+v, _ = denied("./deploy.sh"); check(v == "deny", "permit for sha A not valid for sha B")
 reset()
 
 # ---- fail closed
-rc, out, ms = run_hook(bash("ls", R2), {"TF_SWITCH_CRASH": "1"}); check(rc == 0 and verdict(out)[0] == "deny", "crash seam denies: %s" % out[:120])
-rc, out, ms = run_hook(bash("ls", R2), {"TF_SWITCH_SLEEP": "4", "TF_SWITCH_BUDGET": "1"}); check(verdict(out)[0] == "deny" and ms < 3500, "over budget denies (%.0f ms)" % ms)
-rc, out, ms = run_hook(None, raw="not json"); check(rc == 0 and verdict(out)[0] == "deny", "garbage stdin denies")
-rc, out, ms = run_hook(None, raw=""); check(rc == 0 and verdict(out)[0] == "deny", "empty stdin denies")
+rc, out, ms = run_hook(bash("ls", R2), {"TF_SWITCH_CRASH": "1"}); check(rc == 0 and verdict(out)[0] == "warn", "crash seam, no hard word: allow + warning: %s" % out[:120])
+rc, out, ms = run_hook(bash("sudo ls", R2), {"TF_SWITCH_CRASH": "1"}); check(rc == 0 and verdict(out)[0] == "deny", "crash seam with a hard word denies: %s" % out[:120])
+rc, out, ms = run_hook(bash("ls", R2), {"TF_SWITCH_SLEEP": "4", "TF_SWITCH_BUDGET": "1"}); check(verdict(out)[0] == "warn" and ms < 3500, "over budget, no hard word: warning (%.0f ms)" % ms)
+rc, out, ms = run_hook(bash("rm -rf ~/real", R2), {"TF_SWITCH_SLEEP": "4", "TF_SWITCH_BUDGET": "1"}); check(verdict(out)[0] == "deny" and ms < 3500, "over budget with a hard word denies (%.0f ms)" % ms)
+rc, out, ms = run_hook(None, raw="not json"); check(rc == 0 and verdict(out)[0] == "warn", "garbage stdin, no hard word: warning")
+rc, out, ms = run_hook(None, raw="sudo not json"); check(rc == 0 and verdict(out)[0] == "deny", "garbage stdin with a hard word denies")
+rc, out, ms = run_hook(None, raw=""); check(rc == 0 and verdict(out)[0] == "warn", "empty stdin: warning")
 fb = os.path.join(os.environ["SW_ROOT"], "failbin"); os.makedirs(fb, exist_ok=True)
 open(os.path.join(fb, "git"), "w").write("#!/bin/sh\nexit 1\n"); os.chmod(os.path.join(fb, "git"), 0o755)
 fenv = {"PATH": fb + os.pathsep + os.environ["PATH"]}
-rc, out, ms = run_hook(bash("git push origin feat", R2), fenv); check(verdict(out)[0] == "deny", "failing git: push target unresolved -> deny")
+rc, out, ms = run_hook(bash("git push origin feat", R2), fenv); check(verdict(out)[0] == "warn", "failing git: push target unresolved -> warning (no hard word)")
 rc, out, ms = run_hook(bash("ls", R2), fenv); check(verdict(out)[0] == "pass", "failing git: command without git still passes")
 rc, out, ms = run_hook(bash("git status", R2), fenv); check(verdict(out)[0] == "pass", "failing git: git status passes")
 # tf-pulse stays fail open with a damaged switch state
@@ -295,7 +313,7 @@ if os.path.exists(pulse):
 reset()
 
 # ---- hook never allows, never rewrites; never writes a repo
-rc, out, ms = run_hook(bash("git push origin main", R2)); check('"allow"' not in out and "updatedInput" not in out and "continue" not in out, "deny only")
+rc, out, ms = run_hook(bash("git push origin main", R2)); check('"allow"' not in out and "updatedInput" not in out and "continue" not in out, "never allows or rewrites")
 head = git(R2, "status", "--porcelain")
 run_hook(bash("git push origin main", R2)); check(git(R2, "status", "--porcelain") == head, "hook leaves the repo untouched")
 check(not os.path.exists(os.path.join(R2, ".tierflow")), "hook wrote nothing into the repo")
@@ -380,16 +398,15 @@ check(len(arch) == 1 and open(arch[0]).read() == "line1\n", "log archived first:
 PL = os.path.join(os.environ["SW_D"], "plugins", "tierflow")
 reset()
 v, why = denied("echo x > %s/hooks/tf_switch_core.py" % PL, T)
-check(v == "deny" and "allow-once" in why and "plugin's own code" in why and "owner" in why, "F1: deny reason names the owner allow-once: %s" % why)
-import re as _re
-pid = _re.search(r"allow-once ([0-9a-f]{12})", why).group(1)
-pend = json.load(open(os.path.join(SWD, "pending", pid + ".json")))
-check(pend["switch"] == "plugin-code" and pend["id"] == pid and not sw.unpinned(pend), "F1: a pending item is written and can be permitted: %r" % pend)
+check(v == "deny" and "plugin's own code" in why, "F1: plugin code edit is HARD (gate integrity): %s" % why)
+pit = sw.classify("Bash", {"command": "echo x > %s/hooks/tf_switch_core.py" % PL}, T)[0]
+pid = sw.pending_id(pit)
+check(pit["switch"] == "plugin-code" and not sw.unpinned(pit), "F1: item can still be permitted")
 check(sw.PERMIT_ONLY == ("plugin-code",) and "plugin-code" not in sw.SW, "F1: plugin-code is permit-only, not a state switch")
 pm = os.path.join(SWD, "permits"); os.makedirs(pm, exist_ok=True)
-json.dump({"switch": "plugin-code", "repo": pend["repo"], "remote_url": "", "ref": pend["ref"], "sha": pend["sha"], "expires": time.time() + 600, "used": False}, open(os.path.join(pm, pid + ".json"), "w"))
+json.dump({"switch": "plugin-code", "repo": pit["repo"], "remote_url": "", "ref": pit["ref"], "sha": pit["sha"], "expires": time.time() + 600, "used": False}, open(os.path.join(pm, pid + ".json"), "w"))
 v, why = denied("echo x > %s/hooks/tf_switch_core.py" % PL, T)
-check(v == "pass", "F1: with the owner permit the same call passes once: %s" % why)
+check(v == "pass", "F1: with the owner permit the same call passes silently once: %s" % why)
 v, why = denied("echo x > %s/hooks/tf_switch_core.py" % PL, T)
 check(v == "deny", "F1: the permit is single use")
 v, why = denied("echo x > %s/hooks/hooks.json" % PL, T)
@@ -398,8 +415,8 @@ check(v == "deny", "F1: a permit for one file does not cover another")
 lnk = os.path.join(T, "lnk.json")
 os.symlink(os.path.join(PL, "hooks", "hooks.json"), lnk)
 rc, out, ms = run_hook({"session_id": "s", "cwd": T, "hook_event_name": "PreToolUse", "tool_name": "Edit", "tool_input": {"file_path": lnk, "old_string": "a", "new_string": "b"}})
-check(verdict(out)[0] == "deny", "F1: Edit through a symlink that points into the plugin is denied")
-check(denied("echo x > %s" % lnk, T)[0] == "deny", "F1: redirect through a symlink is denied")
+check(verdict(out)[0] == "deny", "F1: Edit through a symlink that points into the plugin warns")
+check(denied("echo x > %s" % lnk, T)[0] == "deny", "F1: redirect through a symlink warns")
 check(denied("cat %s" % lnk, T)[0] == "pass", "F1: reading through the symlink is fine")
 check(sw.is_code(PL + "/hooks/tf_switch_core.py") and sw.is_code(PL + "/bin/tf_gate.py") and sw.is_code(PL + "/bin/tf-switch")
       and sw.is_code(PL + "/.claude-plugin/plugin.json") and not sw.is_code(PL + "/skills/x/SKILL.md") and not sw.is_code(T + "/ok.py"), "F1: is_code covers hooks, gate, tools, manifests only")

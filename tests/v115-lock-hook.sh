@@ -92,8 +92,10 @@ def verdict(out):
     if not out.strip(): return "pass", ""
     try:
         h = json.loads(out)["hookSpecificOutput"]
-        if h["permissionDecision"] == "deny" and "updatedInput" not in out and '"allow"' not in out:
+        if h.get("permissionDecision") == "deny" and "updatedInput" not in out and '"allow"' not in out:
             return "deny", h.get("permissionDecisionReason", "")
+        if "permissionDecision" not in h and "updatedInput" not in out and '"allow"' not in out and h.get("additionalContext"):
+            return "warn", h["additionalContext"]   # 1.21 SOFT: allow + one warning line, never an auto-approve
     except Exception:
         pass
     return "bad", out
@@ -107,10 +109,16 @@ def denies(root, cmd, want=None, **kw):
     check(v == "deny", "should DENY %r -> %s [%s]" % (cmd, v, why[:200]))
     if want: check(want in why, "reason for %r lacks %r: %s" % (cmd, want, why[:300]))
     return why
+def warns(root, cmd, want=None, **kw):
+    v, why = call(root, cmd, **kw)
+    check(v == "warn", "should WARN (soft) %r -> %s [%s]" % (cmd, v, why[:200]))
+    if want: check(want in why, "warning for %r lacks %r: %s" % (cmd, want, why[:300]))
+    return why
 def passes(root, cmd, **kw):
     v, why = call(root, cmd, **kw)
     check(v == "pass", "should PASS %r -> %s [%s]" % (cmd, v, why[-500:]))
 PUSH = "git push origin main"
+DEPLOY = "gh release create v1"   # a HARD class (deploy): the lock state and permits still gate it
 # ---- 0. spec test vector for the chain hash
 c1 = {"by": "owner", "from": "on", "prev": "", "seq": 1, "switch": "deploy", "to": "off", "ts": 1766102400.0}
 h1 = led.ledger_hash("", c1)
@@ -118,19 +126,22 @@ check(h1 == "9e2d13800857affd57c9cf9e997a88aa4d657a1ff60a08c42984a0b87a191a89", 
 c2 = {"by": "owner", "from": "0", "prev": h1, "seq": 2, "switch": "spend-cap", "to": "500", "ts": 1766102460.5}
 check(led.ledger_hash(h1, c2) == "89cfe51352cbde9a6b12af92f795166bb4eaeb2fd48f267c9949f7184fed16c1", "ledger hash vector 2")
 # ---- 1. baseline: valid state with merge-main OFF lets the push through; everything else on stays on
-good = mkroot(off=("merge-main",))
-passes(good, PUSH); passes(good, "ls -la")
-denies(good, "git push origin v2", "[merge-integration]")
+good = mkroot(off=("deploy",))
+passes(good, DEPLOY); passes(good, "ls -la")
+denies(good, "gh api -X DELETE repos/o/r/releases/1", "[delete]")
 allon = mkroot()
-denies(allon, PUSH, "[merge-main]"); passes(allon, "ls -la")
+denies(allon, DEPLOY, "[deploy]"); passes(allon, "ls -la")
+warns(allon, PUSH, "protected branch"); warns(allon, "git push origin v2")   # SOFT: merge switches ON still only warn
 # ---- 2. one fault each: ALL ON (push denied, reason names the fault), harmless ls still passes
 def fault(name, mutate, want, **mk):
-    r = mkroot(off=("merge-main",), **mk)
-    passes(r, PUSH)                      # valid before the fault
+    r = mkroot(off=("deploy",), **mk)
+    passes(r, DEPLOY)                    # valid before the fault
     mutate(r)
-    why = denies(r, PUSH, "[merge-main]")
+    why = denies(r, DEPLOY, "[deploy]")
     check("every switch counts as on" in why and want in why, "fault %s: reason lacks %r: %s" % (name, want, why[:300]))
     passes(r, "ls -la")
+    w = warns(r, PUSH)                   # a soft item still goes through, and the warning names the damaged state
+    check("every switch counts as on" in w and want in w, "fault %s: warning lacks %r: %s" % (name, want, w[:300]))
 def symlink_state(r):
     os.rename(os.path.join(r, "state.json"), os.path.join(r, "state.real")); os.symlink("state.real", os.path.join(r, "state.json"))
 fault("symlinked state", symlink_state, "not trusted")
@@ -158,7 +169,7 @@ fault("tampered ledger", tamper, "chain")
 def drop_state(r): os.unlink(os.path.join(r, "state.json"))
 fault("missing state.json", drop_state, "missing")
 def edit_state(r):
-    p = os.path.join(r, "state.json"); d = json.load(open(p)); d["switches"]["merge-main"] = "off"; d["spend_cap"] = 7; json.dump(d, open(p, "w"))
+    p = os.path.join(r, "state.json"); d = json.load(open(p)); d["switches"]["deploy"] = "off"; d["spend_cap"] = 7; json.dump(d, open(p, "w"))
 fault("state differs from ledger", edit_state, "ledger")
 def junk_key(r):
     p = os.path.join(r, "state.json"); d = json.load(open(p)); d["extra"] = 1; json.dump(d, open(p, "w"))
@@ -176,30 +187,40 @@ def put_permit(r, it, expires=None, mode=0o644):
     d = {k: it.get(k, "") for k in ("switch", "repo", "remote_url", "ref", "sha")}
     d.update({"expires": expires if expires is not None else time.time() + 600, "issued": time.time(), "by": "owner"})
     p = os.path.join(r, "permits", core.item_key(it) + ".json"); led.write_json_atomic(p, d, mode); return p
-it = item_for("Bash", {"command": PUSH}, R["R2"], "merge-main")
-r = mkroot(); passes(r, "ls"); denies(r, PUSH, "[merge-main]")
-put_permit(r, it); passes(r, PUSH); denies(r, PUSH, "[merge-main]")   # every permit is single use (1.15 review fix)
-r = mkroot(); put_permit(r, it, expires=time.time() - 5); denies(r, PUSH, "[merge-main]")
-r = mkroot(); p = put_permit(r, it); os.chmod(p, 0o666); denies(r, PUSH, "[merge-main]")
-r = mkroot(used=["used %s abc" % core.item_key(it)]); put_permit(r, it); denies(r, PUSH, "[merge-main]")
-r = mkroot(); put_permit(r, it); os.chmod(os.path.join(r, "permits"), 0o777); denies(r, PUSH, "[merge-main]")
-r = mkroot(flags=("count.log",)); put_permit(r, it); denies(r, PUSH, "append-only")    # damaged state: no permit counts
+it = item_for("Bash", {"command": DEPLOY}, R["R2"], "deploy")
+r = mkroot(); passes(r, "ls"); denies(r, DEPLOY, "[deploy]")
+put_permit(r, it); passes(r, DEPLOY); denies(r, DEPLOY, "[deploy]")   # every permit is single use (1.15 review fix)
+r = mkroot(); put_permit(r, it, expires=time.time() - 5); denies(r, DEPLOY, "[deploy]")
+r = mkroot(); p = put_permit(r, it); os.chmod(p, 0o666); denies(r, DEPLOY, "[deploy]")
+r = mkroot(used=["used %s abc" % core.item_key(it)]); put_permit(r, it); denies(r, DEPLOY, "[deploy]")
+r = mkroot(); put_permit(r, it); os.chmod(os.path.join(r, "permits"), 0o777); denies(r, DEPLOY, "[deploy]")
+r = mkroot(flags=("count.log",)); put_permit(r, it); denies(r, DEPLOY, "append-only")    # damaged state: no permit counts
 pc = item_for("Edit", {"file_path": PR + "/hooks/tf_switch_core.py", "old_string": "a", "new_string": "b"}, R["T"], "plugin-code")
 r = mkroot(); put_permit(r, pc)
 edit = {"file_path": PR + "/hooks/tf_switch_core.py", "old_string": "a", "new_string": "b"}
 v, why = call(r, None, cwd=R["T"], tool="Edit", ti=edit); check(v == "pass", "plugin-code permit should pass once: %s" % why)
 ul = open(os.path.join(r, "used.log")).read(); check(ul.startswith("used %s " % core.item_key(pc)) and ul.endswith("\n"), "used line: %r" % ul)
-v, why = call(r, None, cwd=R["T"], tool="Edit", ti=edit); check(v == "deny" and "[plugin-code]" in why, "second use must deny: %s" % why)
-r = mkroot(); put_permit(r, pc); os.chmod(os.path.join(r, "used.log"), 0o440)        # append impossible -> deny, nothing let through
-v, why = call(r, None, cwd=R["T"], tool="Edit", ti=edit); check(v == "deny", "failed used-append must deny: %s" % v)
+v, why = call(r, None, cwd=R["T"], tool="Edit", ti=edit); check(v == "deny" and "plugin's own code" in why, "second use is denied (gate code is HARD): %s" % why)
+r = mkroot(); put_permit(r, pc); os.chmod(os.path.join(r, "used.log"), 0o440)        # append impossible -> the permit is not used up: warning only
+v, why = call(r, None, cwd=R["T"], tool="Edit", ti=edit); check(v == "deny", "failed used-append: denied (gate code is HARD), no silent pass: %s" % v)
+check(open(os.path.join(r, "used.log")).read() == "", "failed used-append left used.log empty")
 # pending item file (test dir only)
-pend = os.path.join(LKT, "pend"); r = mkroot(pending=pend); denies(r, PUSH)
+pend = os.path.join(LKT, "pend"); r = mkroot(pending=pend); denies(r, DEPLOY)
 pf = os.path.join(pend, core.item_key(it) + ".json"); check(os.path.exists(pf), "pending file missing")
-pd = json.load(open(pf)); check(core.item_key(pd) == core.item_key(it) and pd["switch"] == "merge-main", "pending item fields")
+pd = json.load(open(pf)); check(core.item_key(pd) == core.item_key(it) and pd["switch"] == "deploy", "pending item fields")
+# soft plugin-code: a warning with the owner pre-approval hint, and a pending file the owner can use
+pend2 = os.path.join(LKT, "pend2", "switches", "pending"); r = mkroot(pending=pend2)
+v, why = call(r, None, cwd=R["T"], tool="Edit", ti=edit); check(v == "deny" and "tf-lockctl allow-once" in why, "plugin-code warning names the pre-approval: %s" % why)
+check(os.path.exists(os.path.join(pend2, core.item_key(pc) + ".json")), "plugin-code pending file missing")
 # ---- 4. entry checks
-good = mkroot(off=("merge-main",)); pl = {"session_id": "s", "cwd": R["R2"], "tool_name": "Bash", "tool_input": {"command": "ls"}}
-def deny_all(why, **kw):
-    rc, out, _ = run(pl, **kw); v, t = verdict(out); check(rc == 0 and v == "deny" and why in t, "%s: %s %s" % (why, v, t[:200]))
+good = mkroot(off=("deploy",)); pl = {"session_id": "s", "cwd": R["R2"], "tool_name": "Bash", "tool_input": {"command": "ls"}}
+plh = dict(pl, tool_input={"command": "sudo ls"})     # a HARD word: the fail mode denies only then
+def deny_all(why, hard=False, **kw):
+    # 1.21 fail mode: a setup problem or a crash denies only when a HARD keyword is in the text, else allow + one warning
+    rc, out, _ = run(plh, **kw); v, t = verdict(out); check(rc == 0 and v == "deny" and why in t, "%s: %s %s" % (why, v, t[:200]))
+    if hard:   # loader variables can inject code into the hook: HARD deny even for a harmless command
+        rc, out, _ = run(pl, **kw); v, t = verdict(out); check(rc == 0 and v == "deny" and why in t, "%s (hard even for a soft call): %s %s" % (why, v, t[:200])); return
+    rc, out, _ = run(pl, **kw); v, t = verdict(out); check(rc == 0 and v == "warn" and why in t and "not checked" in t, "%s (soft): %s %s" % (why, v, t[:200]))
 deny_all("not installed", args=[])
 deny_all("not installed", args=["--root"])
 deny_all("not installed", args=["--root", good, "--x"])
@@ -212,13 +233,16 @@ nomark = tempfile.mkdtemp(prefix="lk-", dir="/tmp"); ROOTS.append(nomark); deny_
 deny_all("not set up", args=["--root", os.path.join(nomark, "nope")])
 gw = mkroot(); os.chmod(gw, 0o775); deny_all("private folder", args=["--root", gw])
 bad = mkroot(meta={"junk": 1}); deny_all("unknown keys", args=["--root", bad])
-deny_all("loader variable", root=good, env={"LD_PRELOAD": "/x.so"})
+deny_all("loader variable", hard=True, root=good, env={"LD_PRELOAD": "/x.so"})
+deny_all("loader variable", hard=True, root=good, env={"LD_LIBRARY_PATH": "/x"})
 # macOS strips DYLD_* at exec for SIP-protected interpreters (/usr/bin/python3 and its Xcode target), so the hook never sees it there: the OS already blocks it. Probe the interpreter; assert deny only where the variable survives.
 _pr = subprocess.run([sys.executable, "-IS", "-c", "import os;print(os.environ.get('DYLD_INSERT_LIBRARIES',''))"], capture_output=True, text=True, env={"PATH": os.environ["PATH"], "DYLD_INSERT_LIBRARIES": "/x.dylib"})
-if _pr.stdout.strip() == "/x.dylib": deny_all("loader variable", root=good, env={"DYLD_INSERT_LIBRARIES": "/x.dylib"})
+if _pr.stdout.strip() == "/x.dylib": deny_all("loader variable", hard=True, root=good, env={"DYLD_INSERT_LIBRARIES": "/x.dylib"})
 else: print("note: interpreter strips DYLD_INSERT_LIBRARIES at exec (SIP); hook check not reachable here")
-rc, out, _ = run(None, good, raw="{not json"); check(verdict(out)[0] == "deny", "garbage stdin must deny")
-rc, out, _ = run(None, good, raw="[1]"); check(verdict(out)[0] == "deny", "non-object stdin must deny")
+rc, out, _ = run(None, good, raw="{not json"); check(verdict(out)[0] == "warn", "garbage stdin, no hard word: warning")
+rc, out, _ = run(None, good, raw="sudo {not json"); check(verdict(out)[0] == "deny", "garbage stdin with a hard word must deny")
+rc, out, _ = run(None, good, raw="[1]"); check(verdict(out)[0] == "warn", "non-object stdin, no hard word: warning")
+rc, out, _ = run(None, good, raw='[1, "rm -rf ~/real"]'); check(verdict(out)[0] == "deny", "non-object stdin with a hard word must deny")
 passes(good, "ls")                                                              # the same root, valid: pass
 rc, out, _ = run({"tool_name": "Read", "tool_input": {}, "cwd": "/"}, good); check(rc == 0 and out.strip() == "", "Read tool passes silently")
 # ---- 5. no TF_* variables, no argv when INSTALLED (a stamped copy in its own folder)
@@ -228,12 +252,12 @@ for f in ("tf_lock_hook.py", "tf_lock_core.py", "tf_lock_ledger.py"):
 hp = os.path.join(code, "tf_lock_hook.py"); s = open(hp).read()
 check(s.count("\nINSTALLED = False\n") == 1 and s.count("\nLOCK_ROOT = None\n") == 1 and s.count("\nPY = None\n") == 1 and s.startswith("#!@PY@ -IS\n"), "stamp markers")
 open(hp, "w").write(s.replace("\nINSTALLED = False\n", "\nINSTALLED = True\n").replace("\nLOCK_ROOT = None\n", '\nLOCK_ROOT = "%s"\n' % good).replace('"/usr/local/libexec/tierflow"', '"%s"' % code))
-pl2 = dict(pl); pl2["tool_input"] = {"command": PUSH}
+pl2 = dict(pl); pl2["tool_input"] = {"command": DEPLOY}
 rc, out, dt = run(pl2, args=[], code=hp, env={"TF_STATE": "/nonexistent", "TF_SWITCH_CRASH": "1", "TF_SWITCH_SLEEP": "9", "TF_SWITCH_BUDGET": "0.01"})
 v, t = verdict(out); check(rc == 0 and v == "deny" and dt < 2.5, "installed copy: %s %s %.1fs" % (v, t[:160], dt))   # root files here are not uid 0 -> not trusted
 check("not trusted" in t, "installed copy must expect uid 0: %s" % t[:200])
 rc, out, _ = run(pl2, args=["--root", good], code=hp); v, t = verdict(out)
-check(v == "deny" and "[merge-main]" in t, "installed copy must ignore argv (--root) : %s %s" % (v, t[:160]))
+check(v == "deny" and "[deploy]" in t, "installed copy must ignore argv (--root) : %s %s" % (v, t[:160]))
 rc, out, dt = run(pl, good, env={"TF_STATE": "/nonexistent", "TF_SWITCH_CRASH": "1", "TF_SWITCH_SLEEP": "9"}); check(out.strip() == "" and dt < 2.5, "repo copy reads no TF_* seam")
 # ---- 5b. macOS per-user temp dir (os.confstr(65537)): trusted in repo mode only, never by a stamped INSTALLED copy. confstr is faked so Linux runs it too
 _pu = tempfile.mkdtemp(prefix="lk-pu-"); ROOTS.append(_pu)
@@ -259,20 +283,43 @@ try:
 finally:
     if _cs0 is not None: os.confstr = _cs0
     core._CFG.clear(); core._CFG.update(_cfg0)
+# ---- 5c. the lock reads its own hard list (hard.json next to the core); a copy that is not root-owned is not trusted, the built-in table is used
+_hj = json.load(open(os.path.join(D, "plugins", "tierflow", "policy", "hard.json")))
+_c0 = dict(core._CFG)
+try:
+    core._CFG["installed"] = False; core._p_cfg = None
+    check(core.p_config() == _hj, "repo copy reads policy/hard.json")
+    check(core.p_hard_keyword("sudo ls") == "sudo" and core.p_hard_keyword("rm -rf ~/real") == "delete-data" and core.p_hard_keyword("ls -la") is None, "keywords")
+    core._CFG["installed"] = True; core._p_cfg = None
+    _hd = tempfile.mkdtemp(prefix="lk-hj-", dir="/tmp"); ROOTS.append(_hd); _hp = os.path.join(_hd, "hard.json"); json.dump(_hj, open(_hp, "w"))
+    check(core._p_trusted(_hp) == (os.getuid() == 0), "installed copy trusts hard.json only when root-owned")
+    os.chmod(_hp, 0o666); check(core._p_trusted(_hp) is False, "a group/other-writable hard.json is not trusted")
+    os.symlink(_hp, _hp + ".lnk"); check(core._p_trusted(_hp + ".lnk") is False, "a symlinked hard.json is not trusted")
+    core._p_cfg = None
+    check(core.p_config() is core.P_BUILTIN or core.p_config()["classes"].keys() == _hj["classes"].keys(), "no hard.json: built-in table, never empty")
+    json.dump({"classes": {}}, open(_hp, "w")); check(core._p_valid(json.load(open(_hp))) is False, "a damaged hard.json is refused")
+finally:
+    core._CFG.clear(); core._CFG.update(_c0); core._p_cfg = None
 # ---- 6. classifier fixes against an all-on root
 A = mkroot()
-for c in ("env -S'git push origin main'", "env -S 'git push origin main'", "env --split-string='git push origin main'", "env -iS'git push origin main'",
-          "env --weird-opt git push origin main", "env -S 'bash -c \"git push origin main\"'",
-          "tf-lease once k --probe 'git push origin main' -- echo hi", "tf-lease once k --probe='git push origin main' -- echo hi",
-          "tf-lease once k -- git push origin main",
-          "exec git push origin main", "setsid git push origin main", "setsid -f git push origin main", "flock /tmp/x git push origin main",
-          "flock -n /tmp/x -c 'git push origin main'", "flock -w 5 /tmp/x --command 'git push origin main'", "stdbuf -oL git push origin main",
-          "nice -n 5 git push origin main", "nice git push origin main", "runuser -u bob -- git push origin main",
-          "runuser -l bob -c 'git push origin main'", "runuser bob -c 'git push origin main'", "doas git push origin main",
-          "doas -u bob git push origin main", "su -c 'git push origin main' bob", "sudo -u bob flock /tmp/x git push origin main"):
-    denies(A, c, "[merge-main]")
+WRAP = ("env -S'GH'", "env -S 'GH'", "env --split-string='GH'", "env -iS'GH'",
+        "env --weird-opt GH", "env -S 'bash -c \"GH\"'",
+        "tf-lease once k --probe 'GH' -- echo hi", "tf-lease once k --probe='GH' -- echo hi",
+        "tf-lease once k -- GH",
+        "exec GH", "setsid GH", "setsid -f GH", "flock /tmp/x GH",
+        "flock -n /tmp/x -c 'GH'", "flock -w 5 /tmp/x --command 'GH'", "stdbuf -oL GH",
+        "nice -n 5 GH", "nice GH", "runuser -u bob -- GH",
+        "runuser -l bob -c 'GH'", "runuser bob -c 'GH'", "doas GH",
+        "doas -u bob GH", "su -c 'GH' bob", "sudo -u bob flock /tmp/x GH")
+for c in WRAP:                      # the wrappers cannot hide a HARD item (deploy); sudo and doas add the [sudo] class
+    denies(A, c.replace("GH", DEPLOY), "[deploy]")
+for c in WRAP:                      # and a soft item behind a wrapper is read too (warning), except where sudo/doas make it hard
+    cc = c.replace("GH", "git push origin main")
+    if "sudo" in cc or "doas" in cc: denies(A, cc, "[sudo]")
+    else: warns(A, cc, "protected branch")
+denies(A, "sudo ls", "[sudo]"); denies(A, "doas ls", "[sudo]"); denies(A, "sudo -u bob ls", "[sudo]"); denies(A, "echo hi && sudo ls", "[sudo]")
 for c in ("env -S'echo hi'", "env -iS'ls -la'", "tf-lease once k --probe 'true' -- echo hi", "setsid -f ls", "flock /tmp/x ls", "flock -n /tmp/x -c 'echo ok'",
-          "nice -n 5 ls", "runuser -u bob -- ls", "runuser -l bob -c 'echo hi'", "doas ls", "stdbuf -oL ls", "exec ls", "env -i ls", "su -c 'echo hi' bob"):
+          "nice -n 5 ls", "runuser -u bob -- ls", "runuser -l bob -c 'echo hi'", "stdbuf -oL ls", "exec ls", "env -i ls", "su -c 'echo hi' bob"):
     passes(A, c)
 for c in ("claude --bare -p hi", "claude --settings /tmp/x.json -p hi", "env claude --setting-sources user -p x", "bash -c 'claude --bare'", "CLAUDE_CONFIG_DIR=/tmp/x claude -p hi",
           "python3 -c \"import os; os.system('claude --bare -p x')\""):
@@ -283,14 +330,14 @@ passes(A, "tf-lockctl show")
 # Fable: count.log decides
 today = time.strftime("%Y-%m-%d")
 f3 = mkroot(count=["fable %s s1" % today] * 3); f2 = mkroot(count=["fable %s s1" % today] * 2 + ["fable 2000-01-01 s9"] * 5)
-denies(f3, "tf-fable ask q.txt", "[floor]"); passes(f2, "tf-fable ask q.txt"); passes(f2, "tf-fable status")
-denies(f3, "bash -c 'tf-fable ask q'", "[floor]"); denies(f3, "setsid tf-fable ask q", "[floor]")
-denies(mkroot(flags=("used.log",)), "tf-fable ask q.txt", "append-only")         # count unreadable: no ask
-denies(A, "claude --model fable -p x", "[floor]"); denies(A, "claude --model 'fa''ble' -p x", "[floor]")
+warns(f3, "tf-fable ask q.txt", "used up"); passes(f2, "tf-fable ask q.txt"); passes(f2, "tf-fable status")
+warns(f3, "bash -c 'tf-fable ask q'", "used up"); warns(f3, "setsid tf-fable ask q", "used up")
+warns(mkroot(flags=("used.log",)), "tf-fable ask q.txt", "append-only")         # count unreadable: a warning that names the damaged state
+warns(A, "claude --model fable -p x"); warns(A, "claude --model 'fa''ble' -p x")
 passes(A, "claude --model sonnet -p x")
 for tool, ti, want in (("Agent", {"model": "fable", "prompt": "x"}, True), ("Task", {"subagent_type": "Fable-helper", "prompt": "x"}, True),
                        ("Workflow", {"steps": [{"agent": {"model": "claude-fable-1"}}]}, True), ("Agent", {"model": "sonnet", "prompt": "write about fable"}, False)):
-    v, why = call(A, None, tool=tool, ti=ti); check(v == ("deny" if want else "pass"), "%s %s -> %s %s" % (tool, ti, v, why[:160]))
+    v, why = call(A, None, tool=tool, ti=ti); check(v == ("warn" if want else "pass"), "%s %s -> %s %s" % (tool, ti, v, why[:160]))
 # ---- 7. clean-env git: pinned binary, no GIT_*, no global config
 import subprocess as sp
 seen = {}
@@ -317,26 +364,39 @@ def sub(v):
     if isinstance(v, list): return [sub(x) for x in v]
     return v
 SKIP = {}
-FAIL_CLOSED = {159, 161, 162, 164, 167, 169, 170, 185, 186}
+FAIL_CLOSED = {159, 161, 162, 164, 167, 169, 170, 185, 186}   # git + push text the reader cannot follow: a merge-main item (soft: a warning)
 rows = [json.loads(l) for l in open(os.environ["LK_CORPUS"]) if l.strip()]
-corp = mkroot(); ndeny = npass = 0; bad = []
+def decisions():
+    d = os.path.join(os.path.expanduser("~"), ".claude", "tierflow", "events"); out = []
+    if os.path.isdir(d):
+        for nm in sorted(os.listdir(d)):
+            if nm.endswith(".jsonl"): out += [json.loads(x) for x in open(os.path.join(d, nm)) if x.strip()]
+    return [e for e in out if e.get("event") == "tf.decision"]
+corp = mkroot(); ndeny = npass = nwarn = 0; bad = []
 for row in rows:
     inp = sub(row["input"]); cwd = sub(row["cwd_sub"]) if row.get("cwd_sub") else R[row["cwd"]]
     if row["id"] in SKIP: continue
-    if row["id"] in FAIL_CLOSED:   # 1.15 review fix: `git` plus push text inside quotes, echo, heredocs or comments is denied while merge-main is ON
-        row = dict(row, expect="deny", sw="merge-main")
+    if row["id"] in FAIL_CLOSED:   # 1.15 review fix: `git` plus push text inside quotes, echo, heredocs or comments is flagged while merge-main is ON
+        row = dict(row, expect="warn", sw="merge-main")
     pl = {"session_id": "s-corpus", "cwd": cwd, "hook_event_name": "PreToolUse", "tool_name": row["tool"], "tool_input": inp}
+    nd0 = len(decisions())
     rc, out, _ = run(pl, corp); v, why = verdict(out)
     if rc != 0: bad.append((row["id"], "rc %s" % rc)); continue
-    if row["expect"] == "deny":
+    if row["expect"] == "warn":
+        dd = decisions()[nd0:]
+        if v != "warn": bad.append((row["id"], "want warn got %s %s | %s" % (v, why[:160], json.dumps(inp)[:140]))); continue
+        if not dd or not all(x.get("class") == "soft" and x.get("verdict") == "allow-warn" for x in dd) or row["sw"] not in {x.get("rule") for x in dd}:
+            bad.append((row["id"], "tf.decision lacks rule %s: %r" % (row["sw"], dd))); continue
+        nwarn += 1
+    elif row["expect"] == "deny":
         if v != "deny" or ("[%s]" % row["sw"]) not in why: bad.append((row["id"], "want deny [%s] got %s %s | %s" % (row["sw"], v, why[:120], json.dumps(inp)[:140]))); continue
         ndeny += 1
     else:
         if v != "pass": bad.append((row["id"], "want pass got %s %s | %s" % (v, why[:160], json.dumps(inp)[:140]))); continue
         npass += 1
 for b in bad: print("CORPUS MISMATCH", b)
-check(not bad, "corpus: %d mismatches (ported deny %d, pass %d, skipped %d of %d)" % (len(bad), ndeny, npass, len(SKIP), len(rows)))
-print("corpus ported: %d deny, %d pass, %d skipped of %d rows" % (ndeny, npass, len(SKIP), len(rows)))
+check(not bad, "corpus: %d mismatches (ported deny %d, warn %d, pass %d, skipped %d of %d)" % (len(bad), ndeny, nwarn, npass, len(SKIP), len(rows)))
+print("corpus ported: %d deny, %d warn, %d pass, %d skipped of %d rows" % (ndeny, nwarn, npass, len(SKIP), len(rows)))
 for r in ROOTS:
     shutil.rmtree(r, ignore_errors=True)
 print("lock-hook checks: %d" % N[0])

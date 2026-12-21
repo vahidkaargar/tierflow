@@ -219,14 +219,14 @@ if p.returncode != 0:
 if not p.stdout.strip():
     print("pass"); sys.exit(0)
 h = json.loads(p.stdout)["hookSpecificOutput"]
-print(h["permissionDecision"] + " " + h.get("permissionDecisionReason", ""))
+print(("deny " + h.get("permissionDecisionReason", "")) if h.get("permissionDecision") == "deny" else "warn " + h.get("additionalContext", ""))
 PYEOF
 export SWC
 PCMD="echo x > $D/plugins/tierflow/hooks/hooks.json"
 HK(){ python3 "$SWC/hk.py" "$HOOK" "$PCMD"; }
 out="$(HK)"
-case "$out" in deny*) ok;; *) echo "FAIL: plugin-code edit should be denied first: [$out]"; exit 1;; esac
-has "$out" "allow-once" "plugin-code deny names allow-once"
+case "$out" in deny*) ok;; *) echo "FAIL: plugin-code edit is HARD first (gate integrity): [$out]"; exit 1;; esac
+has "$out" "allow-once" "plugin-code warning names allow-once"
 IDP="$(printf '%s' "$out" | sed -n 's/.*allow-once \([0-9a-f]\{12\}\).*/\1/p' | head -n 1)"
 eq "${#IDP}" "12" "plugin-code pending id found in the deny text"
 rc=0; out="$(SW allow-once "$IDP" </dev/null 2>&1)" || rc=$?
@@ -256,7 +256,7 @@ rc=0; out="$(SW merge-main on --json 2>&1)" || rc=$?
 eq "$rc" "6" "--json on a change refused"
 
 # 11 1.15 lock: NOT installed path is labelled "not locked"; installed path (temp root, test mode) reads through the lock reader
-PUSHJ='{"tool_name":"Bash","tool_input":{"command":"git push origin main"},"cwd":"/tmp"}'
+PUSHJ='{"tool_name":"Bash","tool_input":{"command":"npm publish"},"cwd":"/tmp"}'
 unset TF_LOCK_ROOT TF_LOCK_LIBEXEC TF_LOCKCTL
 has "$(SW show)" "NOT LOCKED" "show says NOT LOCKED without the lock"
 has "$(SW show --json)" '"locked": false' "show --json locked false" || true

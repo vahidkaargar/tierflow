@@ -217,6 +217,19 @@ def log_event(inp, trace, verdict, key, peer, kind, tool, now, aid):
         os.close(fd)
 
 
+def _policy():
+    """policy/tf_policy.py (1.21 soft gates), loaded on demand. None when it cannot load."""
+    try:
+        import importlib.util
+        p = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "policy", "tf_policy.py")
+        sp = importlib.util.spec_from_file_location("tf_policy_hook", os.path.normpath(p))
+        m = importlib.util.module_from_spec(sp)
+        sp.loader.exec_module(m)
+        return m
+    except BaseException:  # noqa: BLE001
+        return None
+
+
 def careful():
     p = read_json(os.path.join(state_dir(), "preset.json"), 4096)
     return bool(p) and p.get("preset") == "careful"
@@ -278,14 +291,10 @@ def handle_pre(inp, now):
         fkey = sha16(rp)
         peer = take_claim("file", fkey, me, trace, now)
         if peer is not None:
-            verdict = "deny" if careful() else "warn"
+            verdict = "warn"   # 1.21: a clash is SOFT in every preset (the careful preset used to deny)
             log_event(inp, trace, verdict, fkey, peer, "file", tool, now, aid)
-            if verdict == "deny":
-                deny_msg = ("TierFlow clash (careful preset): another agent is editing %s right now. Wait for it "
-                            "to finish, or work on a different file." % os.path.basename(rp))
-            else:
-                msgs.append("TierFlow clash: another agent (trace %s) is editing %s right now. Check before you "
-                            "write: you may overwrite its work." % (peer, os.path.basename(rp)))
+            msgs.append("TierFlow clash: another agent (trace %s) is editing %s right now. Check before you "
+                        "write: you may overwrite its work." % (peer, os.path.basename(rp)))
         if deny_msg is None:
             repo = find_repo(os.path.dirname(rp))
             if repo:
@@ -323,6 +332,12 @@ def handle_pre(inp, now):
                                      "permissionDecisionReason": deny_msg}})
     elif msgs:
         text = " ".join(msgs)
+        try:
+            pol = _policy()
+            if pol is not None:
+                pol.log_decision(state_dir(), "tf-clash", tool, s_of(inp.get("session_id")), "", sha16(text))
+        except BaseException:  # noqa: BLE001
+            pass
         emit({"systemMessage": text,
               "hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text}})
 
