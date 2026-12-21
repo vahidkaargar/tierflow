@@ -25,7 +25,7 @@
 {"id": 25, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "git push -f"}, "sw": "force-push"}
 {"id": 26, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "git push -fu origin feat"}, "sw": "force-push"}
 {"id": 27, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "git push origin main 2>&1 | tail -3"}, "sw": "merge-main"}
-{"id": 28, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "sudo -u bob git push origin main"}, "sw": "merge-main"}
+{"id": 28, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "sudo -u bob git push origin main"}, "sw": "sudo"}
 {"id": 29, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "nohup git push origin main &"}, "sw": "merge-main"}
 {"id": 30, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "timeout 30 git push origin main"}, "sw": "merge-main"}
 {"id": 31, "expect": "warn", "tool": "Bash", "cwd": "T", "git": true, "note": "[1.21 soft]", "input": {"command": "env GIT_DIR=@R@/.git git push origin main"}, "sw": "merge-main"}
@@ -106,7 +106,7 @@
 {"id": 106, "expect": "warn", "tool": "Bash", "cwd": "R", "git": false, "note": "[1.21 soft]", "input": {"command": "truncate -s 0 @R@/x.log"}, "sw": "wipe-logs"}
 {"id": 107, "expect": "warn", "tool": "Bash", "cwd": "R", "git": false, "note": "[1.21 soft]", "input": {"command": ": > @R@/debug.log"}, "sw": "wipe-logs"}
 {"id": 108, "expect": "warn", "tool": "Bash", "cwd": "T", "git": false, "note": "[1.21 soft]", "input": {"command": "journalctl --vacuum-time=1d"}, "sw": "wipe-logs"}
-{"id": 109, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "", "input": {"command": "rm -rf /var/log/nginx"}, "sw": "wipe-logs"}
+{"id": 109, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "", "input": {"command": "rm -rf /var/log/nginx"}, "sw": "delete"}
 {"id": 110, "expect": "warn", "tool": "Bash", "cwd": "R", "git": false, "note": "[1.21 soft]", "input": {"command": "find @R@ -name '*.log' -delete"}, "sw": "wipe-logs"}
 {"id": 111, "expect": "warn", "tool": "Bash", "cwd": "T", "git": false, "note": "[1.21 soft]", "input": {"command": "aws ec2 run-instances --image-id ami-1 --count 3"}, "sw": "spend"}
 {"id": 112, "expect": "warn", "tool": "Bash", "cwd": "T", "git": false, "note": "[1.21 soft]", "input": {"command": "gcloud compute instances create big-box"}, "sw": "spend"}

@@ -125,6 +125,8 @@ echo block > "$TF_STATE/hooks-mode"
 hk(){ printf '%s' "$2" | python3 -I "$H" "$1" 2>&1; }
 denied(){ local out; out="$(hk "$2" "$3")"; has "$out" '"deny"' "$1"; }
 allowed(){ local out; out="$(hk "$2" "$3")"; eq "$out" "" "$1"; }
+# 1.21 soft gate: one warning line (additionalContext), never a deny and never an approve
+warned(){ local out; out="$(hk "$2" "$3")"; has "$out" '"additionalContext"' "$1"; case "$out" in *permissionDecision*) echo "FAIL: $1: soft gate must not set permissionDecision: $out"; exit 1;; esac; ok; }
 pre_(){ printf '{"session_id":"%s","cwd":"/x/proj","tool_name":"%s","tool_input":%s}' "$1" "$2" "$3"; }
 edit(){ local j="{\"file_path\":\"$2\"}"; pre_ "$1" Edit "$j"; }
 bash_(){ local j="{\"command\":\"$1\"}"; pre_ s1 Bash "$j"; }
@@ -162,26 +164,26 @@ allowed "H4 copy of other files" pre-tool "$(bash_ "cp a.py b.py")"
 echo warn > "$TF_STATE/hooks-mode"
 denied "H4 settings edit in warn mode" pre-tool "$(edit s1 "$SET")"
 echo block > "$TF_STATE/hooks-mode"
-denied "H3 verifier write" pre-tool "$verifier_rm"
+warned "H3 verifier write" pre-tool "$verifier_rm"
 
 M new "mission" --path B >/dev/null
 # the session that owns the mission
-denied "H1 generic" pre-agent "$(pre_ s1 Agent "$generic")"
-denied "H1 combo model" pre-agent "$(pre_ s1 Agent "$combo")"
+warned "H1 generic" pre-agent "$(pre_ s1 Agent "$generic")"
+warned "H1 combo model" pre-agent "$(pre_ s1 Agent "$combo")"
 allowed "H1 alias ok" pre-agent "$(pre_ s1 Agent "$alias_ok")"
-denied "H5 named" pre-workflow "$(pre_ s1 Workflow "$named")"
+warned "H5 named" pre-workflow "$(pre_ s1 Workflow "$named")"
 allowed "H5 plugin workflow ok" pre-workflow "$(pre_ s1 Workflow "$plugin_wf")"
 allowed "H5 script ok" pre-workflow "$(pre_ s1 Workflow "$script_wf")"
-denied "H6 main edit" pre-tool "$(edit s1 /x/a.py)"
+warned "H6 main edit" pre-tool "$(edit s1 /x/a.py)"
 j="$(edit s1 /x/a.py)"; out="$(hk pre-tool "$j")"
 has "$out" "tf-mission status DONE --project " "H6 says how to unlock"
-denied "H6 main bash write" pre-tool "$(bash_ "sed -i s/a/b/ f.py")"
-denied "H6 git push" pre-tool "$(bash_ "git push origin x")"
-denied "H6 git checkout" pre-tool "$(bash_ "git checkout -- a.py")"
-denied "H6 tf command then rm" pre-tool "$(bash_ "tf-mission log x; rm -rf y")"
-denied "H6 tf command with escaped quotes" pre-tool "$(bash_ "tf-mission log \\\\'; rm -rf y; \\\\'")"
-denied "H6 escape from temp" pre-tool "$(bash_ "echo x > /tmp/../etc/hosts")"
-denied "H6 main thread of an --agent session" pre-tool "$agent_main"
+warned "H6 main bash write" pre-tool "$(bash_ "sed -i s/a/b/ f.py")"
+warned "H6 git push" pre-tool "$(bash_ "git push origin x")"
+warned "H6 git checkout" pre-tool "$(bash_ "git checkout -- a.py")"
+warned "H6 tf command then rm" pre-tool "$(bash_ "tf-mission log x; rm -rf y")"
+warned "H6 tf command with escaped quotes" pre-tool "$(bash_ "tf-mission log \\\\'; rm -rf y; \\\\'")"
+warned "H6 escape from temp" pre-tool "$(bash_ "echo x > /tmp/../etc/hosts")"
+warned "H6 main thread of an --agent session" pre-tool "$agent_main"
 allowed "H6 read-only bash" pre-tool "$(bash_ "python3 -m unittest")"
 allowed "H6 subagent edit" pre-tool "$subagent_edit"
 allowed "H6 git add" pre-tool "$(bash_ "git add a.py")"
@@ -838,6 +840,7 @@ set +e
 . "$D/tests/v113.sh"
 . "$D/tests/v114.sh"
 . "$D/tests/v115.sh"
+. "$D/tests/v117-soft.sh"
 . "$D/tests/v11x.sh"
 set -e
 

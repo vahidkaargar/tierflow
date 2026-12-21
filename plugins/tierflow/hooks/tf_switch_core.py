@@ -117,6 +117,11 @@ EMBED = _L(r"""(?:^|[\"'(\[\s])((?:git|gh|glab|kubectl|helm|terraform|tofu|rm|do
                    r"""wrangler|psql|truncate|journalctl)\s[^\"'\n;)]*)""")
 
 _ev_mod = None
+# commands the policy classifiers look at (keeps the policy module unloaded for every other command: the hook runs on each call)
+POL_BASES = frozenset(("cat head tail less more bat nl tac strings xxd od hexdump base64 cp scp rsync source . grep egrep fgrep rg ag awk sed cut "
+                       "sort jq yq curl openssl ssh-add gpg echo printf print printenv security gh ufw iptables ip6tables iptables-restore "
+                       "ip6tables-restore nft nftables pfctl firewall-cmd pwsh powershell pwsh.exe powershell.exe dsadd dsmod dsrm dsmove "
+                       "dsquery dsget samba-tool").split())
 _pol = None
 _RAW = ""
 
@@ -1366,9 +1371,9 @@ def analyze_seg(seg, prev, ctx, depth, disk):
         return
     base = os.path.basename(cmd0)
     args = words[1:]
-    pol = _policy() if not disk else None
+    pol = _policy() if (not disk and (base in POL_BASES or "-AD" in base or "-ad" in base)) else None
     if pol is not None:
-        eargs = [x for x in (expand(a, ctx) for a in args) if x is not None]
+        eargs = [a if (x := expand(a, ctx)) is None else x for a in args]
         for hcls, hwhy in pol.command_hits(base, eargs):
             ctx.add(hcls, hwhy)
     if not disk and any(_owner_path(rp(expand(a, ctx) or "", ctx)) for a in args if expand(a, ctx)):
@@ -2483,6 +2488,8 @@ def main():
         if warned:
             verdict, text = pol.decide(warned)
             if text:
+                if st.get("problem"):
+                    text += " Switch state is damaged (%s), so every switch counts as on." % st["problem"]
                 for rule in sorted({w["switch"] for w in warned}):
                     pol.log_decision(state_dir(), rule, tool, sid, "; ".join(w["why"] for w in warned if w["switch"] == rule), cmd_hash)
                 emit_warn(text)
