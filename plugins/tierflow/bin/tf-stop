@@ -6,6 +6,7 @@
   tf-stop --status                   say what is stopped (rc 0)
   tf-stop --resume [<session id>]    clear a stop. Needs a person at a terminal who types the word "resume" (rc 6 else)
 
+A coordinator session may clear a guard/budget/coordinator stop with `tf-coord resume --reason "<why>"`; an owner stop stays.
 While a stop file exists, the pulse hook denies every tool call (see hooks/tf-pulse.py) and
 `tf-mission step <id> doing` is refused. An agent may stop, never resume: this stops accidents, not a determined bypass.
 Exit: 0 ok, 6 bad input or refused.

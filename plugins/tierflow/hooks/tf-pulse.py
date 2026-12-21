@@ -239,6 +239,17 @@ def touches_stop(text):
     return False
 
 
+COORD_RESUME = re.compile(r"^\s*(?:\S*/)?tf-coord\s+resume(?:\s+(?:--reason\s+(?:\"[^\"`$\\]*\"|'[^'`$\\]*'|[\w.,-]+)|--session\s+[\w.-]+))+\s*$")
+
+
+def coord_resume(tool, ti):
+    """True for exactly one plain `tf-coord resume --reason ...` Bash call (no shell chaining), so a stop cannot trap the coordinator."""
+    try:
+        return tool == "Bash" and bool(COORD_RESUME.match(str((ti or {}).get("command", ""))))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def protects_stop(tool, ti):
     if tool not in WRITE_TOOLS or not isinstance(ti, dict):
         return False
@@ -344,6 +355,8 @@ def handle(mode, inp, lib, now):
 
     if mode == "pre":
         reason = lib.stopped(sid)
+        if reason and coord_resume(tool, tool_input):   # 1.21: the coordinator may clear a guard/budget stop (tf-coord checks who set it)
+            reason = None
         if reason:
             denied = ("stop", "TierFlow is stopped: %s. Owner resumes with tf-stop --resume." % reason.rstrip("."))
         elif protects_stop(tool, tool_input):
