@@ -10,7 +10,7 @@ fi
 SFT="$(mktemp -d "${TMPDIR:-/tmp}/tfsoft.XXXXXX")"
 mkdir -p "$SFT/home" "$SFT/state" "$SFT/work"
 cat > "$SFT/sf.py" <<'PYEOF'
-import json, os, subprocess, sys
+import json, os, re, subprocess, sys
 D = os.environ["SF_D"]; T = os.environ["SF_T"]
 PL = os.path.join(D, "plugins", "tierflow")
 HOOK = os.path.join(PL, "hooks", "tf-switch.py")
@@ -125,6 +125,13 @@ v, r = hook("Bash", {"command": "ls"}, env={"TF_SWITCH_SLEEP": "3", "TF_SWITCH_B
 v, r = hook(None, None, raw="rm -rf ~/x {"); check(v == "deny", "unparseable + hard word denies")
 v, r = hook(None, None, raw="hello {"); check(v == "warn", "unparseable, no hard word: allow-warn")
 v, r = hook("Bash", {"command": "git push origin main"}, env={"TF_SWITCH_CRASH": "1"}); check(v == "warn", "crash with a soft-class command is allow-warn")
+
+# loader variables: the switch hook denies them even for a harmless command
+for lv in ("LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES"):
+    v, r = hook("Bash", {"command": "ls"}, env={lv: "/x"}); check(v == "deny" and lv in r, "loader variable %s is a HARD deny: %s %s" % (lv, v, r[:100]))
+# a hard deny prints ONE allow-once id (never a second, per-switch one)
+v, r = hook("Bash", {"command": "./deploy.sh"})
+check(v == "deny" and len(set(re.findall(r"allow-once ([0-9a-f]{12})", r))) == 1 and r.count("allow-once") == 1, "one allow-once id for a hard deny: %s" % r[:400])
 
 # ---- SOFT classes: allow + one warning line + tf.decision
 soft("git push origin main", "merge-main")

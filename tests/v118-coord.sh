@@ -70,6 +70,12 @@ out="$(CO resume --reason "guard stop is stale")"
 has "$out" "resumed 1 stop" "guard stop resumed"
 has "$out" "left 1 owner stop" "owner stop kept"
 [ -e "$STOPD/ALL" ] && [ ! -e "$STOPD/s-guard" ] && ok || { echo "FAIL: wrong stop files after resume"; exit 1; }
+printf '{"ts":1,"reason":"loop","by":"loop-guard"}' > "$STOPD/s-loop"
+printf '{"ts":1,"reason":"loop","by":"ladder"}' > "$STOPD/s-ladder"
+printf '{"ts":1,"reason":"owner said stop","by":"owner"}' > "$STOPD/ALL"
+out="$(CO resume --reason "loop stops are stale")"
+has "$out" "resumed 2 stops" "loop-guard and ladder stops resumed"
+[ -e "$STOPD/ALL" ] && [ ! -e "$STOPD/s-loop" ] && [ ! -e "$STOPD/s-ladder" ] && ok || { echo "FAIL: wrong stop files after loop resume"; exit 1; }
 # tf-stop --resume stays owner only (no tty -> rc 6)
 rc=0; out="$(python3 -I "$PL/bin/tf-stop" --resume </dev/null 2>&1)" || rc=$?
 eq "$rc" "6" "tf-stop --resume without a terminal refused"

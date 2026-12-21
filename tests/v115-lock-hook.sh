@@ -217,9 +217,11 @@ check(os.path.isdir(dl) and any('"tf.decision"' in open(os.path.join(dl, x)).rea
 # ---- 4. entry checks
 good = mkroot(off=("deploy",)); pl = {"session_id": "s", "cwd": R["R2"], "tool_name": "Bash", "tool_input": {"command": "ls"}}
 plh = dict(pl, tool_input={"command": "sudo ls"})     # a HARD word: the fail mode denies only then
-def deny_all(why, **kw):
+def deny_all(why, hard=False, **kw):
     # 1.21 fail mode: a setup problem or a crash denies only when a HARD keyword is in the text, else allow + one warning
     rc, out, _ = run(plh, **kw); v, t = verdict(out); check(rc == 0 and v == "deny" and why in t, "%s: %s %s" % (why, v, t[:200]))
+    if hard:   # loader variables can inject code into the hook: HARD deny even for a harmless command
+        rc, out, _ = run(pl, **kw); v, t = verdict(out); check(rc == 0 and v == "deny" and why in t, "%s (hard even for a soft call): %s %s" % (why, v, t[:200])); return
     rc, out, _ = run(pl, **kw); v, t = verdict(out); check(rc == 0 and v == "warn" and why in t and "not checked" in t, "%s (soft): %s %s" % (why, v, t[:200]))
 deny_all("not installed", args=[])
 deny_all("not installed", args=["--root"])
@@ -233,10 +235,11 @@ nomark = tempfile.mkdtemp(prefix="lk-", dir="/tmp"); ROOTS.append(nomark); deny_
 deny_all("not set up", args=["--root", os.path.join(nomark, "nope")])
 gw = mkroot(); os.chmod(gw, 0o775); deny_all("private folder", args=["--root", gw])
 bad = mkroot(meta={"junk": 1}); deny_all("unknown keys", args=["--root", bad])
-deny_all("loader variable", root=good, env={"LD_PRELOAD": "/x.so"})
+deny_all("loader variable", hard=True, root=good, env={"LD_PRELOAD": "/x.so"})
+deny_all("loader variable", hard=True, root=good, env={"LD_LIBRARY_PATH": "/x"})
 # macOS strips DYLD_* at exec for SIP-protected interpreters (/usr/bin/python3 and its Xcode target), so the hook never sees it there: the OS already blocks it. Probe the interpreter; assert deny only where the variable survives.
 _pr = subprocess.run([sys.executable, "-IS", "-c", "import os;print(os.environ.get('DYLD_INSERT_LIBRARIES',''))"], capture_output=True, text=True, env={"PATH": os.environ["PATH"], "DYLD_INSERT_LIBRARIES": "/x.dylib"})
-if _pr.stdout.strip() == "/x.dylib": deny_all("loader variable", root=good, env={"DYLD_INSERT_LIBRARIES": "/x.dylib"})
+if _pr.stdout.strip() == "/x.dylib": deny_all("loader variable", hard=True, root=good, env={"DYLD_INSERT_LIBRARIES": "/x.dylib"})
 else: print("note: interpreter strips DYLD_INSERT_LIBRARIES at exec (SIP); hook check not reachable here")
 rc, out, _ = run(None, good, raw="{not json"); check(verdict(out)[0] == "warn", "garbage stdin, no hard word: warning")
 rc, out, _ = run(None, good, raw="sudo {not json"); check(verdict(out)[0] == "deny", "garbage stdin with a hard word must deny")
