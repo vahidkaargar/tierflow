@@ -22,14 +22,25 @@ def _deny(why):
     try:
         import re
         raw = sys.stdin.buffer.read(8 * 1024 * 1024).decode("utf-8", "replace")
+        try:   # judge the decoded command text, not its JSON escaping
+            parts = [v for v in (json.loads(raw).get("tool_input") or {}).values() if isinstance(v, str)]
+            if parts:
+                raw = "\n".join(parts)
+        except BaseException:  # noqa: BLE001
+            pass
         st = os.lstat(os.path.join(os.path.dirname(os.path.abspath(__file__)), "hard.json"))
         if INSTALLED and (st.st_uid != 0 or st.st_mode & 0o022):
             raise ValueError("hard list not trusted")
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "hard.json"), "r", encoding="utf-8") as f:
             classes = json.load(f)["classes"]
+        need = ("sudo", "delete-data", "deploy", "secrets", "firewall", "ad", "audit-trail", "gate-integrity")
+        if not all(isinstance(classes.get(c), dict) and classes[c].get("keywords") for c in need):
+            raise ValueError("hard list is missing a class or has an empty keyword list")
+        t = re.sub(r"\$'((?:[^'\\]|\\.)*)'", lambda m: re.sub(r"\\(x[0-9A-Fa-f]{1,2}|[0-7]{1,3}|.)", lambda e: (chr(int(e.group(1)[1:], 16)) if e.group(1)[0] == "x" and len(e.group(1)) > 1 else chr(int(e.group(1), 8) & 255) if e.group(1)[0] in "01234567" else e.group(1)), m.group(1)), raw)
+        norm = re.sub(r"[ \t\f\v]+", " ", re.sub(r"[,\[\]]", " ", re.sub(r"[\\'\"]", "", t.replace("\\\n", ""))))
         hard = None
         for cid, spec in classes.items():
-            if any(re.search(p, raw) for p in spec.get("keywords", ())):
+            if any(re.search(p, x) for p in spec.get("keywords", ()) for x in (raw, norm)):
                 hard = cid
                 break
     except BaseException:  # noqa: BLE001  no readable hard list: deny

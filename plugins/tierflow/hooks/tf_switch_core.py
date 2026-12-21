@@ -611,6 +611,9 @@ def mark_permit_used(it):
     try:
         with open(claim, "r", encoding="utf-8") as f:
             d = json.load(f)
+        if d.get("used"):   # spent before: put it back untouched and fail closed
+            os.replace(claim, p)
+            return False
         d["used"] = True
         d["used_ts"] = time.time()
         tmp = p + ".%d.tmp" % os.getpid()

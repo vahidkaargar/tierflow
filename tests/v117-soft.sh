@@ -199,7 +199,7 @@ check(json.loads(out)["hookSpecificOutput"].get("permissionDecision") == "deny",
 PU = os.path.join(PL, "hooks", "tf-pulse.py")
 nd = len(decisions())
 out = run(PU, ["pre"], {"session_id": "s-p", "cwd": R, "tool_name": "Bash", "tool_use_id": "t1", "tool_input": {"command": "rm -f %s/stop/ALL" % S}})
-check(out.strip() and "permissionDecision" not in json.loads(out)["hookSpecificOutput"] and decisions()[nd:][-1]["rule"] == "tf-pulse-guard", "tf-pulse stop-folder guard warns: %s" % out[:200])
+check(out.strip() and json.loads(out)["hookSpecificOutput"].get("permissionDecision") == "deny" and len(decisions()) == nd, "tf-pulse stop-folder guard is HARD (R1 H3): %s" % out[:200])
 print("soft-gate checks: %d" % N[0])
 PYEOF
 _sf_out="$(SF_D="$D" SF_T="$SFT" python3 -I "$SFT/sf.py" 2>&1)"; _sf_rc=$?

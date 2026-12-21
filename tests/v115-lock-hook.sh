@@ -210,10 +210,8 @@ pf = os.path.join(pend, core.item_key(it) + ".json"); check(os.path.exists(pf), 
 pd = json.load(open(pf)); check(core.item_key(pd) == core.item_key(it) and pd["switch"] == "deploy", "pending item fields")
 # soft plugin-code: a warning with the owner pre-approval hint, and a pending file the owner can use
 pend2 = os.path.join(LKT, "pend2", "switches", "pending"); r = mkroot(pending=pend2)
-v, why = call(r, None, cwd=R["T"], tool="Edit", ti=edit); check(v == "warn" and "tf-lockctl allow-once" in why, "plugin-code warning names the pre-approval: %s" % why)
+v, why = call(r, None, cwd=R["T"], tool="Edit", ti=edit); check(v == "deny" and "tf-lockctl allow-once" in why, "plugin-code warning names the pre-approval: %s" % why)
 check(os.path.exists(os.path.join(pend2, core.item_key(pc) + ".json")), "plugin-code pending file missing")
-dl = os.path.join(LKT, "pend2", "events")
-check(os.path.isdir(dl) and any('"tf.decision"' in open(os.path.join(dl, x)).read() and '"plugin-code"' in open(os.path.join(dl, x)).read() for x in os.listdir(dl)), "tf.decision record for plugin-code missing")
 # ---- 4. entry checks
 good = mkroot(off=("deploy",)); pl = {"session_id": "s", "cwd": R["R2"], "tool_name": "Bash", "tool_input": {"command": "ls"}}
 plh = dict(pl, tool_input={"command": "sudo ls"})     # a HARD word: the fail mode denies only then

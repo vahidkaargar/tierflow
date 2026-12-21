@@ -82,11 +82,15 @@ eq "$rc" "6" "tf-stop --resume without a terminal refused"
 rm -f "$STOPD/ALL"
 
 # ---- a stop never traps the coordinator: pulse lets exactly one plain tf-coord resume through
-PUL(){ python3 -c 'import json,sys;print(json.dumps({"session_id":"s-c","cwd":sys.argv[2],"tool_name":"Bash","tool_use_id":"t1","tool_input":{"command":sys.argv[1]}}))' "$1" "$C18/w" | python3 -I "$PULSE" pre 2>&1; }
+PUL(){ python3 -c 'import json,sys;print(json.dumps({"session_id":"s-c","cwd":sys.argv[2],"tool_name":"Bash","tool_use_id":"t1","tool_input":{"command":sys.argv[1]}}))' "$1" "$C18/w" | PATH="${PUL_PATH:-$PL/bin:$PATH}" python3 -I "$PULSE" pre 2>&1; }
 printf '{"ts":1,"reason":"budget","by":"guard"}' > "$STOPD/ALL"
 has "$(PUL "ls")" "permissionDecision" "stopped: a normal call is denied"
 eq "$(PUL 'tf-coord resume --reason "budget refilled"' | grep -c permissionDecision)" "0" "stopped: tf-coord resume passes"
 has "$(PUL 'tf-coord resume --reason x; ls')" "permissionDecision" "stopped: chained resume denied"
+has "$(PUL './tf-coord resume --reason x')" "permissionDecision" "stopped: ./tf-coord is no exemption (R1 H2)"
+has "$(PUL '/tmp/x/tf-coord resume --reason x')" "permissionDecision" "stopped: path-prefixed tf-coord is no exemption (R1 H2)"
+mkdir -p "$C18/fakebin"; printf '#!/bin/sh\nexit 0\n' > "$C18/fakebin/tf-coord"; chmod +x "$C18/fakebin/tf-coord"
+has "$(PUL_PATH="$C18/fakebin:$PL/bin:$PATH" PUL 'tf-coord resume --reason x')" "permissionDecision" "stopped: a planted tf-coord earlier on PATH is no exemption (R1 H2)"
 has "$(PUL 'tf-coord resume --reason "$(id)"')" "permissionDecision" "stopped: substitution in resume denied"
 rm -f "$STOPD/ALL"
 
