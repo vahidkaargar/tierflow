@@ -844,6 +844,7 @@ set +e
 . "$D/tests/v118-coord.sh"
 . "$D/tests/v119-policy-drift.sh"
 . "$D/tests/v120-soft-r1.sh"
+. "$D/tests/v121-soft-r2.sh"
 . "$D/tests/v11x.sh"
 set -e
 

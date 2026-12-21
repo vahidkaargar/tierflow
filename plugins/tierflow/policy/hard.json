@@ -4,7 +4,7 @@
  "classes": {
   "sudo": {
    "keywords": [
-    "(?:^|[;&|(`\\s])(?:sudo|doas)(?:\\s|$)"
+    "(?:^|[;&|(`\\s=)'\\\"])(?:sudo|doas)(?=[\\s;&|)`'\\\"]|$)"
    ]
   },
   "delete-data": {
@@ -32,12 +32,17 @@
     "\\bwrangler\\s+(?:deploy|publish)\\b",
     "\\bgh\\s+release\\s+create\\b",
     "\\bvercel\\b[^\\n]*--prod\\b",
+    "\\b(?:npm|pnpm|yarn|bun)\\b[^\\n;&|]{0,80}?\\bpublish(?![-\\w.])(?![^\\n]*--dry-run)",
+    "\\bkubectl\\b[^\\n;&|]{0,80}?\\b(?:apply|rollout)\\b",
+    "\\bdocker\\b[^\\n;&|]{0,60}?\\s--push\\b",
+    "\\bcap\\s+(?:\\S+\\s+)?deploy(?!:(?:check|test|lint|dry|plan|status|verify|validate)|[\\w-])",
+    "\\b(?:ba|z|da|k)?sh\\s+(?:-\\S+\\s+)*[\\w./~$-]*?\\b(?:deploy|release|publish)(?![-_.]?(?:check|checks|test|tests|lint|dry|dryrun|plan|status|verify|validate|help|docs?|list|diff|preview|info|notes|changelog)\\b)[-\\w./]*",
     "(?:^|[\\s/])deploy(?![-_.]?(?:check|checks|test|tests|lint|dry|dryrun|plan|status|verify|validate|help|docs?|list|diff|preview|info|notes)\\b)[-_.\\w]*\\.sh\\b"
    ]
   },
   "secrets": {
    "keywords": [
-    "(?:^|[\\s/='\\\"])\\.env(?:\\.(?!example|sample|template|dist)[\\w.-]+)?(?![\\w.-])",
+    "(?:^|[\\s/='\\\"])\\.env(?:rc(?![\\w.-])|\\.(?!example|sample|template|dist)[\\w.-]+)?(?![\\w.-])",
     "\\bid_(?:rsa|dsa|ecdsa|ed25519)\\b(?!\\.pub)",
     "\\.(?:pem|p12|pfx)\\b",
     "\\.netrc\\b",
@@ -81,9 +86,14 @@
     "curl",
     "openssl",
     "ssh-add",
-    "gpg"
+    "gpg",
+    "tar",
+    "zip",
+    "7z",
+    "7za"
    ],
    "file_names": [
+    "^\\.envrc$",
     "^\\.env(?:\\.(?!example$|sample$|template$|dist$)[\\w.-]+)?$",
     "^id_(?:rsa|dsa|ecdsa|ed25519)$",
     ".*\\.(?:pem|p12|pfx|jks|keystore)$",
@@ -99,7 +109,7 @@
   },
   "firewall": {
    "keywords": [
-    "(?:^|[;&|(`\\s])(?:ufw|iptables|ip6tables|nft|pfctl|firewall-cmd)\\s"
+    "(?:^|[;&|(`\\s=)'\\\"])(?:ufw|iptables|ip6tables|nft|pfctl|firewall-cmd)\\s"
    ],
    "commands": [
     "ufw",
@@ -161,11 +171,13 @@
   },
   "audit-trail": {
    "keywords": [
-    "\\b(?:rm|shred|truncate|unlink)\\b[^\\n]*(?:\\.claude/tierflow|\\$\\{?TF_STATE\\}?)[^\\n]*/events\\b"
+    "\\b(?:rm|shred|truncate|unlink)\\b[^\\n]*(?:\\.claude/tierflow|\\$\\{?TF_STATE\\}?)[^\\n]*/events\\b",
+    "\\b(?:rm|mv|shred|unlink|rmdir|rmtree|rmSync|rmdirSync|unlinkSync|renameSync)\\b[^\\n]*(?:\\.claude/tierflow|\\$\\{?TF_STATE\\}?)(?![\\w-])"
    ]
   },
   "gate-integrity": {
    "keywords": [
+    "(?:^|[\\s;&|(`=])(?:LD_PRELOAD|LD_AUDIT|DYLD_[A-Z_]+)=",
     "\\btf-(?:switch|lockctl)(?:\\.py)?\\s+(?:on|off|preset|allow-once|cap|repair|passphrase|init|set|protected)\\b",
     "(?:\\.claude/tierflow|\\$\\{?TF_STATE\\}?)/(?:switches|permits|stop)\\b",
     "(?:>|\\btee\\b|\\bsed\\s+-\\S*i|\\bmv\\b|\\bcp\\b|\\brm\\b|\\btruncate\\b|\\bln\\b|\\binstall\\b|\\bchmod\\b|\\bunlink\\b|\\bshred\\b|open\\(|\\bwrite\\w*)[^\\n]*(?:tierflow/(?:policy|hooks)\\b|hooks\\.json|tf_policy|hard\\.json|tf_switch_core|tf_lock_core|tf_lock_hook|tf_lock_ledger|tf-lockctl|\\.local/share/tierflow|libexec/tierflow|(?:^|[\\s/])lock/tf_)"
