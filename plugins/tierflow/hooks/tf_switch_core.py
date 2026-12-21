@@ -2504,10 +2504,9 @@ def main():
                 use_permit(hid)
                 log_event(sid, tool, [dict(hid, why="owner allow-once " + item_key(hid))], st, cmd_hash)
                 os._exit(0)
-            if hid is None:
-                for it in denied:
-                    if it["switch"] in SW and it["switch"] not in ("spend",) and not unpinned(it):
-                        write_pending(it, cmd_txt, sid)
+            for it in denied:   # pending files stay (tf-land reads them); only ONE id is printed, and every permit is single use
+                if it["switch"] in SW and it["switch"] not in ("spend",) and not unpinned(it):
+                    write_pending(it, cmd_txt, sid)
             hint = ""
             if hid is not None:
                 hint = (" Owner can allow this one exact call once (1 hour, single use) with `tf-switch allow-once %s`; then repeat the same call."
