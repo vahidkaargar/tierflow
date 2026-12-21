@@ -53,7 +53,7 @@ printf 'import os\nos.system("git -C %s push origin main")\n' "$R" > "$TD/bad.py
 export SW_HOOK="$HOOK" SW_LAND="$LAND" SW_CORPUS="$CORPUS" SW_R="$R" SW_R2="$R2" SW_R3="$R3" SW_R4="$R4" SW_R5="$R5" SW_R6="$R6" SW_T="$TD" SW_B="$B" SW_ROOT="$SWT" SW_D="$D"
 
 cat > "$SWT/h.py" <<'PYEOF'
-import importlib.machinery, importlib.util, json, os, subprocess, sys, time
+import re, importlib.machinery, importlib.util, json, os, subprocess, sys, time
 HOOK = os.environ["SW_HOOK"]; LAND = os.environ["SW_LAND"]
 n = 0
 def check(cond, msg):
@@ -262,7 +262,7 @@ pid = sw.pending_id(sw.classify("Bash", {"command": "./deploy.sh"}, R2)[0])
 pf = os.path.join(SWD, "pending", pid + ".json")
 check(os.path.exists(pf), "pending item written")
 pj = json.load(open(pf)); check(pj["switch"] == "deploy" and pj["ref"].startswith("script:") and pj["sha"], "pending item fields %r" % pj)
-check(pid in why, "reason carries the pending id")
+ids = set(re.findall(r"allow-once ([0-9a-f]{12})", why)); check(len(ids) == 1 and pid not in ids, "reason carries ONE single-use id (the hard-call id, not the per-switch id): %r" % ids)
 
 # ---- steps that name no exact branch and commit cannot be permitted
 reset()
