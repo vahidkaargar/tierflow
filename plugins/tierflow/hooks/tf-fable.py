@@ -116,6 +116,34 @@ def agent_pins_fable(name, cwd):
     return False
 
 
+def _policy():
+    """policy/tf_policy.py (1.21 soft gates), loaded on demand. None when it cannot load."""
+    try:
+        import importlib.util
+        p = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "policy", "tf_policy.py")
+        sp = importlib.util.spec_from_file_location("tf_policy_hook", os.path.normpath(p))
+        m = importlib.util.module_from_spec(sp)
+        sp.loader.exec_module(m)
+        return m
+    except BaseException:  # noqa: BLE001
+        return None
+
+
+def hard_word(raw):
+    """Fail mode: when the check itself broke, deny only if a HARD keyword is in the call text (no policy: deny)."""
+    pol = _policy()
+    if pol is None:
+        return "unknown"
+    try:
+        import json
+        d = json.loads(raw)
+        ti = d.get("tool_input") if isinstance(d, dict) else None
+        txt = "\n".join(str(v) for v in ti.values() if isinstance(v, str)) if isinstance(ti, dict) else ""
+    except BaseException:  # noqa: BLE001
+        txt = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+    return pol.hard_keyword(txt)
+
+
 def decide(raw):
     """-> a plain reason to deny, or None to stay silent. May raise: the caller turns any error into a deny."""
     import json
@@ -163,18 +191,35 @@ def main(argv):
     low = raw.lower()
     if WORD not in low and b'"agent"' not in low and b'"task"' not in low and not (b"claude" in low and b"model" in low and (b"$" in low or b"base64" in low)):
         return 0
+    failed = False
     try:
         reason = decide(raw)
-    except BaseException as e:  # noqa: BLE001  fail closed after a match
-        reason = "TierFlow blocked this call: the Fable check could not finish (%s) and it stops when it cannot be sure." % type(e).__name__
+    except BaseException as e:  # noqa: BLE001  1.21: deny after a crash only when a HARD keyword is in the text
+        failed = True
+        reason = "TierFlow: the Fable check could not finish (%s)." % type(e).__name__
     if reason:
-        try:
-            log_event({"verdict": "deny"})
-        except BaseException:  # noqa: BLE001  the deny stands even when the log cannot be written
-            pass
         import json
-        sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                                            "permissionDecisionReason": reason}}))
+        hard = hard_word(raw) if failed else None
+        if hard:
+            try:
+                log_event({"verdict": "deny"})
+            except BaseException:  # noqa: BLE001
+                pass
+            sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                                                "permissionDecisionReason": reason + " The text holds a hard-class word (%s), so it stops when it cannot be sure." % hard}}))
+            return 0
+        try:
+            log_event({"verdict": "warn"})
+        except BaseException:  # noqa: BLE001
+            pass
+        try:
+            pol = _policy()
+            if pol is not None:
+                pol.log_decision(os.environ.get("TF_STATE") or os.path.expanduser("~/.claude/tierflow"), "tf-fable-check" if failed else "tf-fable", "", "", "")
+        except BaseException:  # noqa: BLE001
+            pass
+        text = reason.replace("TierFlow blocked this call:", "TierFlow warning:") + (" Allowed, and noted in the decision log." if not failed else " The call was not checked; nothing in it is in a hard class.")
+        sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text}}))
     return 0
 
 

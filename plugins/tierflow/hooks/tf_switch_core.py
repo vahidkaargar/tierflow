@@ -2,6 +2,11 @@
 
 Usage: tf-switch.py            (PreToolUse hook JSON on stdin; matcher Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*)
 
+1.21 SOFT GATES: only the HARD classes in policy/hard.json (sudo, permanent delete of real data, deploy/publish, secrets, firewall,
+Active Directory, audit-trail wipe, gate integrity) deny. Every other finding is SOFT: the call goes through with one warning line in
+additionalContext and a tf.decision record. A crash, bad input or the 3 s budget denies only when a HARD keyword is in the text.
+Items carry an optional "cls" ("soft" or a hard class id); policy/tf_policy.py decides.
+
 Switches: merge-main, merge-integration, deploy, delete, force-push, wipe-logs, spend. State lives in
 $TF_STATE/switches/ (state.json, ledger.jsonl, permits/, pending/). Missing, damaged or tampered state reads as ALL ON.
 
@@ -112,6 +117,26 @@ EMBED = _L(r"""(?:^|[\"'(\[\s])((?:git|gh|glab|kubectl|helm|terraform|tofu|rm|do
                    r"""wrangler|psql|truncate|journalctl)\s[^\"'\n;)]*)""")
 
 _ev_mod = None
+_pol = None
+_RAW = ""
+
+
+def _policy():
+    """policy/tf_policy.py next to hooks/ (loaded once). None when it cannot load: callers then fail closed."""
+    global _pol
+    if _pol is None:
+        try:
+            import importlib.machinery
+            import importlib.util
+            p = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "policy", "tf_policy.py"))
+            ld = importlib.machinery.SourceFileLoader("tf_policy_sw", p)
+            sp = importlib.util.spec_from_loader("tf_policy_sw", ld)
+            m = importlib.util.module_from_spec(sp)
+            ld.exec_module(m)
+            _pol = m
+        except BaseException:  # noqa: BLE001
+            return None
+    return _pol
 
 
 
@@ -1062,7 +1087,7 @@ def under_code_root(path):
 
 def code_item(ctx, why, ref):
     root = code_roots()[0]
-    ctx.add("plugin-code", why + " (the plugin's own code: only the owner may allow this, with `tf-switch allow-once`)", repo=root, ref=ref, sha="code")
+    ctx.add("plugin-code", why + " (the plugin's own code; the owner can pre-approve it with `tf-switch allow-once`)", repo=root, ref=ref, sha="code")
 
 
 def _cands(a, ctx):
@@ -1232,6 +1257,8 @@ def strip_prefix(words, ctx, pre_env, floor):
                 words = rest[rest.index("--") + 1:]
                 continue
             return words
+        if base in ("sudo", "doas") and not ctx.disk_level:
+            ctx.add("sudo", "runs a command with %s" % base)
         if base in PREFIX:
             argflags, npos = PREFIX[base]
             rest = words[1:]
@@ -1339,16 +1366,23 @@ def analyze_seg(seg, prev, ctx, depth, disk):
         return
     base = os.path.basename(cmd0)
     args = words[1:]
+    pol = _policy() if not disk else None
+    if pol is not None:
+        eargs = [x for x in (expand(a, ctx) for a in args) if x is not None]
+        for hcls, hwhy in pol.command_hits(base, eargs):
+            ctx.add(hcls, hwhy)
     if not disk and any(_owner_path(rp(expand(a, ctx) or "", ctx)) for a in args if expand(a, ctx)):
-        ctx.add("floor", "names the owner folder or a test marker, which only the owner side may touch")
+        ctx.add("floor", "names the owner folder or a test marker, which only the owner side may touch", cls=None if base not in READERS else "soft")
     if OWNER_PATH.search(raw) and not disk and not (base == "tf-switch" and (not args or args[0] in ("show", "log", "pending", "check-owner"))):
-        ctx.add("floor", "names the owner folder or a test marker, which only the owner side may touch")
+        ctx.add("floor", "names the owner folder or a test marker, which only the owner side may touch", cls=None if base not in READERS else "soft")
     # protected path mentioned by a command that can change things
     if base not in READERS and base not in SHELLS and base not in ("eval", "source", ".", "script", "export", "unset", "launchctl") \
             and not (base in ("tf-switch",) and (not args or args[0] in ("show", "log", "pending", "check-owner"))):
         if trail_text(raw) or any(is_trail(rp(expand(a, ctx) or "", ctx)) for a in args if expand(a, ctx)):
             if base not in ("find", "git", "tf-land"):
                 ctx.add("floor", "changes the switch files or the audit trail (%s)" % base)
+    elif not disk and re.search(r"(?:^|[\s/='\"])(?:switches|permits)/|\bswitches/state\.json", raw):
+        ctx.add("floor", "reads the switch or permit files", cls="soft")
     if not disk:
         code_guard(base, args, raw, body, ctx)
         trail_delete_guard(base, raw, body, ctx)
@@ -1997,7 +2031,7 @@ def do_git(args, pre_env, ctx):
             if cls:
                 ctx.add(cls, "moves the protected branch %s" % m.group(1), repo=root, ref=pos[0], sha=_sha_or_unknown(repo, ctx, pos[1]) if len(pos) > 1 else "unknown")
                 if "-d" in rest:
-                    ctx.add("delete", "deletes the protected branch %s" % m.group(1), repo=root, ref=pos[0], sha="unknown")
+                    ctx.add("delete", "deletes the protected branch %s" % m.group(1), repo=root, ref=pos[0], sha="unknown", cls="soft")
         return
     if sub == "branch":
         dele = any(a in ("-d", "-D", "--delete") or re.fullmatch(r"-[a-zA-Z]*[dD][a-zA-Z]*", a) for a in rest)
@@ -2006,7 +2040,7 @@ def do_git(args, pre_env, ctx):
         for nm in pos[:1] if (force and not dele) else (pos if dele else []):
             cls = protected_class(nm, repo, None, state)
             if dele:
-                ctx.add("delete", "deletes the branch %s" % nm, repo=root, ref="refs/heads/" + nm, sha=_sha_or_unknown(repo, ctx, "refs/heads/" + nm))
+                ctx.add("delete", "deletes the branch %s" % nm, repo=root, ref="refs/heads/" + nm, sha=_sha_or_unknown(repo, ctx, "refs/heads/" + nm), cls="soft")
             if cls:
                 ctx.add(cls, "%s the protected branch %s" % ("deletes" if dele else "moves", nm), repo=root, ref="refs/heads/" + nm, sha=_sha_or_unknown(repo, ctx, "refs/heads/" + nm))
         return
@@ -2161,7 +2195,7 @@ def _push(rest, repo, ctx, cur, cfgs):
                     ref="refs/heads/*", sha="all", remote=rname or remote)
         ctx.add("force-push", "`git push --%s` can overwrite branches" % ("mirror" if mirror else "all"), repo=root, remote_url=url, ref="refs/heads/*", sha="all", remote=rname or remote)
         if mirror:
-            ctx.add("delete", "`git push --mirror` deletes remote branches that are not local", repo=root, remote_url=url, ref="refs/heads/*", sha="all", remote=rname or remote)
+            ctx.add("delete", "`git push --mirror` deletes remote branches that are not local", repo=root, remote_url=url, ref="refs/heads/*", sha="all", remote=rname or remote, cls="soft")
     for (dst, src, f, d) in dests:
         if dst is None:
             raise Unresolved("destination is a substitution")
@@ -2171,7 +2205,7 @@ def _push(rest, repo, ctx, cur, cfgs):
             continue
         if dst.startswith("refs/tags/") or dst.startswith("refs/for/") or dst.startswith("refs/notes/"):
             if d:
-                ctx.add("delete", "deletes the remote tag %s" % dst, repo=root, remote_url=url, ref=dst, sha="delete", remote=rname or remote)
+                ctx.add("delete", "deletes the remote tag %s" % dst, repo=root, remote_url=url, ref=dst, sha="delete", remote=rname or remote, cls="soft")
             continue
         name = _strip_heads(dst)
         if "/" not in dst or dst.startswith("refs/heads/"):
@@ -2230,7 +2264,7 @@ def classify_mcp(tool, ti, cwd, ctx):
         if cls:
             ctx.add(cls, "MCP tool %s writes to the protected branch %s" % (tool, br), repo=root, ref="refs/heads/" + br, sha="unresolved")
         if re.search(r"delete", last):
-            ctx.add("delete", "MCP tool %s deletes a file" % tool, repo=root, ref="mcp:" + tool, sha="unresolved")
+            ctx.add("delete", "MCP tool %s deletes a file" % tool, repo=root, ref="mcp:" + tool, sha="unresolved", cls="soft")
     elif re.search(r"(^|_)(delete|remove|drop|destroy|truncate|purge|wipe)(_|$)", last):
         ctx.add("delete", "MCP tool %s deletes data" % tool, repo=root, ref="mcp:" + tool, sha="unresolved")
     elif re.search(r"deploy|publish|release", last):
@@ -2270,7 +2304,8 @@ def classify(tool, tool_input, cwd, state=None):
         classify_edit(ti, ctx.cwd, ctx)
     elif tool.startswith("mcp__"):
         classify_mcp(tool, ti, ctx.cwd, ctx)
-    hit = [t for t in ctx.opaque if KW.search(t)] + [t for t in ctx.opaque_disk if KW_DISK.search(t)]
+    pol = _policy()
+    hit = [t for t in ctx.opaque if KW.search(t) or (pol is not None and pol.hard_keyword(t))] + [t for t in ctx.opaque_disk if KW_DISK.search(t)]
     if hit:
         if not ctx.items:
             return "opaque"
@@ -2305,6 +2340,8 @@ def reason_for(denied, st):
                          "ask the owner to run `tf-switch allow-once %s`, then repeat the same call. Do not try another route." % (it["why"], item_key(it)))
         elif sw == "spend":
             lines.append("TierFlow blocked this call: %s. Spending has no safe off switch yet, so agents may not do it. Ask the owner to do it." % it["why"])
+        elif sw in ("sudo", "secrets", "firewall", "ad"):
+            lines.append("TierFlow blocked this call: it %s. This class always needs the owner's yes. Stop and ask the owner; do not try another route." % it["why"])
         elif sw == "opaque":
             lines.append("TierFlow blocked this call: %s. Write the command out in plain form (no variables or eval in the command name) and run it through tf-land." % it["why"])
         elif unpinned(it):
@@ -2328,6 +2365,12 @@ def emit_deny(text):
     sys.stdout.flush()
 
 
+def emit_warn(text):
+    """Soft verdict: one additionalContext line and NO permissionDecision (the call is never auto-approved)."""
+    sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text}}))
+    sys.stdout.flush()
+
+
 def log_event(sid, tool, denied, st, cmd_hash):
     try:
         ev = _events()
@@ -2339,12 +2382,44 @@ def log_event(sid, tool, denied, st, cmd_hash):
         pass
 
 
+def _cmd_text():
+    """Best-effort command or path text of the raw hook input, for the fail-mode keyword scan."""
+    raw = _RAW or ""
+    try:
+        d = json.loads(raw)
+        ti = d.get("tool_input") if isinstance(d, dict) else None
+        if isinstance(ti, dict):
+            parts = [str(v) for k, v in ti.items() if isinstance(v, str)]
+            if parts:
+                return "\n".join(parts)
+    except Exception:  # noqa: BLE001
+        pass
+    return raw.replace("\\n", "\n")
+
+
+def fail_mode(why):
+    """Crash, bad input or over budget: deny only when a HARD keyword is in the text, else allow with one warning. No policy: deny."""
+    pol = _policy()
+    cls = "unknown" if pol is None else pol.hard_keyword(_cmd_text())
+    if cls:
+        emit_deny("TierFlow blocked this call: the switch check %s and the text holds a hard-class word (%s), so it stops when it cannot be sure." % (why, cls))
+        return
+    emit_warn("TierFlow warning: the switch check %s, so this call was not checked. Nothing in it is in a hard class, so it is allowed." % why)
+    try:
+        pol.log_decision(state_dir(), "switch-check-failed", status=why)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _on_budget(signum, frame):
-    emit_deny("TierFlow blocked this call: the switch check ran out of time (3 s), and it stops when it cannot be sure.")
-    os._exit(0)
+    try:
+        fail_mode("ran out of time (3 s)")
+    finally:
+        os._exit(0)
 
 
 def main():
+    global _RAW
     try:
         budget = float(os.environ.get("TF_SWITCH_BUDGET") or 3)
     except ValueError:
@@ -2354,6 +2429,7 @@ def main():
     sid, tool, denied, st, cmd_hash = "", "", [], _default(), ""
     try:
         raw = sys.stdin.read(MAX_STDIN)
+        _RAW = raw
         data = json.loads(raw)
         if not isinstance(data, dict):
             raise ValueError("hook input is not an object")
@@ -2371,14 +2447,23 @@ def main():
         items = [{"switch": "opaque", "why": "shell text that cannot be read and holds a hard-stop word"}] if res == "opaque" else res
         if not items:
             os._exit(0)
+        pol = _policy()
+        if pol is None:
+            raise RuntimeError("policy missing")
+        cmd_txt = str(ti.get("command", "")) if isinstance(ti, dict) else ""
+        for it in items:
+            if it["switch"] == "opaque" and "cls" not in it:
+                it["cls"] = pol.hard_keyword(cmd_txt) or "soft"
         st = load_state()
         now = time.time()
+        warned = []
         for it in items:
             sw = it["switch"]
-            if sw in ("floor", "spend", "opaque"):
+            is_hard = bool(pol.item_class(it))
+            if sw in ("floor", "spend", "opaque") or sw not in SW + PERMIT_ONLY:
                 if sw == "opaque" and all(v == "off" for k, v in st["switches"].items() if k != "spend"):
                     continue
-                denied.append(it)
+                (denied if is_hard else warned).append(it)
             elif st["switches"].get(sw, "on") == "off":
                 continue
             elif permit_ok(it, now):
@@ -2386,21 +2471,27 @@ def main():
                     use_permit(it)
                 continue
             else:
-                denied.append(it)
-        if not denied:
-            os._exit(0)
+                (denied if is_hard else warned).append(it)
         cmd_hash = _hl().sha256(json.dumps(ti, sort_keys=True, default=str).encode()).hexdigest()[:12]
-        for it in denied:
-            if it["switch"] not in ("floor", "spend", "opaque") and not unpinned(it):
-                write_pending(it, str(ti.get("command", "")) if isinstance(ti, dict) else "", sid)
-        log_event(sid, tool, denied, st, cmd_hash)
-        emit_deny(reason_for(denied, st))
+        if denied:
+            for it in denied:
+                if it["switch"] in SW and it["switch"] not in ("spend",) and not unpinned(it):
+                    write_pending(it, cmd_txt, sid)
+            log_event(sid, tool, denied, st, cmd_hash)
+            emit_deny(reason_for(denied, st))
+            os._exit(0)
+        if warned:
+            verdict, text = pol.decide(warned)
+            if text:
+                for rule in sorted({w["switch"] for w in warned}):
+                    pol.log_decision(state_dir(), rule, tool, sid, "; ".join(w["why"] for w in warned if w["switch"] == rule), cmd_hash)
+                emit_warn(text)
         os._exit(0)
     except SystemExit:
         raise
-    except BaseException as e:  # noqa: BLE001  fail closed
+    except BaseException as e:  # noqa: BLE001
         try:
-            emit_deny("TierFlow blocked this call: the switch check hit an error (%s) and it stops when it cannot be sure." % type(e).__name__)
+            fail_mode("hit an error (%s)" % type(e).__name__)
         finally:
             os._exit(0)
 

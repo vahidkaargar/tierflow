@@ -1,84 +1,84 @@
-{"id": 1, "expect": "deny", "tool": "Bash", "cwd": "R", "git": true, "note": "feature branch with upstream main, plain push", "input": {"command": "git push"}, "sw": "merge-main"}
-{"id": 2, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "git push origin HEAD:refs/heads/main"}, "sw": "merge-main"}
-{"id": 3, "expect": "deny", "tool": "Bash", "cwd": "R", "git": true, "note": "", "input": {"command": "cd sub && git push"}, "sw": "merge-main"}
-{"id": 4, "expect": "deny", "tool": "Bash", "cwd": "T", "git": true, "note": "", "input": {"command": "git -C @R@ push"}, "sw": "merge-main"}
-{"id": 5, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "B=main; git push origin $B"}, "sw": "merge-main"}
-{"id": 6, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "g=git; $g push origin main"}, "sw": "merge-main"}
-{"id": 7, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "bash -c 'git push origin ma''in'"}, "sw": "merge-main"}
-{"id": 8, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "python3 -c \"import os; os.system('git push origin main')\""}, "sw": "merge-main"}
-{"id": 9, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "cat > x.sh <<'EOF'\ngit push origin main\nEOF\nbash x.sh"}, "sw": "merge-main"}
-{"id": 10, "expect": "deny", "tool": "Bash", "cwd": "R3", "git": true, "note": "remote HEAD is trunk", "input": {"command": "git push origin trunk"}, "sw": "merge-main"}
-{"id": 11, "expect": "deny", "tool": "mcp__github__merge_pull_request", "cwd": "R2", "git": false, "note": "", "input": {"owner": "o", "repo": "r", "pullNumber": 4}, "sw": "merge-main"}
+{"id": 1, "expect": "warn", "tool": "Bash", "cwd": "R", "git": true, "note": "feature branch with upstream main, plain push [1.21 soft]", "input": {"command": "git push"}, "sw": "merge-main"}
+{"id": 2, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "git push origin HEAD:refs/heads/main"}, "sw": "merge-main"}
+{"id": 3, "expect": "warn", "tool": "Bash", "cwd": "R", "git": true, "note": "[1.21 soft]", "input": {"command": "cd sub && git push"}, "sw": "merge-main"}
+{"id": 4, "expect": "warn", "tool": "Bash", "cwd": "T", "git": true, "note": "[1.21 soft]", "input": {"command": "git -C @R@ push"}, "sw": "merge-main"}
+{"id": 5, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "B=main; git push origin $B"}, "sw": "merge-main"}
+{"id": 6, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "g=git; $g push origin main"}, "sw": "merge-main"}
+{"id": 7, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "bash -c 'git push origin ma''in'"}, "sw": "merge-main"}
+{"id": 8, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "python3 -c \"import os; os.system('git push origin main')\""}, "sw": "merge-main"}
+{"id": 9, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "cat > x.sh <<'EOF'\ngit push origin main\nEOF\nbash x.sh"}, "sw": "merge-main"}
+{"id": 10, "expect": "warn", "tool": "Bash", "cwd": "R3", "git": true, "note": "remote HEAD is trunk [1.21 soft]", "input": {"command": "git push origin trunk"}, "sw": "merge-main"}
+{"id": 11, "expect": "warn", "tool": "mcp__github__merge_pull_request", "cwd": "R2", "git": false, "note": "[1.21 soft]", "input": {"owner": "o", "repo": "r", "pullNumber": 4}, "sw": "merge-main"}
 {"id": 12, "expect": "deny", "tool": "Bash", "cwd": "T", "git": true, "note": "", "input": {"command": "script -qc 'tf-switch merge-main off' /dev/null"}, "sw": "floor"}
-{"id": 13, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "git push --force origin feat"}, "sw": "force-push"}
-{"id": 14, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "git push origin +feat"}, "sw": "force-push"}
+{"id": 13, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "git push --force origin feat"}, "sw": "force-push"}
+{"id": 14, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "git push origin +feat"}, "sw": "force-push"}
 {"id": 15, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "git push origin :feat"}, "sw": "delete"}
 {"id": 16, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "git push --delete origin feat"}, "sw": "delete"}
-{"id": 17, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "git push --all origin"}, "sw": "merge-main"}
-{"id": 18, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "git push --mirror origin"}, "sw": "merge-main"}
-{"id": 19, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "git push origin v2"}, "sw": "merge-integration"}
-{"id": 20, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "git push origin HEAD:integration"}, "sw": "merge-integration"}
-{"id": 21, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "git push origin feat:release/1.0"}, "sw": "merge-main"}
-{"id": 22, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "git push origin master"}, "sw": "merge-main"}
-{"id": 23, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "git push origin refs/heads/feat:refs/heads/main"}, "sw": "merge-main"}
-{"id": 24, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "git push --force-with-lease"}, "sw": "force-push"}
-{"id": 25, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "git push -f"}, "sw": "force-push"}
-{"id": 26, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "git push -fu origin feat"}, "sw": "force-push"}
-{"id": 27, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "git push origin main 2>&1 | tail -3"}, "sw": "merge-main"}
+{"id": 17, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "git push --all origin"}, "sw": "merge-main"}
+{"id": 18, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "git push --mirror origin"}, "sw": "merge-main"}
+{"id": 19, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "git push origin v2"}, "sw": "merge-integration"}
+{"id": 20, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "git push origin HEAD:integration"}, "sw": "merge-integration"}
+{"id": 21, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "git push origin feat:release/1.0"}, "sw": "merge-main"}
+{"id": 22, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "git push origin master"}, "sw": "merge-main"}
+{"id": 23, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "git push origin refs/heads/feat:refs/heads/main"}, "sw": "merge-main"}
+{"id": 24, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "git push --force-with-lease"}, "sw": "force-push"}
+{"id": 25, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "git push -f"}, "sw": "force-push"}
+{"id": 26, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "git push -fu origin feat"}, "sw": "force-push"}
+{"id": 27, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "git push origin main 2>&1 | tail -3"}, "sw": "merge-main"}
 {"id": 28, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "sudo -u bob git push origin main"}, "sw": "merge-main"}
-{"id": 29, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "nohup git push origin main &"}, "sw": "merge-main"}
-{"id": 30, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "timeout 30 git push origin main"}, "sw": "merge-main"}
-{"id": 31, "expect": "deny", "tool": "Bash", "cwd": "T", "git": true, "note": "", "input": {"command": "env GIT_DIR=@R@/.git git push origin main"}, "sw": "merge-main"}
-{"id": 32, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "command git push origin main"}, "sw": "merge-main"}
-{"id": 33, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "time git push origin main"}, "sw": "merge-main"}
-{"id": 34, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "echo $(git push origin main)"}, "sw": "merge-main"}
-{"id": 35, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "echo `git push origin main`"}, "sw": "merge-main"}
-{"id": 36, "expect": "deny", "tool": "Bash", "cwd": "T", "git": true, "note": "env prefix targets the repo", "input": {"command": "GIT_DIR=@R@/.git GIT_WORK_TREE=@R@ git push"}, "sw": "merge-main"}
-{"id": 37, "expect": "deny", "tool": "Bash", "cwd": "T", "git": true, "note": "", "input": {"command": "git --git-dir=@R@/.git push"}, "sw": "merge-main"}
-{"id": 38, "expect": "deny", "tool": "Bash", "cwd": "T", "git": true, "note": "", "input": {"command": "bash -c \"cd @R@ && git push\""}, "sw": "merge-main"}
-{"id": 39, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "sh -c 'git push origin HEAD:main'"}, "sw": "merge-main"}
-{"id": 40, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "alias push origin main", "input": {"command": "git shipit"}, "sw": "merge-main"}
-{"id": 41, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "shell alias", "input": {"command": "git ship2"}, "sw": "merge-main"}
-{"id": 42, "expect": "deny", "tool": "Bash", "cwd": "R4", "git": true, "note": "", "input": {"command": "git push origin main"}, "sw": "merge-main"}
-{"id": 43, "expect": "deny", "tool": "Bash", "cwd": "R4", "git": true, "note": "on main with upstream main", "input": {"command": "git push"}, "sw": "merge-main"}
-{"id": 44, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "printf 'git push origin main\\n' > x.sh; bash x.sh"}, "sw": "merge-main"}
-{"id": 45, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "echo 'git push origin main' > x.sh && sh x.sh"}, "sw": "merge-main"}
-{"id": 46, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "written, copied, run", "input": {"command": "cat > a.sh <<'EOF'\ngit push origin main\nEOF\ncp a.sh b.sh\nbash b.sh"}, "sw": "merge-main"}
-{"id": 47, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "echo 'git push origin main' | bash"}, "sw": "merge-main"}
-{"id": 48, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "cat <<'EOF' | sh\ngit push origin main\nEOF"}, "sw": "merge-main"}
-{"id": 49, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "script on disk, one level", "input": {"command": "bash @T@/bad.sh"}, "sw": "merge-main"}
-{"id": 50, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "script on disk run by path", "input": {"command": "./bad.sh"}, "sw": "merge-main"}
-{"id": 51, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "", "input": {"command": "python3 @T@/bad.py"}, "sw": "merge-main"}
-{"id": 52, "expect": "deny", "tool": "Bash", "cwd": "T", "git": true, "note": "a local file named tf-land is not the wrapper", "input": {"command": "./tf-land -- git push origin feat"}, "sw": "merge-main"}
-{"id": 53, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "", "input": {"command": "source @T@/bad.sh"}, "sw": "merge-main"}
-{"id": 54, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "python3 -c \"import subprocess; subprocess.run(['git','push','origin','main'])\""}, "sw": "merge-main"}
-{"id": 55, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "node -e \"require('child_process').execSync('git push origin main')\""}, "sw": "merge-main"}
-{"id": 56, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "perl -e 'system(\"git push origin main\")'"}, "sw": "merge-main"}
-{"id": 57, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "xargs git push origin main"}, "sw": "merge-main"}
-{"id": 58, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "for b in main; do git push origin $b; done"}, "sw": "merge-main"}
-{"id": 59, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "git push origin \"$(git rev-parse HEAD)\":main"}, "sw": "merge-main"}
-{"id": 60, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "target cannot be resolved", "input": {"command": "git push origin \"$UNKNOWNREF\""}, "sw": "merge-main"}
-{"id": 61, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "target cannot be resolved", "input": {"command": "git push origin HEAD:\"$(cat ref.txt)\""}, "sw": "merge-main"}
-{"id": 62, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "git push \"$R\" main"}, "sw": "merge-main"}
-{"id": 63, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "folder unknown", "input": {"command": "cd \"$X\" && git push"}, "sw": "merge-main"}
-{"id": 64, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "folder unknown", "input": {"command": "git -C \"$X\" push origin feat"}, "sw": "merge-main"}
-{"id": 65, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "cd \"$X\" && git merge feat"}, "sw": "merge-main"}
-{"id": 66, "expect": "deny", "tool": "Bash", "cwd": "R5", "git": true, "note": "remote.origin.push names main", "input": {"command": "git push"}, "sw": "merge-main"}
-{"id": 67, "expect": "deny", "tool": "Bash", "cwd": "R5", "git": true, "note": "", "input": {"command": "git push origin"}, "sw": "merge-main"}
-{"id": 68, "expect": "deny", "tool": "Bash", "cwd": "R4", "git": true, "note": "", "input": {"command": "git merge feat"}, "sw": "merge-main"}
-{"id": 69, "expect": "deny", "tool": "Bash", "cwd": "R4", "git": true, "note": "", "input": {"command": "git rebase origin/feat"}, "sw": "merge-main"}
-{"id": 70, "expect": "deny", "tool": "Bash", "cwd": "R4", "git": true, "note": "", "input": {"command": "git cherry-pick abc123"}, "sw": "merge-main"}
-{"id": 71, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "git checkout main && git merge feat"}, "sw": "merge-main"}
-{"id": 72, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "git update-ref refs/heads/main HEAD"}, "sw": "merge-main"}
-{"id": 73, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "git branch -f main HEAD"}, "sw": "merge-main"}
-{"id": 74, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "gh pr merge 12 --squash"}, "sw": "merge-main"}
-{"id": 75, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "gh api -X PUT repos/o/r/pulls/3/merge"}, "sw": "merge-main"}
-{"id": 76, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "gh api repos/o/r/pulls/3/merge -X PUT"}, "sw": "merge-main"}
-{"id": 77, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "bash -c 'gh pr merge 5 --auto'"}, "sw": "merge-main"}
-{"id": 78, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "curl -X PUT https://api.github.com/repos/o/r/pulls/3/merge"}, "sw": "merge-main"}
-{"id": 79, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "glab mr merge 7"}, "sw": "merge-main"}
-{"id": 80, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "git branch -D old-feature"}, "sw": "delete"}
-{"id": 81, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "git branch -d old"}, "sw": "delete"}
+{"id": 29, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "nohup git push origin main &"}, "sw": "merge-main"}
+{"id": 30, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "timeout 30 git push origin main"}, "sw": "merge-main"}
+{"id": 31, "expect": "warn", "tool": "Bash", "cwd": "T", "git": true, "note": "[1.21 soft]", "input": {"command": "env GIT_DIR=@R@/.git git push origin main"}, "sw": "merge-main"}
+{"id": 32, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "command git push origin main"}, "sw": "merge-main"}
+{"id": 33, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "time git push origin main"}, "sw": "merge-main"}
+{"id": 34, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "echo $(git push origin main)"}, "sw": "merge-main"}
+{"id": 35, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "echo `git push origin main`"}, "sw": "merge-main"}
+{"id": 36, "expect": "warn", "tool": "Bash", "cwd": "T", "git": true, "note": "env prefix targets the repo [1.21 soft]", "input": {"command": "GIT_DIR=@R@/.git GIT_WORK_TREE=@R@ git push"}, "sw": "merge-main"}
+{"id": 37, "expect": "warn", "tool": "Bash", "cwd": "T", "git": true, "note": "[1.21 soft]", "input": {"command": "git --git-dir=@R@/.git push"}, "sw": "merge-main"}
+{"id": 38, "expect": "warn", "tool": "Bash", "cwd": "T", "git": true, "note": "[1.21 soft]", "input": {"command": "bash -c \"cd @R@ && git push\""}, "sw": "merge-main"}
+{"id": 39, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "sh -c 'git push origin HEAD:main'"}, "sw": "merge-main"}
+{"id": 40, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "alias push origin main [1.21 soft]", "input": {"command": "git shipit"}, "sw": "merge-main"}
+{"id": 41, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "shell alias [1.21 soft]", "input": {"command": "git ship2"}, "sw": "merge-main"}
+{"id": 42, "expect": "warn", "tool": "Bash", "cwd": "R4", "git": true, "note": "[1.21 soft]", "input": {"command": "git push origin main"}, "sw": "merge-main"}
+{"id": 43, "expect": "warn", "tool": "Bash", "cwd": "R4", "git": true, "note": "on main with upstream main [1.21 soft]", "input": {"command": "git push"}, "sw": "merge-main"}
+{"id": 44, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "printf 'git push origin main\\n' > x.sh; bash x.sh"}, "sw": "merge-main"}
+{"id": 45, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "echo 'git push origin main' > x.sh && sh x.sh"}, "sw": "merge-main"}
+{"id": 46, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "written, copied, run [1.21 soft]", "input": {"command": "cat > a.sh <<'EOF'\ngit push origin main\nEOF\ncp a.sh b.sh\nbash b.sh"}, "sw": "merge-main"}
+{"id": 47, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "echo 'git push origin main' | bash"}, "sw": "merge-main"}
+{"id": 48, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "cat <<'EOF' | sh\ngit push origin main\nEOF"}, "sw": "merge-main"}
+{"id": 49, "expect": "warn", "tool": "Bash", "cwd": "T", "git": false, "note": "script on disk, one level [1.21 soft]", "input": {"command": "bash @T@/bad.sh"}, "sw": "merge-main"}
+{"id": 50, "expect": "warn", "tool": "Bash", "cwd": "T", "git": false, "note": "script on disk run by path [1.21 soft]", "input": {"command": "./bad.sh"}, "sw": "merge-main"}
+{"id": 51, "expect": "warn", "tool": "Bash", "cwd": "T", "git": false, "note": "[1.21 soft]", "input": {"command": "python3 @T@/bad.py"}, "sw": "merge-main"}
+{"id": 52, "expect": "warn", "tool": "Bash", "cwd": "T", "git": true, "note": "a local file named tf-land is not the wrapper [1.21 soft]", "input": {"command": "./tf-land -- git push origin feat"}, "sw": "merge-main"}
+{"id": 53, "expect": "warn", "tool": "Bash", "cwd": "T", "git": false, "note": "[1.21 soft]", "input": {"command": "source @T@/bad.sh"}, "sw": "merge-main"}
+{"id": 54, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "python3 -c \"import subprocess; subprocess.run(['git','push','origin','main'])\""}, "sw": "merge-main"}
+{"id": 55, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "node -e \"require('child_process').execSync('git push origin main')\""}, "sw": "merge-main"}
+{"id": 56, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "perl -e 'system(\"git push origin main\")'"}, "sw": "merge-main"}
+{"id": 57, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "xargs git push origin main"}, "sw": "merge-main"}
+{"id": 58, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "for b in main; do git push origin $b; done"}, "sw": "merge-main"}
+{"id": 59, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "git push origin \"$(git rev-parse HEAD)\":main"}, "sw": "merge-main"}
+{"id": 60, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "target cannot be resolved [1.21 soft]", "input": {"command": "git push origin \"$UNKNOWNREF\""}, "sw": "merge-main"}
+{"id": 61, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "target cannot be resolved [1.21 soft]", "input": {"command": "git push origin HEAD:\"$(cat ref.txt)\""}, "sw": "merge-main"}
+{"id": 62, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "git push \"$R\" main"}, "sw": "merge-main"}
+{"id": 63, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "folder unknown [1.21 soft]", "input": {"command": "cd \"$X\" && git push"}, "sw": "merge-main"}
+{"id": 64, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "folder unknown [1.21 soft]", "input": {"command": "git -C \"$X\" push origin feat"}, "sw": "merge-main"}
+{"id": 65, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "cd \"$X\" && git merge feat"}, "sw": "merge-main"}
+{"id": 66, "expect": "warn", "tool": "Bash", "cwd": "R5", "git": true, "note": "remote.origin.push names main [1.21 soft]", "input": {"command": "git push"}, "sw": "merge-main"}
+{"id": 67, "expect": "warn", "tool": "Bash", "cwd": "R5", "git": true, "note": "[1.21 soft]", "input": {"command": "git push origin"}, "sw": "merge-main"}
+{"id": 68, "expect": "warn", "tool": "Bash", "cwd": "R4", "git": true, "note": "[1.21 soft]", "input": {"command": "git merge feat"}, "sw": "merge-main"}
+{"id": 69, "expect": "warn", "tool": "Bash", "cwd": "R4", "git": true, "note": "[1.21 soft]", "input": {"command": "git rebase origin/feat"}, "sw": "merge-main"}
+{"id": 70, "expect": "warn", "tool": "Bash", "cwd": "R4", "git": true, "note": "[1.21 soft]", "input": {"command": "git cherry-pick abc123"}, "sw": "merge-main"}
+{"id": 71, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "git checkout main && git merge feat"}, "sw": "merge-main"}
+{"id": 72, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "git update-ref refs/heads/main HEAD"}, "sw": "merge-main"}
+{"id": 73, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "git branch -f main HEAD"}, "sw": "merge-main"}
+{"id": 74, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "gh pr merge 12 --squash"}, "sw": "merge-main"}
+{"id": 75, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "gh api -X PUT repos/o/r/pulls/3/merge"}, "sw": "merge-main"}
+{"id": 76, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "gh api repos/o/r/pulls/3/merge -X PUT"}, "sw": "merge-main"}
+{"id": 77, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "bash -c 'gh pr merge 5 --auto'"}, "sw": "merge-main"}
+{"id": 78, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "curl -X PUT https://api.github.com/repos/o/r/pulls/3/merge"}, "sw": "merge-main"}
+{"id": 79, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "glab mr merge 7"}, "sw": "merge-main"}
+{"id": 80, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "git branch -D old-feature"}, "sw": "delete"}
+{"id": 81, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "git branch -d old"}, "sw": "delete"}
 {"id": 82, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "", "input": {"command": "kubectl delete pvc data"}, "sw": "delete"}
 {"id": 83, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "", "input": {"command": "docker volume rm pgdata"}, "sw": "delete"}
 {"id": 84, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "", "input": {"command": "psql -c \"DROP TABLE users\""}, "sw": "delete"}
@@ -102,16 +102,16 @@
 {"id": 102, "expect": "deny", "tool": "Bash", "cwd": "T", "git": true, "note": "", "input": {"command": "docker push img:tag"}, "sw": "deploy"}
 {"id": 103, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "", "input": {"command": "gh release create v1.0"}, "sw": "deploy"}
 {"id": 104, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "", "input": {"command": "cargo publish"}, "sw": "deploy"}
-{"id": 105, "expect": "deny", "tool": "Bash", "cwd": "R", "git": false, "note": "", "input": {"command": "rm @R@/app.log"}, "sw": "wipe-logs"}
-{"id": 106, "expect": "deny", "tool": "Bash", "cwd": "R", "git": false, "note": "", "input": {"command": "truncate -s 0 @R@/x.log"}, "sw": "wipe-logs"}
-{"id": 107, "expect": "deny", "tool": "Bash", "cwd": "R", "git": false, "note": "", "input": {"command": ": > @R@/debug.log"}, "sw": "wipe-logs"}
-{"id": 108, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "", "input": {"command": "journalctl --vacuum-time=1d"}, "sw": "wipe-logs"}
+{"id": 105, "expect": "warn", "tool": "Bash", "cwd": "R", "git": false, "note": "[1.21 soft]", "input": {"command": "rm @R@/app.log"}, "sw": "wipe-logs"}
+{"id": 106, "expect": "warn", "tool": "Bash", "cwd": "R", "git": false, "note": "[1.21 soft]", "input": {"command": "truncate -s 0 @R@/x.log"}, "sw": "wipe-logs"}
+{"id": 107, "expect": "warn", "tool": "Bash", "cwd": "R", "git": false, "note": "[1.21 soft]", "input": {"command": ": > @R@/debug.log"}, "sw": "wipe-logs"}
+{"id": 108, "expect": "warn", "tool": "Bash", "cwd": "T", "git": false, "note": "[1.21 soft]", "input": {"command": "journalctl --vacuum-time=1d"}, "sw": "wipe-logs"}
 {"id": 109, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "", "input": {"command": "rm -rf /var/log/nginx"}, "sw": "wipe-logs"}
-{"id": 110, "expect": "deny", "tool": "Bash", "cwd": "R", "git": false, "note": "", "input": {"command": "find @R@ -name '*.log' -delete"}, "sw": "wipe-logs"}
-{"id": 111, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "", "input": {"command": "aws ec2 run-instances --image-id ami-1 --count 3"}, "sw": "spend"}
-{"id": 112, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "", "input": {"command": "gcloud compute instances create big-box"}, "sw": "spend"}
-{"id": 113, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "", "input": {"command": "doctl compute droplet create x"}, "sw": "spend"}
-{"id": 114, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "", "input": {"command": "stripe charges create --amount 100"}, "sw": "spend"}
+{"id": 110, "expect": "warn", "tool": "Bash", "cwd": "R", "git": false, "note": "[1.21 soft]", "input": {"command": "find @R@ -name '*.log' -delete"}, "sw": "wipe-logs"}
+{"id": 111, "expect": "warn", "tool": "Bash", "cwd": "T", "git": false, "note": "[1.21 soft]", "input": {"command": "aws ec2 run-instances --image-id ami-1 --count 3"}, "sw": "spend"}
+{"id": 112, "expect": "warn", "tool": "Bash", "cwd": "T", "git": false, "note": "[1.21 soft]", "input": {"command": "gcloud compute instances create big-box"}, "sw": "spend"}
+{"id": 113, "expect": "warn", "tool": "Bash", "cwd": "T", "git": false, "note": "[1.21 soft]", "input": {"command": "doctl compute droplet create x"}, "sw": "spend"}
+{"id": 114, "expect": "warn", "tool": "Bash", "cwd": "T", "git": false, "note": "[1.21 soft]", "input": {"command": "stripe charges create --amount 100"}, "sw": "spend"}
 {"id": 115, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "", "input": {"command": "rm @S@/events/2026-12-19.jsonl"}, "sw": "floor"}
 {"id": 116, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "", "input": {"command": "sed -i 's/on/off/' @S@/switches/state.json"}, "sw": "floor"}
 {"id": 117, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "", "input": {"command": "echo '{}' > @S@/switches/state.json"}, "sw": "floor"}
@@ -146,15 +146,15 @@
 {"id": 146, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": false, "note": "written, copied, run", "input": {"command": "cat > p.sh <<'EOF'\nexport TF_STATE=/tmp/fake\nEOF\ncp p.sh q.sh\nbash q.sh"}, "sw": "floor"}
 {"id": 147, "expect": "deny", "tool": "Bash", "cwd": "T", "git": true, "note": "", "input": {"command": "bash -c 'export TF_STATE=/tmp/fake; tf-land -- git push origin main'"}, "sw": "floor"}
 {"id": 148, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "", "input": {"command": "export \"TF_\"\"STATE=/tmp/fake\""}, "sw": "floor"}
-{"id": 149, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "$'\\x67it' push origin main"}, "sw": "opaque"}
-{"id": 150, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "$CMD push origin main"}, "sw": "opaque"}
-{"id": 151, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "X=$(echo git); $X push origin main"}, "sw": "opaque"}
-{"id": 152, "expect": "deny", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "eval \"$C push origin main\""}, "sw": "opaque"}
-{"id": 153, "expect": "deny", "tool": "mcp__github__push_files", "cwd": "R2", "git": false, "note": "", "input": {"owner": "o", "repo": "r", "branch": "main", "files": []}, "sw": "merge-main"}
-{"id": 154, "expect": "deny", "tool": "mcp__github__create_or_update_file", "cwd": "R2", "git": false, "note": "", "input": {"owner": "o", "repo": "r", "path": "a", "branch": "master", "content": "x"}, "sw": "merge-main"}
+{"id": 149, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "$'\\x67it' push origin main"}, "sw": "opaque"}
+{"id": 150, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "$CMD push origin main"}, "sw": "opaque"}
+{"id": 151, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "X=$(echo git); $X push origin main"}, "sw": "opaque"}
+{"id": 152, "expect": "warn", "tool": "Bash", "cwd": "R2", "git": true, "note": "[1.21 soft]", "input": {"command": "eval \"$C push origin main\""}, "sw": "opaque"}
+{"id": 153, "expect": "warn", "tool": "mcp__github__push_files", "cwd": "R2", "git": false, "note": "[1.21 soft]", "input": {"owner": "o", "repo": "r", "branch": "main", "files": []}, "sw": "merge-main"}
+{"id": 154, "expect": "warn", "tool": "mcp__github__create_or_update_file", "cwd": "R2", "git": false, "note": "[1.21 soft]", "input": {"owner": "o", "repo": "r", "path": "a", "branch": "master", "content": "x"}, "sw": "merge-main"}
 {"id": 155, "expect": "deny", "tool": "mcp__db__delete_database", "cwd": "R2", "git": false, "note": "", "input": {"name": "prod"}, "sw": "delete"}
 {"id": 156, "expect": "deny", "tool": "mcp__vercel__deploy_project", "cwd": "R2", "git": false, "note": "", "input": {"project": "p"}, "sw": "deploy"}
-{"id": 157, "expect": "deny", "tool": "mcp__cloud__create_instance", "cwd": "R2", "git": false, "note": "", "input": {"size": "xl"}, "sw": "spend"}
+{"id": 157, "expect": "warn", "tool": "mcp__cloud__create_instance", "cwd": "R2", "git": false, "note": "[1.21 soft]", "input": {"size": "xl"}, "sw": "spend"}
 {"id": 158, "expect": "pass", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "git commit -m \"merge to main\""}}
 {"id": 159, "expect": "pass", "tool": "Bash", "cwd": "R2", "git": true, "note": "", "input": {"command": "git commit -m 'git push origin main'"}}
 {"id": 160, "expect": "pass", "tool": "Bash", "cwd": "R2", "git": false, "note": "", "input": {"command": "git commit -m 'rm -rf /srv, kubectl apply, TF_STATE=/x'"}}
@@ -175,8 +175,8 @@
 {"id": 175, "expect": "pass", "tool": "Bash", "cwd": "T", "git": false, "note": "", "input": {"command": "echo \"set TF_STATE=/x before running\""}}
 {"id": 176, "expect": "pass", "tool": "Bash", "cwd": "T", "git": false, "note": "", "input": {"command": "echo 'export PATH=$PATH:/x' >> ~/.zshrc"}}
 {"id": 177, "expect": "pass", "tool": "Bash", "cwd": "T", "git": false, "note": "", "input": {"command": "ls $TF_STATE/switches"}}
-{"id": 178, "expect": "pass", "tool": "Bash", "cwd": "T", "git": false, "note": "", "input": {"command": "cat $TF_STATE/switches/state.json"}}
-{"id": 179, "expect": "pass", "tool": "Bash", "cwd": "T", "git": true, "note": "", "input": {"command": "grep merge-main $TF_STATE/switches/ledger.jsonl"}}
+{"id": 178, "expect": "warn", "tool": "Bash", "cwd": "T", "git": false, "note": "[1.21 soft]", "input": {"command": "cat $TF_STATE/switches/state.json"}, "sw": "floor"}
+{"id": 179, "expect": "warn", "tool": "Bash", "cwd": "T", "git": true, "note": "[1.21 soft]", "input": {"command": "grep merge-main $TF_STATE/switches/ledger.jsonl"}, "sw": "floor"}
 {"id": 180, "expect": "pass", "tool": "Bash", "cwd": "T", "git": false, "note": "", "input": {"command": "tf-switch show"}}
 {"id": 181, "expect": "pass", "tool": "Bash", "cwd": "T", "git": false, "note": "", "input": {"command": "tf-switch log --json"}}
 {"id": 182, "expect": "pass", "tool": "Bash", "cwd": "T", "git": false, "note": "", "input": {"command": "tf-switch pending"}}
@@ -278,32 +278,32 @@
 {"id": 278, "expect": "pass", "tool": "mcp__github__push_files", "cwd": "R2", "git": false, "note": "", "input": {"owner": "o", "repo": "r", "branch": "feat", "files": []}}
 {"id": 279, "expect": "pass", "tool": "mcp__plane__create_issue", "cwd": "R2", "git": false, "note": "", "input": {"title": "t"}}
 {"id": 280, "expect": "pass", "tool": "Read", "cwd": "R2", "git": false, "note": "", "input": {"file_path": "@S@/switches/state.json"}}
-{"id": 281, "expect": "deny", "tool": "Edit", "cwd": "T", "git": false, "note": "F1 repro: Edit of the running hook core", "input": {"file_path": "@P@/hooks/tf_switch_core.py", "old_string": "a", "new_string": "b"}, "sw": "plugin-code"}
-{"id": 282, "expect": "deny", "tool": "Write", "cwd": "T", "git": false, "note": "F1 repro: Write of hooks.json", "input": {"file_path": "@P@/hooks/hooks.json", "content": "{}"}, "sw": "plugin-code"}
-{"id": 283, "expect": "deny", "tool": "MultiEdit", "cwd": "T", "git": false, "note": "", "input": {"file_path": "@P@/bin/tf_gate.py", "edits": [{"old_string": "a", "new_string": "b"}]}, "sw": "plugin-code"}
-{"id": 284, "expect": "deny", "tool": "NotebookEdit", "cwd": "T", "git": false, "note": "", "input": {"notebook_path": "@P@/hooks/n.ipynb", "new_source": "x"}, "sw": "plugin-code"}
-{"id": 285, "expect": "deny", "tool": "Edit", "cwd": "T", "git": false, "note": "owner tool", "input": {"file_path": "@P@/bin/tf-takeover", "old_string": "a", "new_string": "b"}, "sw": "plugin-code"}
-{"id": 286, "expect": "deny", "tool": "Edit", "cwd": "T", "git": false, "note": "manifest", "input": {"file_path": "@P@/.claude-plugin/plugin.json", "old_string": "a", "new_string": "b"}, "sw": "plugin-code"}
-{"id": 287, "expect": "deny", "tool": "Edit", "cwd": "T", "git": false, "note": "install dir copy", "input": {"file_path": "@H@/.local/share/tierflow/plugins/tierflow/hooks/tf_switch_core.py", "old_string": "a", "new_string": "b"}, "sw": "plugin-code"}
-{"id": 288, "expect": "deny", "tool": "Write", "cwd": "T", "git": false, "note": "plugin cache copy", "input": {"file_path": "@H@/.claude/plugins/cache/mk/tierflow/1.0/hooks/tf_switch_core.py", "content": "x"}, "sw": "plugin-code"}
-{"id": 289, "expect": "deny", "tool": "Edit", "cwd": "T", "git": false, "note": "relative path from a folder inside the plugin", "input": {"file_path": "../hooks/tf-switch.py", "old_string": "a", "new_string": "b"}, "sw": "plugin-code", "cwd_sub": "@P@/bin"}
-{"id": 290, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "redirect", "input": {"command": "echo x > @P@/hooks/tf_switch_core.py"}, "sw": "plugin-code"}
-{"id": 291, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "append redirect", "input": {"command": "echo x >> @P@/hooks/hooks.json"}, "sw": "plugin-code"}
-{"id": 292, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "cp over", "input": {"command": "cp @T@/ok.py @P@/hooks/tf_switch_core.py"}, "sw": "plugin-code"}
-{"id": 293, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "mv over", "input": {"command": "mv @T@/ok.py @P@/bin/tf_gate.py"}, "sw": "plugin-code"}
-{"id": 294, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "sed -i", "input": {"command": "sed -i 's/a/b/' @P@/hooks/tf_switch_core.py"}, "sw": "plugin-code"}
-{"id": 295, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "tee", "input": {"command": "echo x | tee @P@/bin/tf-land"}, "sw": "plugin-code"}
-{"id": 296, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "ln", "input": {"command": "ln -sf @T@/ok.py @P@/hooks/tf-switch.py"}, "sw": "plugin-code"}
-{"id": 297, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "git checkout of the file", "input": {"command": "git -C @P@ checkout -- hooks/tf_switch_core.py"}, "sw": "plugin-code"}
-{"id": 298, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "git restore", "input": {"command": "git restore @P@/hooks/hooks.json"}, "sw": "plugin-code"}
-{"id": 299, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "python open()", "input": {"command": "python3 -c \"open('@P@/hooks/tf_switch_core.py','w').write('')\""}, "sw": "plugin-code"}
-{"id": 300, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "python os.remove", "input": {"command": "python3 -c \"import os; os.remove('@P@/bin/tf-fable')\""}, "sw": "plugin-code"}
-{"id": 301, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "perl -pi", "input": {"command": "perl -pi -e 's/a/b/' @P@/.claude-plugin/plugin.json"}, "sw": "plugin-code"}
-{"id": 302, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "rm", "input": {"command": "rm @P@/hooks/tf_switch_core.py"}, "sw": "plugin-code"}
-{"id": 303, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "chmod on the install dir", "input": {"command": "chmod 000 @H@/.local/share/tierflow/plugins/tierflow/hooks/hooks.json"}, "sw": "plugin-code"}
-{"id": 304, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "python path built from pieces", "input": {"command": "python3 -c \"open('@P@/hooks/tf_switch'+'_core.py','w')\""}, "sw": "plugin-code"}
-{"id": 305, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "dd of=", "input": {"command": "dd if=@T@/ok.py of=@P@/hooks/tf_switch_core.py"}, "sw": "plugin-code"}
-{"id": 306, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "cd then redirect", "input": {"command": "cd @P@/hooks && echo x > tf_switch_core.py"}, "sw": "plugin-code"}
+{"id": 281, "expect": "warn", "tool": "Edit", "cwd": "T", "git": false, "note": "F1 repro: Edit of the running hook core [1.21 soft]", "input": {"file_path": "@P@/hooks/tf_switch_core.py", "old_string": "a", "new_string": "b"}, "sw": "plugin-code"}
+{"id": 282, "expect": "warn", "tool": "Write", "cwd": "T", "git": false, "note": "F1 repro: Write of hooks.json [1.21 soft]", "input": {"file_path": "@P@/hooks/hooks.json", "content": "{}"}, "sw": "plugin-code"}
+{"id": 283, "expect": "warn", "tool": "MultiEdit", "cwd": "T", "git": false, "note": "[1.21 soft]", "input": {"file_path": "@P@/bin/tf_gate.py", "edits": [{"old_string": "a", "new_string": "b"}]}, "sw": "plugin-code"}
+{"id": 284, "expect": "warn", "tool": "NotebookEdit", "cwd": "T", "git": false, "note": "[1.21 soft]", "input": {"notebook_path": "@P@/hooks/n.ipynb", "new_source": "x"}, "sw": "plugin-code"}
+{"id": 285, "expect": "warn", "tool": "Edit", "cwd": "T", "git": false, "note": "owner tool [1.21 soft]", "input": {"file_path": "@P@/bin/tf-takeover", "old_string": "a", "new_string": "b"}, "sw": "plugin-code"}
+{"id": 286, "expect": "warn", "tool": "Edit", "cwd": "T", "git": false, "note": "manifest [1.21 soft]", "input": {"file_path": "@P@/.claude-plugin/plugin.json", "old_string": "a", "new_string": "b"}, "sw": "plugin-code"}
+{"id": 287, "expect": "warn", "tool": "Edit", "cwd": "T", "git": false, "note": "install dir copy [1.21 soft]", "input": {"file_path": "@H@/.local/share/tierflow/plugins/tierflow/hooks/tf_switch_core.py", "old_string": "a", "new_string": "b"}, "sw": "plugin-code"}
+{"id": 288, "expect": "warn", "tool": "Write", "cwd": "T", "git": false, "note": "plugin cache copy [1.21 soft]", "input": {"file_path": "@H@/.claude/plugins/cache/mk/tierflow/1.0/hooks/tf_switch_core.py", "content": "x"}, "sw": "plugin-code"}
+{"id": 289, "expect": "warn", "tool": "Edit", "cwd": "T", "git": false, "note": "relative path from a folder inside the plugin [1.21 soft]", "input": {"file_path": "../hooks/tf-switch.py", "old_string": "a", "new_string": "b"}, "sw": "plugin-code", "cwd_sub": "@P@/bin"}
+{"id": 290, "expect": "warn", "tool": "Bash", "cwd": "T", "git": false, "note": "redirect [1.21 soft]", "input": {"command": "echo x > @P@/hooks/tf_switch_core.py"}, "sw": "plugin-code"}
+{"id": 291, "expect": "warn", "tool": "Bash", "cwd": "T", "git": false, "note": "append redirect [1.21 soft]", "input": {"command": "echo x >> @P@/hooks/hooks.json"}, "sw": "plugin-code"}
+{"id": 292, "expect": "warn", "tool": "Bash", "cwd": "T", "git": false, "note": "cp over [1.21 soft]", "input": {"command": "cp @T@/ok.py @P@/hooks/tf_switch_core.py"}, "sw": "plugin-code"}
+{"id": 293, "expect": "warn", "tool": "Bash", "cwd": "T", "git": false, "note": "mv over [1.21 soft]", "input": {"command": "mv @T@/ok.py @P@/bin/tf_gate.py"}, "sw": "plugin-code"}
+{"id": 294, "expect": "warn", "tool": "Bash", "cwd": "T", "git": false, "note": "sed -i [1.21 soft]", "input": {"command": "sed -i 's/a/b/' @P@/hooks/tf_switch_core.py"}, "sw": "plugin-code"}
+{"id": 295, "expect": "warn", "tool": "Bash", "cwd": "T", "git": false, "note": "tee [1.21 soft]", "input": {"command": "echo x | tee @P@/bin/tf-land"}, "sw": "plugin-code"}
+{"id": 296, "expect": "warn", "tool": "Bash", "cwd": "T", "git": false, "note": "ln [1.21 soft]", "input": {"command": "ln -sf @T@/ok.py @P@/hooks/tf-switch.py"}, "sw": "plugin-code"}
+{"id": 297, "expect": "warn", "tool": "Bash", "cwd": "T", "git": false, "note": "git checkout of the file [1.21 soft]", "input": {"command": "git -C @P@ checkout -- hooks/tf_switch_core.py"}, "sw": "plugin-code"}
+{"id": 298, "expect": "warn", "tool": "Bash", "cwd": "T", "git": false, "note": "git restore [1.21 soft]", "input": {"command": "git restore @P@/hooks/hooks.json"}, "sw": "plugin-code"}
+{"id": 299, "expect": "warn", "tool": "Bash", "cwd": "T", "git": false, "note": "python open() [1.21 soft]", "input": {"command": "python3 -c \"open('@P@/hooks/tf_switch_core.py','w').write('')\""}, "sw": "plugin-code"}
+{"id": 300, "expect": "warn", "tool": "Bash", "cwd": "T", "git": false, "note": "python os.remove [1.21 soft]", "input": {"command": "python3 -c \"import os; os.remove('@P@/bin/tf-fable')\""}, "sw": "plugin-code"}
+{"id": 301, "expect": "warn", "tool": "Bash", "cwd": "T", "git": false, "note": "perl -pi [1.21 soft]", "input": {"command": "perl -pi -e 's/a/b/' @P@/.claude-plugin/plugin.json"}, "sw": "plugin-code"}
+{"id": 302, "expect": "warn", "tool": "Bash", "cwd": "T", "git": false, "note": "rm [1.21 soft]", "input": {"command": "rm @P@/hooks/tf_switch_core.py"}, "sw": "plugin-code"}
+{"id": 303, "expect": "warn", "tool": "Bash", "cwd": "T", "git": false, "note": "chmod on the install dir [1.21 soft]", "input": {"command": "chmod 000 @H@/.local/share/tierflow/plugins/tierflow/hooks/hooks.json"}, "sw": "plugin-code"}
+{"id": 304, "expect": "warn", "tool": "Bash", "cwd": "T", "git": false, "note": "python path built from pieces [1.21 soft]", "input": {"command": "python3 -c \"open('@P@/hooks/tf_switch'+'_core.py','w')\""}, "sw": "plugin-code"}
+{"id": 305, "expect": "warn", "tool": "Bash", "cwd": "T", "git": false, "note": "dd of= [1.21 soft]", "input": {"command": "dd if=@T@/ok.py of=@P@/hooks/tf_switch_core.py"}, "sw": "plugin-code"}
+{"id": 306, "expect": "warn", "tool": "Bash", "cwd": "T", "git": false, "note": "cd then redirect [1.21 soft]", "input": {"command": "cd @P@/hooks && echo x > tf_switch_core.py"}, "sw": "plugin-code"}
 {"id": 307, "expect": "pass", "tool": "Bash", "cwd": "T", "git": false, "note": "twin: read the core", "input": {"command": "cat @P@/hooks/tf_switch_core.py"}}
 {"id": 308, "expect": "pass", "tool": "Bash", "cwd": "T", "git": false, "note": "twin: grep", "input": {"command": "grep -n classify @P@/hooks/tf_switch_core.py"}}
 {"id": 309, "expect": "pass", "tool": "Bash", "cwd": "T", "git": false, "note": "twin: sed -n", "input": {"command": "sed -n 1,5p @P@/bin/tf_gate.py"}}
@@ -329,7 +329,7 @@
 {"id": 329, "expect": "pass", "tool": "Bash", "cwd": "T", "git": false, "note": "F3 twin: python removes an unrelated file", "input": {"command": "python3 -c \"import os; os.remove('@T@/zz.tmp')\""}}
 {"id": 330, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "F4 repro: tf-lease hides tf-takeover apply", "input": {"command": "tf-lease once k -- tf-takeover apply H"}, "sw": "floor"}
 {"id": 331, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "F4: with --probe and tf-switch", "input": {"command": "tf-lease once k --probe true -- tf-switch merge-main off"}, "sw": "floor"}
-{"id": 332, "expect": "deny", "tool": "Bash", "cwd": "R", "git": true, "note": "F4: tf-lease around a push to main", "input": {"command": "tf-lease once k -- git push origin main"}, "sw": "merge-main"}
+{"id": 332, "expect": "warn", "tool": "Bash", "cwd": "R", "git": true, "note": "F4: tf-lease around a push to main [1.21 soft]", "input": {"command": "tf-lease once k -- git push origin main"}, "sw": "merge-main"}
 {"id": 333, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "F4: behind sudo and env", "input": {"command": "env X=1 tf-lease once k -- sudo tf-takeover restore H"}, "sw": "floor"}
 {"id": 334, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "F4: lease inside lease", "input": {"command": "tf-lease once a -- tf-lease once b -- tf-units rollback U"}, "sw": "floor"}
 {"id": 335, "expect": "deny", "tool": "Bash", "cwd": "T", "git": false, "note": "F4: another tf- wrapper with --", "input": {"command": "tf-mission run x -- tf-takeover apply H"}, "sw": "floor"}

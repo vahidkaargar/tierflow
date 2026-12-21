@@ -76,8 +76,10 @@ def verdict(out):
     try:
         j = json.loads(out)
         h = j["hookSpecificOutput"]
-        if h["permissionDecision"] == "deny" and "updatedInput" not in out and '"allow"' not in out:
+        if h.get("permissionDecision") == "deny" and "updatedInput" not in out and '"allow"' not in out:
             return "deny", h.get("permissionDecisionReason", "")
+        if "permissionDecision" not in h and "updatedInput" not in out and '"allow"' not in out and h.get("additionalContext"):
+            return "warn", h["additionalContext"]   # 1.21 SOFT: allow + one warning line, never an auto-approve
     except Exception:
         pass
     return "bad", out
@@ -88,6 +90,13 @@ def events():
             if nm.endswith(".jsonl"):
                 out += [json.loads(x) for x in open(os.path.join(d, nm)) if x.strip()]
     return [e for e in out if e.get("event") == "tf.switch"]
+def decisions():
+    d = os.path.join(os.environ["TF_STATE"], "events"); out = []
+    if os.path.isdir(d):
+        for nm in sorted(os.listdir(d)):
+            if nm.endswith(".jsonl"):
+                out += [json.loads(x) for x in open(os.path.join(d, nm)) if x.strip()]
+    return [e for e in out if e.get("event") == "tf.decision"]
 def bash(cmd, cwd, env=None):
     return {"session_id": "s-t", "cwd": cwd, "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": cmd}}
 def land(args, cwd, env=None):
@@ -113,7 +122,7 @@ def sub(v):
     if isinstance(v, list): return [sub(x) for x in v]
     return v
 rows = [json.loads(l) for l in open(os.environ["SW_CORPUS"]) if l.strip()]
-nd = npass = 0; t_git = []; t_no = []; r_git = []; r_no = []
+nd = npass = nw = 0; t_git = []; t_no = []; r_git = []; r_no = []
 # Timing note (round L): the installed hook runs from a byte-code cache (pyc), so the corpus does too. A shell that sets
 # PYTHONDONTWRITEBYTECODE=1 made every call recompile the 105 KB core (about 20 ms) and read as a slow hook. The cache lives in the temp
 # dir (PYTHONPYCACHEPREFIX) and is warmed by one call; nothing in the repo is written.
@@ -123,7 +132,7 @@ before = len(events())
 for r in rows:
     inp = sub(r["input"]); cwd = sub(r["cwd_sub"]) if r.get("cwd_sub") else R[r["cwd"]]
     pl = {"session_id": "s-corpus", "cwd": cwd, "hook_event_name": "PreToolUse", "tool_name": r["tool"], "tool_input": inp}
-    nev = len(events())
+    nev = len(events()); ndec = len(decisions())
     rc, out, ms = run_hook(pl)
 
     v, why = verdict(out)
@@ -134,6 +143,13 @@ for r in rows:
         check(len(ev) == nev + 1, "case %s: deny wrote no tf.switch event" % r["id"])
         check(r["sw"] in ev[-1].get("switches", []), "case %s: event switches %s lack %s (%s)" % (r["id"], ev[-1].get("switches"), r["sw"], json.dumps(inp)[:100]))
         nd += 1
+    elif r["expect"] == "warn":
+        check(v == "warn", "case %s should WARN (soft): %s -> %s [%s]" % (r["id"], json.dumps(inp)[:140], v, out[:200]))
+        check(len(events()) == nev, "case %s: a soft warning wrote a tf.switch deny event" % r["id"])
+        dd = decisions()[ndec:]
+        check(dd and all(x.get("class") == "soft" and x.get("verdict") == "allow-warn" for x in dd) and r["sw"] in {x.get("rule") for x in dd},
+              "case %s: tf.decision record lacks rule %s: %r" % (r["id"], r["sw"], dd))
+        nw += 1
     else:
         check(v == "pass", "case %s should PASS: %s -> %s [%s]" % (r["id"], json.dumps(inp)[:140], v, out[:300]))
         check(len(events()) == nev, "case %s: pass wrote an event" % r["id"])
@@ -151,7 +167,7 @@ for _ in range(15):
     a0 = time.perf_counter(); subprocess.run([sys.executable, "-c", "pass"]); base.append((time.perf_counter() - a0) * 1000)
 base = min(base)
 print("BASELINE bare python start-up best of 15: %.0f ms" % base)
-print("CORPUS lines=%d deny=%d pass=%d" % (len(rows), nd, npass))
+print("CORPUS lines=%d deny=%d warn=%d pass=%d" % (len(rows), nd, nw, npass))
 print("TIMING no-git n=%d avg=%.0fms p95=%.0fms max=%.0fms | git n=%d avg=%.0fms p95=%.0fms max=%.0fms" % (sn[0], sn[1], sn[2], sn[3], sg[0], sg[1], sg[2], sg[3]))
 rg, rn = stat(r_git), stat(r_no)
 print("TIMING raw single runs: no-git n=%d avg=%.0fms p95=%.0fms max=%.0fms | git n=%d avg=%.0fms p95=%.0fms max=%.0fms" % (rn[0], rn[1], rn[2], rn[3], rg[0], rg[1], rg[2], rg[3]))

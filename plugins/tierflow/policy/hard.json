@@ -1,0 +1,184 @@
+{
+ "version": 1,
+ "doc": "class -> keywords (regex, used on raw text when the real classifier cannot run) and classifier data",
+ "classes": {
+  "sudo": {
+   "keywords": [
+    "(?:^|[;&|(`\\s])(?:sudo|doas)(?:\\s|$)"
+   ]
+  },
+  "delete-data": {
+   "keywords": [
+    "\\brm\\s+(?:-\\S+\\s+)*-\\w*[rR]",
+    "\\bshred\\b",
+    "\\bdropdb\\b",
+    "\\bDROP\\s+(?:TABLE|DATABASE)\\b",
+    "\\bFLUSHALL\\b",
+    "\\bterraform\\s+destroy\\b",
+    "\\bkubectl\\s+delete\\b",
+    "\\bgh\\s+repo\\s+delete\\b"
+   ]
+  },
+  "deploy": {
+   "keywords": [
+    "\\bnpm\\s+publish\\b",
+    "\\bdocker\\s+push\\b",
+    "\\bcargo\\s+publish\\b",
+    "\\btwine\\s+upload\\b",
+    "\\bgem\\s+push\\b",
+    "\\bterraform\\s+apply\\b",
+    "\\bkubectl\\s+(?:apply|rollout)\\b",
+    "\\bhelm\\s+(?:install|upgrade)\\b",
+    "\\bwrangler\\s+(?:deploy|publish)\\b",
+    "\\bgh\\s+release\\s+create\\b",
+    "\\bvercel\\b[^\\n]*--prod\\b",
+    "(?:^|[\\s/])deploy[-_.\\w]*\\.sh\\b"
+   ]
+  },
+  "secrets": {
+   "keywords": [
+    "(?:^|[\\s/='\\\"])\\.env(?:\\.(?!example|sample|template|dist)[\\w.-]+)?(?![\\w.-])",
+    "\\bid_(?:rsa|dsa|ecdsa|ed25519)\\b(?!\\.pub)",
+    "\\.(?:pem|p12|pfx)\\b",
+    "\\.netrc\\b",
+    "\\.git-credentials\\b",
+    "\\.pgpass\\b",
+    "\\.aws/credentials\\b",
+    "\\bsecurity\\s+find-generic-password\\b",
+    "\\bgh\\s+auth\\s+token\\b",
+    "\\bprintenv\\s+\\w*(?:TOKEN|SECRET|PASSWORD|API_?KEY)"
+   ],
+   "readers": [
+    "cat",
+    "head",
+    "tail",
+    "less",
+    "more",
+    "bat",
+    "nl",
+    "tac",
+    "strings",
+    "xxd",
+    "od",
+    "hexdump",
+    "base64",
+    "cp",
+    "scp",
+    "rsync",
+    "source",
+    ".",
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+    "ag",
+    "awk",
+    "sed",
+    "cut",
+    "sort",
+    "jq",
+    "yq",
+    "curl",
+    "openssl",
+    "ssh-add",
+    "gpg"
+   ],
+   "file_names": [
+    "^\\.env(?:\\.(?!example$|sample$|template$|dist$)[\\w.-]+)?$",
+    "^id_(?:rsa|dsa|ecdsa|ed25519)$",
+    ".*\\.(?:pem|p12|pfx|jks|keystore)$",
+    "^\\.netrc$",
+    "^\\.git-credentials$",
+    "^\\.pgpass$",
+    "^\\.?credentials(?:\\.json)?$",
+    "^service[-_]?account.*\\.json$",
+    "^\\.htpasswd$",
+    "^.*_secrets?\\.(?:json|ya?ml)$"
+   ],
+   "env_names": "\\$\\{?[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_KEY|ACCESS_KEY|CREDENTIAL)[A-Za-z0-9_]*"
+  },
+  "firewall": {
+   "keywords": [
+    "(?:^|[;&|(`\\s])(?:ufw|iptables|ip6tables|nft|pfctl|firewall-cmd)\\s"
+   ],
+   "commands": [
+    "ufw",
+    "iptables",
+    "ip6tables",
+    "iptables-restore",
+    "ip6tables-restore",
+    "nft",
+    "nftables",
+    "pfctl",
+    "firewall-cmd"
+   ],
+   "readonly_args": [
+    "status",
+    "version",
+    "--version",
+    "-V",
+    "help",
+    "--help",
+    "-h",
+    "list",
+    "show",
+    "-L",
+    "-S",
+    "--list",
+    "--list-rules",
+    "--check",
+    "-C",
+    "-s",
+    "-sr",
+    "-sa",
+    "-si",
+    "-sn",
+    "-sT"
+   ]
+  },
+  "ad": {
+   "keywords": [
+    "\\b(?:Get|Set|New|Remove|Add|Enable|Disable|Unlock|Move|Rename|Restore|Reset|Search|Grant|Revoke|Sync|Clear|Install|Uninstall|Test|Import)-AD[A-Za-z]+",
+    "\\bImport-Module\\s+ActiveDirectory\\b",
+    "\\b(?:dsadd|dsmod|dsrm|dsmove|dsquery|dsget)\\b",
+    "\\bsamba-tool\\s+(?:user|group|domain|computer)\\b"
+   ],
+   "shells": [
+    "pwsh",
+    "powershell",
+    "pwsh.exe",
+    "powershell.exe"
+   ],
+   "tools": [
+    "dsadd",
+    "dsmod",
+    "dsrm",
+    "dsmove",
+    "dsquery",
+    "dsget",
+    "samba-tool"
+   ]
+  },
+  "audit-trail": {
+   "keywords": [
+    "\\b(?:rm|shred|truncate|unlink)\\b[^\\n]*(?:\\.claude/tierflow|\\$\\{?TF_STATE\\}?)[^\\n]*/events\\b"
+   ]
+  },
+  "gate-integrity": {
+   "keywords": [
+    "\\btf-switch\\s+(?:on|off|preset|allow-once|cap|repair|passphrase)\\b",
+    "(?:\\.claude/tierflow|\\$\\{?TF_STATE\\}?)/(?:switches|permits)\\b"
+   ]
+  }
+ },
+ "switch_defaults": {
+  "deploy": "deploy",
+  "delete": "delete-data",
+  "floor": "gate-integrity",
+  "sudo": "sudo",
+  "secrets": "secrets",
+  "firewall": "firewall",
+  "ad": "ad",
+  "audit-trail": "audit-trail"
+ }
+}
