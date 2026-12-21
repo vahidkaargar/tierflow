@@ -632,7 +632,7 @@ def cmd_digest(d, r):
     return 0
 
 
-RESUMABLE_BY = ("guard", "ladder", "budget", "coord", "agent")
+RESUMABLE_BY = ("guard", "ladder", "budget", "coord", "agent", "loop", "loop-guard")
 
 
 def _jade(action, reason, evidence):

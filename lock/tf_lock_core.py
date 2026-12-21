@@ -3054,6 +3054,17 @@ class SetupError(Exception):
     pass
 
 
+class LoaderSetupError(SetupError):
+    """A loader variable can inject code into the hook itself: this setup error is always a HARD deny."""
+
+
+def _loader_var():
+    for k in sorted(os.environ):
+        if os.environ.get(k) and (k in ("LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH") or k.startswith("DYLD_")):
+            return k
+    return ""
+
+
 def _repo_temp_roots():
     """Repo/test mode only (never called for an installed copy): the system temp dirs, same rule as tf_gate._in_system_temp:
     gettempdir(), /tmp, /private/tmp and the macOS per-user temp dir os.confstr(65537)."""
@@ -3072,9 +3083,9 @@ def _repo_temp_roots():
 
 def _setup(installed, lock_root, argv):
     """Fill _CFG. Installed: baked root, uid 0, no argv. Repo copy: --root DIR in the temp dir with the .tf-lock-test marker."""
-    for k in ("LD_PRELOAD", "LD_AUDIT", "DYLD_INSERT_LIBRARIES"):
-        if os.environ.get(k):
-            raise SetupError("the loader variable %s is set" % k)
+    k = _loader_var()
+    if k:
+        raise LoaderSetupError("the loader variable %s is set" % k)
     if installed:
         if not lock_root or not isinstance(lock_root, str):
             raise SetupError("the hook was not stamped with a lock root")
@@ -3131,6 +3142,9 @@ def main(installed, lock_root, argv):
         try:
             _setup(installed, lock_root, argv)
         except (SetupError, OSError, ValueError) as e:
+            if isinstance(e, LoaderSetupError):
+                emit_deny("TierFlow blocked this call: the lock check is not set up (%s). A loader variable can change what the hook runs, so this always stops." % e)
+                os._exit(0)
             fail_mode("is not set up (%s)" % (e if isinstance(e, SetupError) else type(e).__name__))
             os._exit(0)
         data = json.loads(raw.decode("utf-8"))

@@ -2347,7 +2347,8 @@ def hard_item(denied, pol, cmd_hash, tool):
     return {"switch": "hard", "repo": ",".join(cls), "remote_url": "", "ref": cmd_hash, "sha": cmd_hash, "why": "%s call: %s" % (tool, why)}
 
 
-def reason_for(denied, st):
+def reason_for(denied, st, single=False):
+    """single=True: the caller prints ONE allow-once id for the whole call, so no per-switch id is named here."""
     lines = []
     for it in denied:
         sw = it["switch"]
@@ -2367,9 +2368,12 @@ def reason_for(denied, st):
                          "Rewrite it as a push of one named branch from a known folder, then ask the owner." % (it["why"], sw))
         else:
             pid = item_key(it)
-            lines.append("TierFlow blocked this call: %s. Switch '%s' is ON. Stop and ask the owner. Recommended answer: approve only if the arbiter verify record for this commit is accepted. "
-                         "Owner step: `tf-switch allow-once %s`. Then run the same step as `tf-land -- <command>`. Do not try another route; every route is checked."
-                         % (it["why"], sw, pid))
+            if single:
+                lines.append("TierFlow blocked this call: %s. Switch '%s' is ON. Stop and ask the owner. Do not try another route; every route is checked." % (it["why"], sw))
+            else:
+                lines.append("TierFlow blocked this call: %s. Switch '%s' is ON. Stop and ask the owner. Recommended answer: approve only if the arbiter verify record for this commit is accepted. "
+                             "Owner step: `tf-switch allow-once %s`. Then run the same step as `tf-land -- <command>`. Do not try another route; every route is checked."
+                             % (it["why"], sw, pid))
     if st.get("problem"):
         lines.append("Switch state is damaged (%s), so every switch counts as on." % st["problem"])
     if not lock_installed():
@@ -2451,6 +2455,10 @@ def main():
         data = json.loads(raw)
         if not isinstance(data, dict):
             raise ValueError("hook input is not an object")
+        lv = sorted(k for k in os.environ if os.environ.get(k) and (k in ("LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH") or k.startswith("DYLD_")))
+        if lv:   # a loader variable can change what the hook runs: always a HARD deny
+            emit_deny("TierFlow blocked this call: the switch check is not set up (the loader variable %s is set). This always stops." % lv[0])
+            os._exit(0)
         if os.environ.get("TF_SWITCH_CRASH"):
             raise RuntimeError("crash seam")
         if os.environ.get("TF_SWITCH_SLEEP"):
@@ -2485,8 +2493,7 @@ def main():
             elif st["switches"].get(sw, "on") == "off":
                 continue
             elif permit_ok(it, now):
-                if sw == "plugin-code":
-                    use_permit(it)
+                use_permit(it)   # every owner permit is single use
                 continue
             else:
                 (denied if is_hard else warned).append(it)
@@ -2497,15 +2504,16 @@ def main():
                 use_permit(hid)
                 log_event(sid, tool, [dict(hid, why="owner allow-once " + item_key(hid))], st, cmd_hash)
                 os._exit(0)
-            for it in denied:
-                if it["switch"] in SW and it["switch"] not in ("spend",) and not unpinned(it):
-                    write_pending(it, cmd_txt, sid)
+            if hid is None:
+                for it in denied:
+                    if it["switch"] in SW and it["switch"] not in ("spend",) and not unpinned(it):
+                        write_pending(it, cmd_txt, sid)
             hint = ""
             if hid is not None:
                 hint = (" Owner can allow this one exact call once (1 hour, single use) with `tf-switch allow-once %s`; then repeat the same call."
                         % write_pending(hid, cmd_txt or tool, sid))
             log_event(sid, tool, denied, st, cmd_hash)
-            emit_deny(reason_for(denied, st) + hint)
+            emit_deny(reason_for(denied, st, single=hid is not None) + hint)
             os._exit(0)
         if warned:
             verdict, text = pol.decide(warned)
