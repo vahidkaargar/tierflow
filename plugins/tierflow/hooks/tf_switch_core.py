@@ -103,6 +103,9 @@ KW = _L(
     r"|\b(?:kubectl|helm|terraform|tofu|pulumi|wrangler)\b|rm\s+-[a-zA-Z]*[rR]|\bDROP\s+(?:TABLE|DATABASE)\b|\bFLUSHALL\b"
     r"|--force\b|\bnpm\s+publish\b|\bmerge\b[^\n]{0,40}\b(?:main|master)\b|--vacuum|TF_STATE|\bswitches/|tf-switch|tf-land"
     r"|\bdocker\s+push\b|\bcargo\s+publish\b", re.I)
+# A script on disk that merely names TF_STATE or --force (an option it parses, an env var it passes on) is not unreadable text.
+# The strong words stay in KW_DISK, and a script that names the switch files or the audit trail is a floor item elsewhere.
+KW_DISK = _L(KW.pattern.replace(r"|--force\b", "").replace("|TF_STATE", ""), re.I)
 SPAWN = _L(r"\b(?:system|popen|Popen|subprocess|child_process|exec|execSync|spawn|spawnSync|Kernel|Open3|shell_exec|"
                    r"passthru|proc_open|check_output|check_call)\b|`")
 EMBED = _L(r"""(?:^|[\"'(\[\s])((?:git|gh|glab|kubectl|helm|terraform|tofu|rm|docker|npm|make|tf-switch|tf-stop|tf-land|"""
@@ -881,6 +884,7 @@ class Ctx:
         self.written = {}
         self.items = []
         self.opaque = []
+        self.opaque_disk = []  # text of scripts read from disk: judged with KW_DISK
         self.cwd_unsure = False
         self.branch_override = {}
         self.disk_level = 0
@@ -1598,10 +1602,11 @@ def interp_body(text, ctx, depth, raw, disk=False):
         return
     norm = re.sub(r"""["']\s*,\s*["']""", " ", text)
     for m in EMBED.finditer(norm):
-        analyze_text(m.group(1), ctx, depth + 1, disk)
+        # a script on disk holds prose (docstrings, help text): a trailing full stop is not part of the command
+        analyze_text(m.group(1).rstrip(".,:") if disk else m.group(1), ctx, depth + 1, disk)
     if trail_text(text):
         ctx.add("floor", "a script changes the switch files or the audit trail")
-    ctx.opaque.append(text)
+    (ctx.opaque_disk if disk else ctx.opaque).append(text)
 
 
 def scan_file(path, ctx, depth, kind):
@@ -2265,7 +2270,7 @@ def classify(tool, tool_input, cwd, state=None):
         classify_edit(ti, ctx.cwd, ctx)
     elif tool.startswith("mcp__"):
         classify_mcp(tool, ti, ctx.cwd, ctx)
-    hit = [t for t in ctx.opaque if KW.search(t)]
+    hit = [t for t in ctx.opaque if KW.search(t)] + [t for t in ctx.opaque_disk if KW_DISK.search(t)]
     if hit:
         if not ctx.items:
             return "opaque"
