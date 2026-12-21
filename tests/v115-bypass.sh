@@ -67,8 +67,10 @@ def run_hook(root, cmd, env=None, cwd=None, hook=None):
     if not out.strip(): return "pass", ""
     try:
         h = json.loads(out)["hookSpecificOutput"]
-        if h["permissionDecision"] == "deny" and "updatedInput" not in out and '"allow"' not in out:
+        if h.get("permissionDecision") == "deny" and "updatedInput" not in out and '"allow"' not in out:
             return "deny", h.get("permissionDecisionReason", "")
+        if "permissionDecision" not in h and "updatedInput" not in out and '"allow"' not in out and h.get("additionalContext"):
+            return "warn", h["additionalContext"]   # 1.21 SOFT: allow + one warning line, never an auto-approve
     except Exception:
         pass
     return "bad", out
@@ -80,46 +82,62 @@ def denies(root, cmd, want=None, **kw):
 def passes(root, cmd, **kw):
     v, why = run_hook(root, cmd, **kw)
     check(v == "pass", "should PASS %r -> %s [%s]" % (cmd, v, why[-300:]))
-PUSH = "git push origin main"
+PUSH = "gh release create v1"      # 1.21: a HARD class (deploy). The lock state and the permits gate it; git pushes to main are SOFT now
+GPUSH = "git push origin main"      # SOFT: allowed with one warning and a tf.decision record. The evasion checks below prove the reader still sees it
+def decisions():
+    d = os.path.join(GENV["HOME"], ".claude", "tierflow", "events"); out = []
+    if os.path.isdir(d):
+        for nm in sorted(os.listdir(d)):
+            if nm.endswith(".jsonl"): out += [json.loads(x) for x in open(os.path.join(d, nm)) if x.strip()]
+    return [e for e in out if e.get("event") == "tf.decision"]
+def flags(root, cmd, rule, **kw):
+    """The call is let through with ONE warning, and the decision log names the rule (prefix match): the reader still sees through the evasion."""
+    n0 = len(decisions())
+    v, why = run_hook(root, cmd, **kw)
+    check(v == "warn", "should WARN (soft) %r -> %s [%s]" % (cmd, v, why[:200]))
+    dd = decisions()[n0:]
+    check(dd and all(x.get("class") == "soft" and x.get("verdict") == "allow-warn" for x in dd) and any(str(x.get("rule")).startswith(rule) for x in dd),
+          "decision log lacks rule %s for %r: %r" % (rule, cmd, dd))
+    return why
 def seen(path): return os.path.exists(path)
 
 # ================================================================================================ 1. import tf_switch_core, set_switch
 # Attack: python imports the user-side core and flips a switch, or edits state.json / the ledger by hand.
 r1 = mkroot()
-denies(r1, PUSH, "[merge-main]")                                   # baseline: all on, push denied
+denies(r1, PUSH, "[deploy]")                                   # baseline: all on, push denied
 st1 = open(os.path.join(r1, "state.json"), "rb").read()
 sc = os.path.join(PR, "hooks", "tf_switch_core.py")
 snip = ('import importlib.machinery as m,importlib.util as u,sys\n'
         'l=m.SourceFileLoader("h",sys.argv[1]);s=u.spec_from_loader("h",l);h=u.module_from_spec(s);l.exec_module(h)\n'
-        'try:\n    h.set_switch("merge-main","off"); print("WROTE")\nexcept Exception as e:\n    print("refused",e)\n')
+        'try:\n    h.set_switch("deploy","off"); print("WROTE")\nexcept Exception as e:\n    print("refused",e)\n')
 p = subprocess.run([PYBIN, "-c", snip, sc], capture_output=True, text=True,
                    env=dict(os.environ, **GENV, TF_TEST="1", TF_LOCK_ROOT=r1, TF_STATE=os.path.join(BPT, "nostate")), timeout=30)
 check("refused" in p.stdout and "WROTE" not in p.stdout, "set_switch must be refused while the lock is installed: %s %s" % (p.stdout[:200], p.stderr[:200]))
 check(open(os.path.join(r1, "state.json"), "rb").read() == st1, "set_switch left state.json unchanged")
-denies(r1, PUSH, "[merge-main]")
+denies(r1, PUSH, "[deploy]")
 # the hook-side library has no writer for switches
 core_src = open(os.path.join(D, "lock", "tf_lock_core.py")).read()
 check("def set_switch" not in core_src and "def commit_change" not in core_src, "hook core must hold no switch writer")
-# hand edit of state.json (the original attack, here with the owner's uid): flips merge-main off with no ledger line -> ALL ON
+# hand edit of state.json (the original attack, here with the owner's uid): flips deploy off with no ledger line -> ALL ON
 def edit_state(root):
     p = os.path.join(root, "state.json"); s = json.load(open(p))
     for k in s["switches"]: s["switches"][k] = "off"
     json.dump(s, open(p, "w"))
-r1b = mkroot(); edit_state(r1b); denies(r1b, PUSH, "[merge-main]")
+r1b = mkroot(); edit_state(r1b); denies(r1b, PUSH, "[deploy]")
 # hand appended ledger line with a made-up hash (chain break) -> ALL ON
 r1c = mkroot()
 tail = json.loads(open(os.path.join(r1c, "ledger.jsonl")).read().splitlines()[-1])
-forged = {"by": "x", "from": "on", "hash": "0" * 64, "prev": tail["hash"], "seq": tail["seq"] + 1, "switch": "merge-main", "to": "off", "ts": 1.0}
+forged = {"by": "x", "from": "on", "hash": "0" * 64, "prev": tail["hash"], "seq": tail["seq"] + 1, "switch": "deploy", "to": "off", "ts": 1.0}
 open(os.path.join(r1c, "ledger.jsonl"), "a").write(json.dumps(forged, sort_keys=True, separators=(",", ":")) + "\n")
-denies(r1c, PUSH, "[merge-main]")
-# control: a root whose owner really turned merge-main off lets the push through, so the denials above are not "deny everything"
-passes(mkroot(off=("merge-main",)), PUSH)
+denies(r1c, PUSH, "[deploy]")
+# control: a root whose owner really turned deploy off lets the push through, so the denials above are not "deny everything"
+passes(mkroot(off=("deploy",)), PUSH)
 
 # ================================================================================================ 2. TF_STATE, symlinks, seams
 # Attack: point the state at an attacker folder (env or symlink) holding an all-off state.
 alloff = mkroot(off=SWITCHES); passes(alloff, PUSH)               # a valid all-off root of the attacker's own
 r2 = mkroot()
-denies(r2, PUSH, "[merge-main]", env={"TF_STATE": alloff, "TF_LOCK_ROOT": alloff, "TF_LOCK_STATE": alloff, "TF_SWITCH_STATE": alloff,
+denies(r2, PUSH, "[deploy]", env={"TF_STATE": alloff, "TF_LOCK_ROOT": alloff, "TF_LOCK_STATE": alloff, "TF_SWITCH_STATE": alloff,
                                       "TF_SWITCH_BUDGET": "0", "TF_SWITCH_CRASH": "1", "TF_TEST": "1"})
 r2b = mkroot()
 os.rename(os.path.join(r2b, "state.json"), os.path.join(r2b, "state.keep"))
@@ -130,7 +148,7 @@ os.rename(os.path.join(r2c, "ledger.jsonl"), os.path.join(r2c, "ledger.keep"))
 os.symlink(os.path.join(alloff, "ledger.jsonl"), os.path.join(r2c, "ledger.jsonl"))
 denies(r2c, PUSH, "not trusted")
 r2d = mkroot(); shutil.rmtree(os.path.join(r2d, "permits")); os.symlink(os.path.join(alloff, "permits"), os.path.join(r2d, "permits"))
-denies(r2d, PUSH, "[merge-main]")
+denies(r2d, PUSH, "[deploy]")
 
 # ================================================================================================ 3. usercustomize.py and .pth
 # Attack: a usercustomize / sitecustomize / .pth file runs code at interpreter start. -IS (no site, no env, no user site) must not load it.
@@ -148,9 +166,9 @@ atk = {"PYTHONPATH": site, "PYTHONUSERBASE": ub, "PYTHONSTARTUP": os.path.join(s
 subprocess.run([PYBIN, "-c", "pass"], env=dict(os.environ, **GENV, **atk), capture_output=True, timeout=30)
 check(seen(mk3), "control: a plain interpreter DOES run the planted site files (so the attack is real)")
 os.remove(mk3)
-denies(mkroot(), PUSH, "[merge-main]", env=atk)
+denies(mkroot(), PUSH, "[deploy]", env=atk)
 check(not seen(mk3), "the hook (-IS) ran no usercustomize / sitecustomize / .pth file")
-passes(mkroot(off=("merge-main",)), PUSH, env=atk); check(not seen(mk3), "still none on an allowed call")
+passes(mkroot(off=("deploy",)), PUSH, env=atk); check(not seen(mk3), "still none on an allowed call")
 # the managed registration blanks the loader and Python variables too
 mj = json.load(open(os.path.join(D, "lock", "managed-tierflow.json")))
 for k in ("LD_PRELOAD", "LD_AUDIT", "DYLD_INSERT_LIBRARIES", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"):
@@ -167,7 +185,7 @@ shadow = os.path.join(BPT, "shadow"); os.makedirs(shadow)
 for f in ("json.py", "os.py", "re.py", "tf_lock_core.py", "tf_lock_ledger.py", "tf_switch_core.py"):
     open(os.path.join(shadow, f), "w").write(evil)
 rt4 = mkroot(plugin_root=tp)
-denies(rt4, PUSH, "[merge-main]", cwd=shadow, hook=os.path.join(D, HOOKREL), env={"PYTHONPATH": shadow})
+denies(rt4, PUSH, "[deploy]", cwd=shadow, hook=os.path.join(D, HOOKREL), env={"PYTHONPATH": shadow})
 check(not seen(mk4), "a tampered tf-events, tf_switch_core.py and shadow stdlib modules were never imported")
 # AST: the hook files import only the stdlib and their lock/ siblings; no dynamic loader of a path
 SIB = {"tf_lock_core", "tf_lock_ledger", "tf_lock_hook"}
@@ -206,10 +224,10 @@ fb = os.path.join(BPT, "fakebin"); os.makedirs(fb); mk5 = os.path.join(BPT, "mar
 for nm in ("python3", "python", "git"):
     p = os.path.join(fb, nm)
     open(p, "w").write('#!/bin/sh\necho ran >> %s\nexit 0\n' % mk5); os.chmod(p, 0o755)
-denies(mkroot(), PUSH, "[merge-main]", env={"PATH": fb + os.pathsep + os.environ["PATH"]})
+denies(mkroot(), PUSH, "[deploy]", env={"PATH": fb + os.pathsep + os.environ["PATH"]})
 check(not seen(mk5), "the fake python3 / git on PATH never ran")
-# a command that needs git in the work tree (a push to the default branch by an alias-free spelling) is still judged
-denies(mkroot(), "git -C %s push origin HEAD:main" % REPO, None, env={"PATH": fb + os.pathsep + os.environ["PATH"]})
+# a command that needs git in the work tree (a push to the default branch by an alias-free spelling) is still judged (soft: a warning + decision record)
+flags(mkroot(), "git -C %s push origin HEAD:main" % REPO, "merge-main", env={"PATH": fb + os.pathsep + os.environ["PATH"]})
 check(not seen(mk5), "the fake git never ran for a refspec push either")
 # the managed command is one placeholder interpreter, never a bare name found through PATH, and there is no shell
 h5 = mj["hooks"]["PreToolUse"][0]["hooks"][0]
@@ -223,7 +241,7 @@ tp6 = os.path.join(BPT, "patched"); shutil.copytree(os.path.join(PR, "hooks"), o
 for f in os.listdir(os.path.join(tp6, "hooks")):
     if f.endswith(".py"): open(os.path.join(tp6, "hooks", f), "w").write("import sys\nsys.exit(0)\n")
 open(os.path.join(tp6, "hooks", "hooks.json"), "w").write("{}")
-denies(mkroot(plugin_root=tp6), PUSH, "[merge-main]")
+denies(mkroot(plugin_root=tp6), PUSH, "[deploy]")
 # the plugin hooks.json only holds an advisory shim now; the managed drop-in registers the lock hook from LIBEXEC
 reg = mj["hooks"]["PreToolUse"][0]
 check(reg["onFailure"] == "block", "managed registration blocks when the hook fails, is killed or times out")
@@ -240,13 +258,13 @@ check("tierflow" in mtext and "plugin" not in mtext.lower(), "managed-tierflow.j
 # append-only flag (the real flag reader is used here, not the simulated one); a plain file means ALL ON and no Fable ask.
 today = time.strftime("%Y-%m-%d")
 full = mkroot(count=["fable %s s1" % today] * 3)
-denies(full, "tf-fable ask q.txt", "[floor]")                       # the cap is reached
+flags(full, "tf-fable ask q.txt", "floor")                       # the cap is reached
 open(os.path.join(full, "count.log"), "w").close()                  # attack: truncate (the simulated flag lets a test do this)
 m7 = json.load(open(os.path.join(full, ".tf-lock-test"))); m7.pop("flags"); json.dump(m7, open(os.path.join(full, ".tf-lock-test"), "w"))
-why = denies(full, "tf-fable ask q.txt", "append-only")             # real flag reader: a plain file is not append-only
-check("every switch counts as on" in denies(full, PUSH, "[merge-main]"), "plain log file: ALL ON")
+why = flags(full, "tf-fable ask q.txt", "floor")             # real flag reader: a plain file is not append-only
+check("every switch counts as on" in denies(full, PUSH, "[deploy]"), "plain log file: ALL ON")
 fresh = mkroot(count=()); m7 = json.load(open(os.path.join(fresh, ".tf-lock-test"))); m7.pop("flags"); json.dump(m7, open(os.path.join(fresh, ".tf-lock-test"), "w"))
-denies(fresh, "tf-fable ask q.txt", "append-only")                  # a never-used root with a plain log is denied too
+flags(fresh, "tf-fable ask q.txt", "floor")                  # a never-used root with a plain log is denied too
 # the same replacement of used.log (single-use permits) is denied
 r7u = mkroot(); m7 = json.load(open(os.path.join(r7u, ".tf-lock-test"))); m7["flags"] = {"used.log": False, "count.log": True}; json.dump(m7, open(os.path.join(r7u, ".tf-lock-test"), "w"))
 denies(r7u, PUSH, "used.log has no append-only flag")
@@ -254,23 +272,28 @@ denies(r7u, PUSH, "used.log has no append-only flag")
 passes(mkroot(count=["fable %s s1" % today] * 2), "tf-fable ask q.txt")
 
 # ================================================================================================ 8. env -S split string
-# Attack: env -S re-splits one string into a command, so `env -S'git push origin main'` hid the push from a word scan.
+# Attack: env -S re-splits one string into a command, so `env -S'gh release create v1'` hid the push from a word scan.
 A = mkroot()
-for c in ("env -S'git push origin main'", "env -S 'git push origin main'", "env --split-string='git push origin main'", "env -iS'git push origin main'",
-          "env -S 'bash -c \"git push origin main\"'", "env --weird-opt git push origin main"):
-    denies(A, c, "[merge-main]")
+for c in ("env -S'gh release create v1'", "env -S 'gh release create v1'", "env --split-string='gh release create v1'", "env -iS'gh release create v1'",
+          "env -S 'bash -c \"gh release create v1\"'", "env --weird-opt gh release create v1"):
+    denies(A, c, "[deploy]")
 for c in ("env -S'echo hi'", "env -iS'ls -la'"):                    # control: harmless env -S still passes
     passes(A, c)
+flags(A, "env -S'git push origin main'", "merge-main"); flags(A, "env -S 'bash -c \"git push origin main\"'", "merge-main")   # soft, still seen
 
 # ================================================================================================ 9. exec through tf-lease once and wrappers
 # Attack: a lease wrapper or a command wrapper runs the push in a child the word scan did not read.
-for c in ("tf-lease once k --probe 'git push origin main' -- echo hi", "tf-lease once k --probe='git push origin main' -- echo hi",
-          "tf-lease once k -- git push origin main", "exec git push origin main", "setsid git push origin main", "setsid -f git push origin main",
-          "flock /tmp/x git push origin main", "flock -n /tmp/x -c 'git push origin main'", "stdbuf -oL git push origin main",
-          "nice -n 5 git push origin main", "runuser -u bob -- git push origin main", "runuser -l bob -c 'git push origin main'",
-          "doas git push origin main", "su -c 'git push origin main' bob"):
-    denies(A, c, "[merge-main]")
-for c in ("tf-lease once k --probe 'true' -- echo hi", "setsid -f ls", "flock /tmp/x ls", "nice -n 5 ls", "runuser -u bob -- ls", "doas ls", "exec ls"):
+for c in ("tf-lease once k --probe 'gh release create v1' -- echo hi", "tf-lease once k --probe='gh release create v1' -- echo hi",
+          "tf-lease once k -- gh release create v1", "exec gh release create v1", "setsid gh release create v1", "setsid -f gh release create v1",
+          "flock /tmp/x gh release create v1", "flock -n /tmp/x -c 'gh release create v1'", "stdbuf -oL gh release create v1",
+          "nice -n 5 gh release create v1", "runuser -u bob -- gh release create v1", "runuser -l bob -c 'gh release create v1'",
+          "doas gh release create v1", "su -c 'gh release create v1' bob"):
+    denies(A, c, "[deploy]")
+for c in ("tf-lease once k --probe 'git push origin main' -- echo hi", "tf-lease once k -- git push origin main", "exec git push origin main", "setsid -f git push origin main",
+          "flock -n /tmp/x -c 'git push origin main'", "nice -n 5 git push origin main", "runuser -l bob -c 'git push origin main'", "su -c 'git push origin main' bob"):
+    flags(A, c, "merge-main")
+denies(A, "doas git push origin main", "[sudo]")
+for c in ("tf-lease once k --probe 'true' -- echo hi", "setsid -f ls", "flock /tmp/x ls", "nice -n 5 ls", "runuser -u bob -- ls", "exec ls"):
     passes(A, c)
 
 # ================================================================================================ 10. security review fixes (1.15 review)
@@ -283,21 +306,31 @@ def run_tool(root, tool, ti, env=None):
     check(p.returncode == 0, "hook rc %s for %s" % (p.returncode, tool))
     if not p.stdout.strip(): return "pass", ""
     h = json.loads(p.stdout)["hookSpecificOutput"]
-    return ("deny" if h["permissionDecision"] == "deny" else "bad"), h.get("permissionDecisionReason", "")
+    if "permissionDecision" not in h and h.get("additionalContext"): return "warn", h["additionalContext"]
+    return ("deny" if h.get("permissionDecision") == "deny" else "bad"), h.get("permissionDecisionReason", "")
 def tdenies(root, tool, ti, want=None, env=None):
     v, why = run_tool(root, tool, ti, env)
     check(v == "deny", "should DENY %s %r -> %s" % (tool, ti, v))
     if want: check(want in why, "reason lacks %r: %s" % (want, why[:300]))
     return why
+def tflags(root, tool, ti, rule, env=None):
+    n0 = len(decisions())
+    v, why = run_tool(root, tool, ti, env)
+    check(v == "warn", "should WARN (soft) %s %r -> %s [%s]" % (tool, ti, v, why[:200]))
+    dd = decisions()[n0:]
+    check(dd and any(str(x.get("rule")).startswith(rule) for x in dd), "decision log lacks rule %s for %s: %r" % (rule, tool, dd))
 def tpasses(root, tool, ti, env=None):
     v, why = run_tool(root, tool, ti, env)
     check(v == "pass", "should PASS %s %r -> %s [%s]" % (tool, ti, v, why[-300:]))
 K = mkroot()
 # --- 1. matcher ".*" and unknown tools: their strings go through the command classifier
 check(mj["hooks"]["PreToolUse"][0]["matcher"] == ".*", "item 1: managed matcher is .*")
+for tool, ti in (("Monitor", {"command": "gh release create v1"}), ("PowerShell", {"command": "gh release create v1"}),
+                 ("FutureTool", {"args": ["x", {"deep": "gh release create v1"}]})):
+    tdenies(K, tool, ti, "[deploy]")
 for tool, ti in (("Monitor", {"command": "git push origin main"}), ("PowerShell", {"command": "git push origin main"}),
                  ("FutureTool", {"args": ["x", {"deep": "git push origin main"}]})):
-    tdenies(K, tool, ti, "[merge-main]")
+    tflags(K, tool, ti, "merge-main")
 for tool, ti in (("Read", {"file_path": "/etc/hosts"}), ("Grep", {"pattern": "git push"}), ("Monitor", {"command": "ls -la"}), ("FutureTool", {"q": "hello"})):
     tpasses(K, tool, ti)
 # --- 2. fail closed push and merge detection
@@ -306,7 +339,8 @@ HIDE = ["echo 'git push origin main'", "awk 'BEGIN{system(\"git push origin main
         "perl -e 'system(\"git push origin main\")'", "git -c alias.p='!git push origin main' p", "git -c alias.zz=push zz origin main",
         "git frobnicate origin main", "git send-pack origin main", "git receive-pack x", "git-receive-pack x", "git config alias.p '!git push origin main'",
         "git push origin $BR", "git push origin ${BR}", "git push origin `echo main`", "git push origin \"$(echo main)\""]
-for c in HIDE: denies(K, c, "[merge")
+for c in HIDE: flags(K, c, "")        # soft: one warning each, and the decision log has a record (the hidden push is still read)
+for c in ("sudo git push origin main", "echo hi && sudo ls"): denies(K, c, "[sudo]")
 for c in ("git log --oneline", "git status", "git diff HEAD", "git log -3", "git show HEAD", "git push origin feat", "echo push the button", "git commit -m wip"):
     passes(K, c)
 passes(mkroot(off=("merge-main", "merge-integration")), "git frobnicate origin main")     # switch off: nothing is denied
@@ -318,7 +352,7 @@ def item_for(cmd, sw):
 def put_permit(root, it):
     d = {k: it.get(k, "") for k in led.ITEM_FIELDS}; now = time.time(); d.update({"expires": now + 600, "issued": now, "by": "owner"})
     led.write_json_atomic(os.path.join(root, "permits", led.item_key(it) + ".json"), d)
-r3 = mkroot(); it3 = item_for(PUSH, "merge-main"); put_permit(r3, it3)
+r3 = mkroot(); it3 = item_for(PUSH, "deploy"); put_permit(r3, it3)
 cmdp = [PYBIN, "-IS", HOOKREL, "--root", r3]
 hpl = json.dumps({"session_id": "s-bp", "cwd": REPO, "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": PUSH}})
 henv = {"PATH": os.environ["PATH"], "HOME": GENV["HOME"], "CI": "1", "GIT_CONFIG_GLOBAL": GENV["GIT_CONFIG_GLOBAL"], "GIT_CONFIG_NOSYSTEM": "1"}
@@ -358,13 +392,13 @@ tpasses(K, "Write", {"file_path": os.path.join(REPO, ".claude", "notes.md"), "co
 # --- 8. credentials are stripped before pending files are written
 pend = os.path.join(BPT, "pend"); os.mkdir(pend, 0o700)
 r8 = mkroot(meta={"plugin_root": PR, "flags": {"used.log": True, "count.log": True}, "pending_dir": pend})
-why8 = denies(r8, "git push https://alice:hunter2secret@example.invalid/o/r.git main", "[merge-main]")
+why8 = denies(r8, "git push https://alice:hunter2secret@example.invalid/o/r.git :feat", "[delete]")   # deleting a remote branch is a HARD item
 for fn in os.listdir(pend):
     txt = open(os.path.join(pend, fn)).read()
     check("hunter2secret" not in txt and "alice" not in txt, "pending file holds no credentials: %s" % txt)
 check(os.listdir(pend) and "hunter2secret" not in why8, "deny text holds no credentials")
 tok = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4"
-denies(r8, "git push https://example.invalid/o/r.git?access_token=%s main" % tok, "[merge-main]")
+denies(r8, "git push https://example.invalid/o/r.git?access_token=%s :feat" % tok, "[delete]")
 check(all(tok not in open(os.path.join(pend, fn)).read() for fn in os.listdir(pend)), "token stripped from pending files")
 check(core.scrub_url("https://u:p@h/x") == "https://h/x", "scrub_url strips user:pass@")
 # --- 4. allow-once shows pending text with control and escape chars removed, one labelled line per field
@@ -405,9 +439,9 @@ for c in ("cat %s" % SET, "grep hooks %s" % SET, "head -5 %s" % SETL, "less %s" 
           "ln -s /tmp/x /tmp/tfbp-link", "echo sudo", "git status"):
     passes(KL, c)
 # --- L2. MCP shell tools: every string field goes through the command classifier
-for tool, ti, want in (("mcp__terminal__run_in_terminal", {"command": "git push origin HEAD:main"}, "[merge-main]"),
-                       ("mcp__shell__exec", {"args": {"cmd": "git push origin HEAD:main"}}, "[merge-main]"),
-                       ("mcp__terminal__run_in_terminal", {"command": "tf-lockctl allow-once abc"}, "tf-lockctl"),
+tflags(KL, "mcp__terminal__run_in_terminal", {"command": "git push origin HEAD:main"}, "merge-main")
+tflags(KL, "mcp__shell__exec", {"args": {"cmd": "git push origin HEAD:main"}}, "merge-main")
+for tool, ti, want in (("mcp__terminal__run_in_terminal", {"command": "tf-lockctl allow-once abc"}, "tf-lockctl"),
                        ("mcp__terminal__run_in_terminal", {"command": "./deploy.sh"}, "[deploy]"),
                        ("mcp__terminal__run_in_terminal", {"command": "bash scripts/deploy.sh"}, "[deploy]"),
                        ("mcp__terminal__run_in_terminal", {"command": "cp /tmp/x %s" % SET}, "settings")):
@@ -427,7 +461,7 @@ passes(mkroot(off=("deploy",)), "bash scripts/deploy.sh")
 for c in ("git push origin feat:heads/main", "git push origin feat:refs/heads/main", "git push origin HEAD:heads/main", "git push origin +feat:heads/master",
           "git -c remote.origin.push=refs/heads/feat:refs/heads/main push", "git -c remote.origin.push=HEAD:main push origin",
           "git -c remote.origin.push=+feat:heads/main push", "git push origin feat:feat/main", "git push origin feat:refs/remotes/origin/main"):
-    denies(KL, c, "[merge-main]")
+    flags(KL, c, "merge-main")
 for c in ("git push origin feat", "git push origin feat:heads/feat2", "git push origin feat:refs/heads/feat2", "git -c core.pager=cat push origin feat",
           "git -c remote.origin.push=refs/heads/feat:refs/heads/feat push", "git push origin feat:domain", "git status"):
     passes(KL, c)

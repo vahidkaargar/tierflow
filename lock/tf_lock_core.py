@@ -7,7 +7,12 @@ docs/specs/2026-12-19-tierflow-1.15-real-lock.md). It has NO writers for the loc
 line in the append-only used.log (a single-use permit, before the call is let through; if the append fails the call is denied)
 and, when installed, a best-effort pending item file in the user's own state folder so the owner can run `tf-lockctl allow-once`.
 
-FAILS CLOSED. Any read problem (symlink, wrong owner, group/other-writable file, missing append-only flag on a .log file, broken
+1.21 SOFT GATES: only the HARD classes (sudo, permanent delete of real data, deploy/publish, secrets, firewall, Active Directory, audit-trail
+wipe, gate integrity) deny; the list is the root-owned hard.json installed next to this file. Every other finding is SOFT: the call goes
+through with one warning line in additionalContext and a tf.decision record. A crash, bad input, a setup problem or the 3 s budget denies
+only when a HARD keyword is in the text. The lock state (switches, permits) still gates the HARD deploy and delete items.
+
+Lock state: any read problem (symlink, wrong owner, group/other-writable file, missing append-only flag on a .log file, broken
 chain, state that differs from the ledger) means ALL ON: every switch on and no permit honoured. Floor items (owner commands,
 the lock files, the nested-claude escape) are never allowed for agents. The hook prints a deny or nothing. It never prints allow.
 
@@ -108,6 +113,228 @@ EMBED = _L(r"""(?:^|[\"'(\[\s])((?:claude|tf-lockctl|tf-fable|git|gh|glab|kubect
 
 
 
+
+
+# --------------------------------------------------------------------------------------------- soft gates (1.21 hard list)
+# Same rules as plugins/tierflow/policy/tf_policy.py, but the list comes from the root-owned hard.json next to this file.
+# Only HARD classes deny. Everything else is SOFT: one warning line and one tf.decision record.
+P_BUILTIN = {
+    "version": 1,
+    "doc": "class -> keywords (regex, used on raw text when the real classifier cannot run) and classifier data",
+    "classes": {
+        "sudo": {"keywords": [r"(?:^|[;&|(`\s])(?:sudo|doas)(?:\s|$)"]},
+        "delete-data": {"keywords": [r"\brm\s+(?:-\S+\s+)*-\w*[rR]", r"\bshred\b", r"\bdropdb\b", r"\bDROP\s+(?:TABLE|DATABASE)\b",
+                                     r"\bFLUSHALL\b", r"\bterraform\s+destroy\b", r"\bkubectl\s+delete\b", r"\bgh\s+repo\s+delete\b"]},
+        "deploy": {"keywords": [r"\bnpm\s+publish\b", r"\bdocker\s+push\b", r"\bcargo\s+publish\b", r"\btwine\s+upload\b",
+                                r"\bgem\s+push\b", r"\bterraform\s+apply\b", r"\bkubectl\s+(?:apply|rollout)\b", r"\bhelm\s+(?:install|upgrade)\b",
+                                r"\bwrangler\s+(?:deploy|publish)\b", r"\bgh\s+release\s+create\b", r"\bvercel\b[^\n]*--prod\b",
+                                r"(?:^|[\s/])deploy[-_.\w]*\.sh\b"]},
+        "secrets": {"keywords": [r"(?:^|[\s/='\"])\.env(?:\.(?!example|sample|template|dist)[\w.-]+)?(?![\w.-])",
+                                 r"\bid_(?:rsa|dsa|ecdsa|ed25519)\b(?!\.pub)", r"\.(?:pem|p12|pfx)\b", r"\.netrc\b",
+                                 r"\.git-credentials\b", r"\.pgpass\b", r"\.aws/credentials\b", r"\bsecurity\s+find-generic-password\b",
+                                 r"\bgh\s+auth\s+token\b", r"\bprintenv\s+\w*(?:TOKEN|SECRET|PASSWORD|API_?KEY)"],
+                    "readers": ["cat", "head", "tail", "less", "more", "bat", "nl", "tac", "strings", "xxd", "od", "hexdump", "base64",
+                                "cp", "scp", "rsync", "source", ".", "grep", "egrep", "fgrep", "rg", "ag", "awk", "sed", "cut",
+                                "sort", "jq", "yq", "curl", "openssl", "ssh-add", "gpg"],
+                    "file_names": [r"^\.env(?:\.(?!example$|sample$|template$|dist$)[\w.-]+)?$", r"^id_(?:rsa|dsa|ecdsa|ed25519)$",
+                                   r".*\.(?:pem|p12|pfx|jks|keystore)$", r"^\.netrc$", r"^\.git-credentials$", r"^\.pgpass$",
+                                   r"^\.?credentials(?:\.json)?$", r"^service[-_]?account.*\.json$", r"^\.htpasswd$", r"^.*_secrets?\.(?:json|ya?ml)$"],
+                    "env_names": r"\$\{?[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_KEY|ACCESS_KEY|CREDENTIAL)[A-Za-z0-9_]*"},
+        "firewall": {"keywords": [r"(?:^|[;&|(`\s])(?:ufw|iptables|ip6tables|nft|pfctl|firewall-cmd)\s"],
+                     "commands": ["ufw", "iptables", "ip6tables", "iptables-restore", "ip6tables-restore", "nft", "nftables", "pfctl", "firewall-cmd"],
+                     "readonly_args": ["status", "version", "--version", "-V", "help", "--help", "-h", "list", "show", "-L", "-S", "--list",
+                                       "--list-rules", "--check", "-C", "-s", "-sr", "-sa", "-si", "-sn", "-sT"]},
+        "ad": {"keywords": [r"\b(?:Get|Set|New|Remove|Add|Enable|Disable|Unlock|Move|Rename|Restore|Reset|Search|Grant|Revoke|Sync|Clear|Install|Uninstall|Test|Import)-AD[A-Za-z]+",
+                            r"\bImport-Module\s+ActiveDirectory\b", r"\b(?:dsadd|dsmod|dsrm|dsmove|dsquery|dsget)\b", r"\bsamba-tool\s+(?:user|group|domain|computer)\b"],
+               "shells": ["pwsh", "powershell", "pwsh.exe", "powershell.exe"],
+               "tools": ["dsadd", "dsmod", "dsrm", "dsmove", "dsquery", "dsget", "samba-tool"]},
+        "audit-trail": {"keywords": [r"\b(?:rm|shred|truncate|unlink)\b[^\n]*(?:\.claude/tierflow|\$\{?TF_STATE\}?)[^\n]*/events\b"]},
+        "gate-integrity": {"keywords": [r"\btf-switch\s+(?:on|off|preset|allow-once|cap|repair|passphrase)\b",
+                                        r"(?:\.claude/tierflow|\$\{?TF_STATE\}?)/(?:switches|permits)\b"]},
+    },
+    "switch_defaults": {"deploy": "deploy", "delete": "delete-data", "floor": "gate-integrity", "sudo": "sudo", "secrets": "secrets",
+                        "firewall": "firewall", "ad": "ad", "audit-trail": "audit-trail"},
+}
+
+_p_cfg = None
+_p_rx = {}
+
+
+def _p_valid(d):
+    try:
+        return (isinstance(d, dict) and isinstance(d["classes"], dict) and isinstance(d["switch_defaults"], dict)
+                and all(isinstance(v, dict) and isinstance(v.get("keywords"), list) for v in d["classes"].values())
+                and set(P_BUILTIN["classes"]) <= set(d["classes"]))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _p_paths():
+    """hard.json next to this file (installed: the root-owned copy, checked); the repo copy also reads policy/hard.json."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    c = [os.path.join(here, "hard.json")]
+    if not _CFG.get("installed", True):
+        c.append(os.path.normpath(os.path.join(here, "..", "plugins", "tierflow", "policy", "hard.json")))
+    return c
+
+
+def _p_trusted(path):
+    """Installed copy: a regular file owned by root, not group or other writable. Repo copy: any regular file."""
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    if _CFG.get("installed", True) and (st.st_uid != 0 or st.st_mode & 0o022):
+        return False
+    return True
+
+
+def p_config():
+    """The lock's own hard list (hard.json, installed by install-lock.sh) when it is whole, else the built-in table (never an empty one)."""
+    global _p_cfg
+    if _p_cfg is None:
+        _p_cfg = P_BUILTIN
+        for pth in _p_paths():
+            try:
+                if not _p_trusted(pth):
+                    continue
+                with open(pth, "r", encoding="utf-8") as f:
+                    d = json.load(f)
+                if _p_valid(d):
+                    _p_cfg = d
+                    break
+            except Exception:  # noqa: BLE001
+                pass
+    return _p_cfg
+
+
+def _p_re(p, flags=0):
+    k = (p, flags)
+    if k not in _p_rx:
+        _p_rx[k] = re.compile(p, flags)
+    return _p_rx[k]
+
+
+def p_item_class(it):
+    """Hard class id for one finding, or None when it is soft. An explicit it["cls"] wins ("soft" or a hard id)."""
+    c = it.get("cls") if isinstance(it, dict) else None
+    cfg = p_config()
+    if c == "soft":
+        return None
+    if c in cfg["classes"]:
+        return c
+    return cfg["switch_defaults"].get(str(it.get("switch", "")))
+
+
+def p_hard_keyword(text):
+    """Hard class id whose keyword appears in raw text, else None. Used when the real check crashed or cannot read the text."""
+    if not isinstance(text, str) or not text:
+        return None
+    try:
+        for cid, spec in p_config()["classes"].items():
+            for p in spec.get("keywords", ()):
+                if _p_re(p).search(text):
+                    return cid
+    except Exception:  # noqa: BLE001
+        for cid, spec in P_BUILTIN["classes"].items():
+            for p in spec["keywords"]:
+                if re.search(p, text):
+                    return cid
+    return None
+
+
+def p_decide(items):
+    """-> ("deny", reason) when any item is in a HARD class, else ("soft", warning line). No items: ("soft", "")."""
+    hard, soft = [], []
+    for it in items or ():
+        c = p_item_class(it)
+        (hard if c else soft).append((c, str(it.get("why") or it.get("switch") or "")))
+    if hard:
+        why = "; ".join(sorted({"%s (%s)" % (w, c) for c, w in hard}))[:600]
+        return "deny", ("TierFlow blocked this call: it %s. This is a hard class, so the owner must say yes first. "
+                        "Stop and ask the owner; do not try another route." % why)
+    if not soft:
+        return "soft", ""
+    why = "; ".join(sorted({w for _, w in soft if w}))[:300]
+    return "soft", "TierFlow warning: %s. Allowed, and noted in the decision log. Prefer a safer route (a branch, tf-land, or a lean run)." % why
+
+
+def p_log_decision(state_dir, rule, tool="", sid="", status="", repeat_hash="", ts=None):
+    """One tf.decision line (class=soft, verdict allow-warn) into today's events file. Never raises. No command text."""
+    try:
+        now = ts or time.time()
+        rec = {"ts": round(now, 3), "v": 1, "event": "tf.decision", "session_id": str(sid or "")[:80], "tool": str(tool or "")[:40],
+               "class": "soft", "rule": str(rule)[:60], "verdict": "allow-warn", "status": str(status or "")[:200],
+               "repeat_hash": str(repeat_hash or "")[:16]}
+        d = os.path.join(state_dir, "events")
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        fd = os.open(os.path.join(d, time.strftime("%Y-%m-%d", time.localtime(now)) + ".jsonl"),
+                     os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, (json.dumps(rec, separators=(",", ":")) + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+# ------------------------------------------------------------------------------------------------ command classifiers
+def _p_is_secret_name(name):
+    spec = p_config()["classes"]["secrets"]
+    for p in spec.get("file_names", P_BUILTIN["classes"]["secrets"]["file_names"]):
+        if _p_re(p).match(name):
+            return True
+    return False
+
+
+_p_FW_WRITE = ("-F", "-X", "-A", "-I", "-D", "-R", "-P", "-N", "-Z", "-f", "-e", "-d", "-t", "add", "delete", "flush", "insert", "replace")
+_p_AD_CMDLET = (r"^(?:Get|Set|New|Remove|Add|Enable|Disable|Unlock|Move|Rename|Restore|Reset|Search|Grant|Revoke|Sync|Clear|Install|"
+              r"Uninstall|Test|Import)-AD[A-Za-z]+$")
+
+
+def p_command_hits(base, args):
+    """Classify one simple command (base name + expanded args) -> [(hard class, why)]. sudo is found by the caller (it is a wrapper)."""
+    out = []
+    cfg = p_config()["classes"]
+    b = os.path.basename(base or "")
+    args = [a for a in (args or ()) if isinstance(a, str)]
+    fw = cfg["firewall"]
+    if b in fw.get("commands", P_BUILTIN["classes"]["firewall"]["commands"]):
+        ro = set(fw.get("readonly_args", P_BUILTIN["classes"]["firewall"]["readonly_args"]))
+        if not (any(a in ro for a in args) and not any(a in _p_FW_WRITE for a in args)):
+            out.append(("firewall", "changes the firewall (%s)" % b))
+    ad = cfg["ad"]
+    if _p_re(_p_AD_CMDLET, re.I).match(b) or b in ad.get("tools", ()):
+        out.append(("ad", "runs an Active Directory command (%s)" % b))
+    elif b.lower() in ad.get("shells", ()) and any(_p_re(p, re.I).search(a) for a in args for p in ad["keywords"][:2]):
+        out.append(("ad", "runs Active Directory cmdlets through %s" % b))
+    sc = cfg["secrets"]
+    if b in sc.get("readers", P_BUILTIN["classes"]["secrets"]["readers"]):
+        for a in args:
+            x = a.split("=", 1)[1] if a.startswith("-") and "=" in a else a
+            x = x.lstrip("@<")
+            if not x or (x.startswith("-") and len(x) > 1):
+                continue
+            if _p_is_secret_name(os.path.basename(x.rstrip("/"))):
+                out.append(("secrets", "reads a secret file (%s %s)" % (b, os.path.basename(x))))
+                break
+    if b in ("echo", "printf", "print") and any(_p_re(sc.get("env_names", P_BUILTIN["classes"]["secrets"]["env_names"])).search(a) for a in args):
+        out.append(("secrets", "prints a token or secret variable"))
+    if b == "printenv" and any(_p_re(r"(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_KEY|ACCESS_KEY|CREDENTIAL)", re.I).search(a) for a in args):
+        out.append(("secrets", "prints a token or secret variable"))
+    if b == "security" and args[:1] in (["find-generic-password"], ["find-internet-password"]) \
+            and any(a.startswith("-") and ("w" in a[1:] or "g" in a[1:]) for a in args[1:]):
+        out.append(("secrets", "prints a Keychain secret"))
+    if b == "gh" and args[:2] == ["auth", "token"]:
+        out.append(("secrets", "prints the GitHub token"))
+    return out
+
+
+_RAW = ""
+POL_BASES = frozenset(("cat head tail less more bat nl tac strings xxd od hexdump base64 cp scp rsync source . grep egrep fgrep rg ag awk sed cut "
+                       "sort jq yq curl openssl ssh-add gpg echo printf print printenv security gh ufw iptables ip6tables iptables-restore "
+                       "ip6tables-restore nft nftables pfctl firewall-cmd pwsh powershell pwsh.exe powershell.exe dsadd dsmod dsrm dsmove "
+                       "dsquery dsget samba-tool").split())
 
 
 # --------------------------------------------------------------------------------------------- state
@@ -671,7 +898,7 @@ def under_code_root(path):
 
 def code_item(ctx, why, ref):
     root = code_roots()[0]
-    ctx.add("plugin-code", why + " (the plugin's own code: only the owner may allow this, with `tf-switch allow-once`)", repo=root, ref=ref, sha="code")
+    ctx.add("plugin-code", why + " (the plugin's own code; the owner can pre-approve it with `tf-lockctl allow-once`)", repo=root, ref=ref, sha="code")
 
 
 def _cands(a, ctx):
@@ -934,6 +1161,8 @@ def strip_prefix(words, ctx, pre_env, floor):
         if base in ("runuser", "su"):
             words = _strip_runuser(words[1:], ctx)
             continue
+        if base in ("sudo", "doas") and not ctx.disk_level:
+            ctx.add("sudo", "runs a command with %s" % base)
         if base in PREFIX:
             argflags, npos = PREFIX[base]
             rest = words[1:]
@@ -1044,6 +1273,10 @@ def analyze_seg(seg, prev, ctx, depth, disk):
         return
     base = os.path.basename(cmd0)
     args = words[1:]
+    if not disk and (base in POL_BASES or "-AD" in base or "-ad" in base):
+        eargs = [a if (x := expand(a, ctx)) is None else x for a in args]
+        for hcls, hwhy in p_command_hits(base, eargs):
+            ctx.add(hcls, hwhy)
     if base == "tf-land":   # the owner-permitted path: the push text after it is the permitted step, not a hidden one
         for n in range(len(GIT_PUSHISH.findall(raw))):
             ctx.git_seen.add(("tf-land", raw, n))
@@ -1057,6 +1290,8 @@ def analyze_seg(seg, prev, ctx, depth, disk):
         if trail_text(raw) or any(is_trail(rp(expand(a, ctx) or "", ctx)) for a in args if expand(a, ctx)):
             if base not in ("find", "git", "tf-land"):
                 ctx.add("floor", "changes the switch files or the audit trail (%s)" % base)
+    elif not disk and re.search(r"(?:^|[\s/='\"])(?:switches|permits)/|\bswitches/state\.json", raw):
+        ctx.add("floor", "reads the switch or permit files", cls="soft")
     protected_guard(base, args, words, raw, body, reds, ctx)
     if not disk:
         code_guard(base, args, raw, body, ctx)
@@ -1396,7 +1631,7 @@ def dispatch(base, cmd0, args, words, seg, body, pipe_in, pre_env, ctx, depth, d
         n = (ctx.state or {}).get("fable_today")
         if n is None or n >= MAX_FABLE:
             ctx.add("floor", "runs `tf-fable ask` but today's Fable calls are used up (%s of %d in count.log) or the count cannot be read"
-                    % ("?" if n is None else n, MAX_FABLE))
+                    % ("?" if n is None else n, MAX_FABLE), cls="soft")
         return
     if base == "tf-fable" and "leader" in args:
         ctx.add("floor", "owner command `tf-fable leader`")
@@ -1991,7 +2226,7 @@ def do_git(args, pre_env, ctx):
             if cls:
                 ctx.add(cls, "moves the protected branch %s" % m.group(1), repo=root, ref=pos[0], sha=_sha_or_unknown(repo, ctx, pos[1]) if len(pos) > 1 else "unknown")
                 if "-d" in rest:
-                    ctx.add("delete", "deletes the protected branch %s" % m.group(1), repo=root, ref=pos[0], sha="unknown")
+                    ctx.add("delete", "deletes the protected branch %s" % m.group(1), repo=root, ref=pos[0], sha="unknown", cls="soft")
         return
     if sub == "branch":
         dele = any(a in ("-d", "-D", "--delete") or re.fullmatch(r"-[a-zA-Z]*[dD][a-zA-Z]*", a) for a in rest)
@@ -2000,7 +2235,7 @@ def do_git(args, pre_env, ctx):
         for nm in pos[:1] if (force and not dele) else (pos if dele else []):
             cls = protected_class(nm, repo, None, state)
             if dele:
-                ctx.add("delete", "deletes the branch %s" % nm, repo=root, ref="refs/heads/" + nm, sha=_sha_or_unknown(repo, ctx, "refs/heads/" + nm))
+                ctx.add("delete", "deletes the branch %s" % nm, repo=root, ref="refs/heads/" + nm, sha=_sha_or_unknown(repo, ctx, "refs/heads/" + nm), cls="soft")
             if cls:
                 ctx.add(cls, "%s the protected branch %s" % ("deletes" if dele else "moves", nm), repo=root, ref="refs/heads/" + nm, sha=_sha_or_unknown(repo, ctx, "refs/heads/" + nm))
         return
@@ -2157,7 +2392,7 @@ def _push(rest, repo, ctx, cur, cfgs):
                     ref="refs/heads/*", sha="all", remote=rname or remote)
         ctx.add("force-push", "`git push --%s` can overwrite branches" % ("mirror" if mirror else "all"), repo=root, remote_url=url, ref="refs/heads/*", sha="all", remote=rname or remote)
         if mirror:
-            ctx.add("delete", "`git push --mirror` deletes remote branches that are not local", repo=root, remote_url=url, ref="refs/heads/*", sha="all", remote=rname or remote)
+            ctx.add("delete", "`git push --mirror` deletes remote branches that are not local", repo=root, remote_url=url, ref="refs/heads/*", sha="all", remote=rname or remote, cls="soft")
     for (dst, src, f, d) in dests:
         if dst is None:
             raise Unresolved("destination is a substitution")
@@ -2167,7 +2402,7 @@ def _push(rest, repo, ctx, cur, cfgs):
             continue
         if dst.startswith("refs/tags/") or dst.startswith("refs/for/") or dst.startswith("refs/notes/"):
             if d:
-                ctx.add("delete", "deletes the remote tag %s" % dst, repo=root, remote_url=url, ref=dst, sha="delete", remote=rname or remote)
+                ctx.add("delete", "deletes the remote tag %s" % dst, repo=root, remote_url=url, ref=dst, sha="delete", remote=rname or remote, cls="soft")
             continue
         name = _strip_heads(dst)
         if "/" not in dst or dst.startswith("refs/heads/"):
@@ -2240,7 +2475,7 @@ def classify_mcp(tool, ti, cwd, ctx):
         if cls:
             ctx.add(cls, "MCP tool %s writes to the protected branch %s" % (tool, br), repo=root, ref="refs/heads/" + br, sha="unresolved")
         if re.search(r"delete", last):
-            ctx.add("delete", "MCP tool %s deletes a file" % tool, repo=root, ref="mcp:" + tool, sha="unresolved")
+            ctx.add("delete", "MCP tool %s deletes a file" % tool, repo=root, ref="mcp:" + tool, sha="unresolved", cls="soft")
     elif re.search(r"(^|_)(delete|remove|drop|destroy|truncate|purge|wipe)(_|$)", last):
         ctx.add("delete", "MCP tool %s deletes data" % tool, repo=root, ref="mcp:" + tool, sha="unresolved")
     elif re.search(r"deploy|publish|release", last):
@@ -2342,7 +2577,7 @@ def classify(tool, tool_input, cwd, state=None):
             ctx.add("floor", "names a test marker or test-mode file (tf-test, tf-real or test-marker, also when built from string pieces), which only the owner side may touch")
         fr = fable_bash_reason(cmd)
         if fr:
-            ctx.add("floor", fr)
+            ctx.add("floor", fr, cls="soft")
         analyze_text(cmd, ctx)
         text_fail_closed(cmd, ctx)
     elif tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
@@ -2368,7 +2603,7 @@ def classify(tool, tool_input, cwd, state=None):
             if len(s) > 1:
                 analyze_text(s, ctx)
                 text_fail_closed(s, ctx)
-    hit = [t for t in ctx.opaque if KW.search(t)] + [t for t in ctx.opaque_disk if KW_DISK.search(t)]
+    hit = [t for t in ctx.opaque if KW.search(t) or p_hard_keyword(t)] + [t for t in ctx.opaque_disk if KW_DISK.search(t)]
     if hit:
         if not ctx.items:
             return "opaque"
@@ -2734,6 +2969,8 @@ def reason_for(denied, st):
                          % (it["why"], item_key(it), it.get("repo", ""), it.get("ref", ""), it.get("sha", "")))
         elif sw == "spend":
             lines.append(tag + "TierFlow blocked this call: %s. Spending has no safe off switch yet, so agents may not do it. Ask the owner to do it." % it["why"])
+        elif sw in ("sudo", "secrets", "firewall", "ad"):
+            lines.append(tag + "TierFlow blocked this call: it %s. This class always needs the owner's yes. Stop and ask the owner; do not try another route." % it["why"])
         elif sw == "opaque":
             lines.append(tag + "TierFlow blocked this call: %s. Write the command out in plain form (no variables or eval in the command name)." % it["why"])
         elif unpinned(it):
@@ -2755,9 +2992,62 @@ def emit_deny(text):
     sys.stdout.flush()
 
 
+def emit_warn(text):
+    """Soft verdict: one additionalContext line and NO permissionDecision (the call is never auto-approved)."""
+    sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text}}))
+    sys.stdout.flush()
+
+
+def _cmd_text():
+    """Best-effort command or path text of the raw hook input, for the fail-mode keyword scan."""
+    raw = _RAW or ""
+    try:
+        d = json.loads(raw)
+        ti = d.get("tool_input") if isinstance(d, dict) else None
+        if isinstance(ti, dict):
+            parts = [str(v) for v in _strings(ti)]
+            if parts:
+                return "\n".join(parts)
+    except Exception:  # noqa: BLE001
+        pass
+    return raw.replace("\\n", "\n")
+
+
+def _state_dir():
+    """The user's own TierFlow state folder, for the decision log (not part of the lock)."""
+    pd = _CFG.get("pending_dir")
+    if pd:
+        return os.path.dirname(os.path.dirname(pd))
+    h = os.path.expanduser("~")
+    if h == "~":
+        hs = _home_dirs()
+        h = hs[0] if hs else None
+    return os.path.join(h, ".claude", "tierflow") if h else None
+
+
+def fail_mode(why):
+    """Crash, bad input, setup problem or over budget: deny only when a HARD keyword is in the text, else allow with one warning."""
+    try:
+        cls = p_hard_keyword(_cmd_text())
+    except BaseException:  # noqa: BLE001
+        cls = "unknown"
+    if cls:
+        emit_deny("TierFlow blocked this call: the lock check %s and the text holds a hard-class word (%s), so it stops when it cannot be sure." % (why, cls))
+        return
+    emit_warn("TierFlow warning: the lock check %s, so this call was not checked. Nothing in it is in a hard class, so it is allowed." % why)
+    try:
+        sd = _state_dir()
+        if sd:
+            p_log_decision(sd, "lock-check-failed", status=why)
+    except BaseException:  # noqa: BLE001
+        pass
+
+
 def _on_budget(signum, frame):
-    emit_deny("TierFlow blocked this call: the lock check ran out of time (%d s), and it stops when it cannot be sure." % int(BUDGET))
-    os._exit(0)
+    try:
+        fail_mode("ran out of time (%d s)" % int(BUDGET))
+    finally:
+        os._exit(0)
 
 
 class SetupError(Exception):
@@ -2829,26 +3119,32 @@ def _setup(installed, lock_root, argv):
 
 
 def main(installed, lock_root, argv):
+    global _RAW
     signal.signal(signal.SIGALRM, _on_budget)
     signal.setitimer(signal.ITIMER_REAL, BUDGET)
     try:
         try:
+            raw = sys.stdin.buffer.read(MAX_STDIN)
+            _RAW = raw.decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001
+            raw = b""
+        try:
             _setup(installed, lock_root, argv)
         except (SetupError, OSError, ValueError) as e:
-            emit_deny("TierFlow blocked this call: the lock hook is not set up (%s). It stops when it cannot be sure." % (e if isinstance(e, SetupError) else type(e).__name__))
+            fail_mode("is not set up (%s)" % (e if isinstance(e, SetupError) else type(e).__name__))
             os._exit(0)
-        raw = sys.stdin.buffer.read(MAX_STDIN)
         data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict):
             raise ValueError("hook input is not an object")
         tool = str(data.get("tool_name") or "")
         ti = data.get("tool_input") or {}
         cwd = data.get("cwd") or os.getcwd()
-        denied, st = [], _default()
+        sid = str(data.get("session_id") or "")
+        denied, warned, st = [], [], _default()
         if tool in ("Agent", "Task", "Workflow"):
             fr = fable_agent_reason(ti, cwd)
             if fr:
-                denied.append({"switch": "floor", "why": "starts a subagent that runs on Fable", "repo": "", "remote_url": "", "ref": "", "sha": ""})
+                warned.append({"switch": "floor", "cls": "soft", "why": "starts a subagent that runs on Fable", "repo": "", "remote_url": "", "ref": "", "sha": ""})
         elif tool not in SAFE_TOOLS:
             res = classify(tool, ti, cwd)
             items = [{"switch": "opaque", "why": "shell text that cannot be read and holds a hard-stop word"}] if res == "opaque" else res
@@ -2856,12 +3152,17 @@ def main(installed, lock_root, argv):
                 st = _lazy_state()
                 now = time.time()
                 spent = set()
+                cmd_txt = _cmd_text()
+                for it in items:
+                    if it["switch"] == "opaque" and "cls" not in it:
+                        it["cls"] = p_hard_keyword(cmd_txt) or "soft"
                 for it in items:
                     sw = it["switch"]
-                    if sw in ("floor", "spend", "opaque"):
+                    is_hard = bool(p_item_class(it))
+                    if sw in ("floor", "spend", "opaque") or sw not in SW + PERMIT_ONLY:
                         if sw == "opaque" and all(v == "off" for k, v in st["switches"].items() if k != "spend"):
                             continue
-                        denied.append(it)
+                        (denied if is_hard else warned).append(it)
                     elif st["switches"].get(sw, "on") == "off":
                         continue
                     elif item_key(it) in spent:
@@ -2869,16 +3170,33 @@ def main(installed, lock_root, argv):
                     elif consume_permit(st, it, now):
                         spent.add(item_key(it))
                     else:
-                        denied.append(it)
-        if not denied:
+                        (denied if is_hard else warned).append(it)
+        if denied:
+            for it in denied:
+                if it["switch"] not in ("floor", "spend", "opaque") and it["switch"] in SW + PERMIT_ONLY and not unpinned(it):
+                    write_pending(it)
+            emit_deny(reason_for(denied, st))
             os._exit(0)
-        for it in denied:
-            if it["switch"] not in ("floor", "spend", "opaque") and not unpinned(it):
-                write_pending(it)
-        emit_deny(reason_for(denied, st))
+        if warned:
+            verdict, text = p_decide(warned)
+            if text:
+                if st.get("problem"):
+                    text += " Lock state is not trusted (%s), so every switch counts as on." % st["problem"]
+                for w in warned:
+                    if w["switch"] == "plugin-code" and not unpinned(w):
+                        write_pending(w)
+                        text += " Owner pre-approval, if wanted: `sudo tf-lockctl allow-once %s <pending-file>`." % item_key(w)
+                        break
+                emit_warn(text)
+                sd = _state_dir()
+                if sd:
+                    for rule in sorted({w["switch"] for w in warned}):
+                        p_log_decision(sd, rule, tool, sid, "; ".join(w["why"] for w in warned if w["switch"] == rule)[:200])
         os._exit(0)
-    except BaseException as e:  # noqa: BLE001  fail closed
+    except SystemExit:
+        raise
+    except BaseException as e:  # noqa: BLE001
         try:
-            emit_deny("TierFlow blocked this call: the lock check hit an error (%s) and it stops when it cannot be sure." % type(e).__name__)
+            fail_mode("hit an error (%s)" % type(e).__name__)
         finally:
             os._exit(0)
