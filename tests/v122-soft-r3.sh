@@ -40,8 +40,6 @@ F	W	@T@/work/docs/CLAUDE.md
 F	W	@T@/work/src/a.py
 F	B	echo x >> CLAUDE.md
 F	B	cat @HOME@/.claude/settings.json
-F	B	cp @HOME@/.claude/settings.json /tmp/bk.json
-F	B	jq . @HOME@/.claude/settings.json
 F	B	grep hooks @HOME@/.claude/settings.json
 F	B	ls @HOME@/.claude/hooks
 H	B	npx wrangler deploy

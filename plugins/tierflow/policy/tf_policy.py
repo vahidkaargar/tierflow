@@ -47,7 +47,7 @@ BUILTIN = {
                                 r"\boc\b[^\n;&|]{0,60}?\bapply\b(?![^\n]*--dry-run)",
                                 r"\bdocker(?:\s+compose|-compose)\b[^\n;&|]{0,60}?\bpush\b",
                                 r"\bdocker\s+stack\s+deploy\b",
-                                r"\b(?:npm|pnpm|yarn|bun)\s+(?:(?:-{1,2}[\w-]+(?:[= ]\S+)?)\s+)*(?:(?:run|run-script)\s+(?:-{1,2}[\w-]+\s+)*)?(?:deploy|release|publish)(?![A-Za-z0-9])(?![-_:.](?:check|checks|test|tests|lint|dry|dryrun|plan|status|verify|validate|help|docs?|list|diff|preview|info|notes|changelog)(?![A-Za-z0-9]))"]},
+                                r"\b(?:npm|pnpm|yarn|bun)\s+(?:(?:-{1,2}[\w-]+(?:[= ]\S+)?)\s+)*(?:(?:run|run-script)\s+(?:-{1,2}[\w-]+\s+)*)?(?:deploy|release|publish)(?![A-Za-z0-9])(?![-_:.](?:check|checks|test|tests|lint|dry|dryrun|plan|status|verify|validate|help|docs?|list|diff|preview|info|notes|changelog)(?![A-Za-z0-9]))(?![^\n]*--dry-run)"]},
         "secrets": {"keywords": [r"(?:^|[\s/='\"])\.env(?:rc(?![\w.-])|\.(?!example|sample|template|dist)[\w.-]+)?(?![\w.-])",
                                  r"\bid_(?:rsa|dsa|ecdsa|ed25519)\b(?!\.pub)", r"\.(?:pem|p12|pfx)\b", r"\.netrc\b",
                                  r"\.git-credentials\b", r"\.pgpass\b", r"\.aws/credentials\b", r"\bsecurity\s+find-generic-password\b",

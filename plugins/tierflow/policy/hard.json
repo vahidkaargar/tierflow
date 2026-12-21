@@ -44,7 +44,7 @@
     "\\boc\\b[^\\n;&|]{0,60}?\\bapply\\b(?![^\\n]*--dry-run)",
     "\\bdocker(?:\\s+compose|-compose)\\b[^\\n;&|]{0,60}?\\bpush\\b",
     "\\bdocker\\s+stack\\s+deploy\\b",
-    "\\b(?:npm|pnpm|yarn|bun)\\s+(?:(?:-{1,2}[\\w-]+(?:[= ]\\S+)?)\\s+)*(?:(?:run|run-script)\\s+(?:-{1,2}[\\w-]+\\s+)*)?(?:deploy|release|publish)(?![A-Za-z0-9])(?![-_:.](?:check|checks|test|tests|lint|dry|dryrun|plan|status|verify|validate|help|docs?|list|diff|preview|info|notes|changelog)(?![A-Za-z0-9]))"
+    "\\b(?:npm|pnpm|yarn|bun)\\s+(?:(?:-{1,2}[\\w-]+(?:[= ]\\S+)?)\\s+)*(?:(?:run|run-script)\\s+(?:-{1,2}[\\w-]+\\s+)*)?(?:deploy|release|publish)(?![A-Za-z0-9])(?![-_:.](?:check|checks|test|tests|lint|dry|dryrun|plan|status|verify|validate|help|docs?|list|diff|preview|info|notes|changelog)(?![A-Za-z0-9]))(?![^\\n]*--dry-run)"
    ]
   },
   "secrets": {
