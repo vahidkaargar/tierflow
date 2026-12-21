@@ -1377,9 +1377,9 @@ def analyze_seg(seg, prev, ctx, depth, disk):
         for hcls, hwhy in pol.command_hits(base, eargs):
             ctx.add(hcls, hwhy)
     if not disk and any(_owner_path(rp(expand(a, ctx) or "", ctx)) for a in args if expand(a, ctx)):
-        ctx.add("floor", "names the owner folder or a test marker, which only the owner side may touch", cls=None if base not in READERS else "soft")
+        ctx.add("floor", "names the owner folder or a test marker, which only the owner side may touch")
     if OWNER_PATH.search(raw) and not disk and not (base == "tf-switch" and (not args or args[0] in ("show", "log", "pending", "check-owner"))):
-        ctx.add("floor", "names the owner folder or a test marker, which only the owner side may touch", cls=None if base not in READERS else "soft")
+        ctx.add("floor", "names the owner folder or a test marker, which only the owner side may touch")
     # protected path mentioned by a command that can change things
     if base not in READERS and base not in SHELLS and base not in ("eval", "source", ".", "script", "export", "unset", "launchctl") \
             and not (base in ("tf-switch",) and (not args or args[0] in ("show", "log", "pending", "check-owner"))):
@@ -2492,6 +2492,10 @@ def main():
                     text += " Switch state is damaged (%s), so every switch counts as on." % st["problem"]
                 for rule in sorted({w["switch"] for w in warned}):
                     pol.log_decision(state_dir(), rule, tool, sid, "; ".join(w["why"] for w in warned if w["switch"] == rule), cmd_hash)
+                for w in warned:
+                    if w["switch"] == "plugin-code" and not unpinned(w):
+                        text += " Owner pre-approval, if wanted: `tf-switch allow-once %s`." % write_pending(w, cmd_txt, sid)
+                        break
                 emit_warn(text)
         os._exit(0)
     except SystemExit:

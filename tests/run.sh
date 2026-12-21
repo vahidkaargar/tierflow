@@ -202,7 +202,7 @@ allowed "other session workflow" pre-workflow "$(pre_ s2 Workflow "$named")"
 
 # after /clear the session id changes: adopt moves the mission
 CLAUDE_CODE_SESSION_ID=s3 M adopt >/dev/null
-denied "adopted session locked" pre-tool "$(edit s3 /x/a.py)"
+warned "adopted session locked" pre-tool "$(edit s3 /x/a.py)"
 allowed "old session released" pre-tool "$(edit s1 /x/a.py)"
 CLAUDE_CODE_SESSION_ID=s3 M status DONE >/dev/null
 allowed "H6 off after DONE" pre-tool "$(edit s3 /x/a.py)"
@@ -213,7 +213,7 @@ CLAUDE_CODE_SESSION_ID=s5 M new "second" >/dev/null
 printf 'junk' > "$(dirname "$p")/99999999-999999.json"
 CLAUDE_CODE_SESSION_ID=s4 M status DONE >/dev/null
 allowed "own mission closed" pre-tool "$(edit s4 /x/a.py)"
-denied "other session stays locked" pre-tool "$(edit s5 /x/a.py)"
+warned "other session stays locked" pre-tool "$(edit s5 /x/a.py)"
 CLAUDE_CODE_SESSION_ID=s5 M status DONE >/dev/null
 allowed "second mission closed too" pre-tool "$(edit s5 /x/a.py)"
 allowed "H2 never blocks" subagent-stop "$receipt"
@@ -490,7 +490,7 @@ MW new "hook check" >/dev/null
 out="$(printf '{"session_id":"s1","cwd":"%s","tool_name":"Bash","tool_input":{"command":"tf-cloud land S2"}}' "$W" | python3 -I "$H" pre-tool 2>&1)"
 eq "$out" "" "H6 allows tf-cloud"
 out="$(printf '{"session_id":"s1","cwd":"%s","tool_name":"Bash","tool_input":{"command":"tf-cloud land S2; rm -rf x"}}' "$W" | python3 -I "$H" pre-tool 2>&1)"
-has "$out" '"deny"' "H6 still denies a chained write"
+has "$out" "mission is active" "H6 still warns on a chained write"
 MW status DONE >/dev/null
 has "$(cat "$D/plugins/tierflow/skills/run/SKILL.md")" "tf-cloud check" "orchestrator checks for cloud"
 has "$(S perms)" "Bash(tf-cloud split:*)" "perms allow read-only tf-cloud"

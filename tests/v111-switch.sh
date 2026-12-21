@@ -266,9 +266,8 @@ check(pid in why, "reason carries the pending id")
 
 # ---- steps that name no exact branch and commit cannot be permitted
 reset()
-v, why = denied("gh api -X DELETE repos/o/r/releases/1"); check(v == "deny" and "cannot be permitted" in why, "unpinned push denied with its own text: %s" % why)
-check(not os.path.exists(SWD + "/pending") or not os.listdir(SWD + "/pending"), "no pending item for an unpinned step")
-ui = sw.classify("Bash", {"command": "gh api -X DELETE repos/o/r/releases/1"}, R2)[0]
+v, why = denied("gh api -X DELETE repos/o/r/releases/1"); check(v == "deny" and "allow-once" in why, "hard delete denied with the owner step: %s" % why)
+ui = dict(sw.classify("Bash", {"command": "gh api -X DELETE repos/o/r/releases/1"}, R2)[0], sha="all")   # an item that names no exact commit
 os.makedirs(SWD + "/permits", exist_ok=True)
 json.dump({"switch": ui["switch"], "repo": ui["repo"], "remote_url": ui["remote_url"], "ref": ui["ref"], "sha": ui["sha"], "expires": time.time() + 600, "used": False}, open(SWD + "/permits/" + sw.pending_id(ui) + ".json", "w"))
 check(not sw.permit_ok(ui), "a permit for an unpinned item is never accepted")

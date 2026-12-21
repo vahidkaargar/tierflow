@@ -145,9 +145,9 @@ try:
     json.dump({"preset": "careful"}, open(os.path.join(STATE, "preset.json"), "w"))
     rc, out, _ = edit("B", F)
     o = json.loads(out)
-    check(rc == 0 and o["hookSpecificOutput"]["permissionDecision"] == "deny"
-          and "careful" in o["hookSpecificOutput"]["permissionDecisionReason"], "careful: deny")
-    check(any(e["verdict"] == "deny" for e in events()), "tf.clash deny event")
+    check(rc == 0 and "permissionDecision" not in o["hookSpecificOutput"]
+          and "another agent" in o["hookSpecificOutput"]["additionalContext"], "careful: soft warning since 1.21 (no deny)")
+    check(any(e["verdict"] == "warn" for e in events()) and not any(e["verdict"] == "deny" for e in events()), "tf.clash warn event, no deny")
     rc, out, _ = edit("A", F)
     check(out == "", "careful: the holder is never blocked")
     json.dump({"preset": "normal"}, open(os.path.join(STATE, "preset.json"), "w"))

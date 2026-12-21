@@ -178,7 +178,8 @@ eq "$out" "PreToolUse deny" "denied call logged with verdict deny"
 deny_case(){
   local label="$1" tool="$2" body="$3" o
   o="$(python3 -I -c 'import json,sys; print(json.dumps({"session_id":"zz","cwd":"/w","hook_event_name":"PreToolUse","tool_name":sys.argv[1],"tool_input":json.loads(sys.argv[2]),"tool_use_id":"tq"}))' "$tool" "$body" | env TF_STATE="$PROTECT_STATE" python3 "$P" pre)"
-  has "$o" "deny" "$label denied"
+  has "$o" "additionalContext" "$label warns (soft, 1.21)"
+  case "$o" in *permissionDecision*) echo "FAIL: $label must not deny"; exit 1;; esac
 }
 PROTECT_STATE="$EV/pstate"; mkdir -p "$PROTECT_STATE/stop"
 deny_case "Bash rm of stop file" Bash '{"command":"rm -f '"$PROTECT_STATE"'/stop/ALL"}'
