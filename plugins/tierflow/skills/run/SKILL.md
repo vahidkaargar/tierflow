@@ -55,8 +55,7 @@ Work text (plans, briefs, status): terse. Human text (questions, warnings, final
 - Budget, stop, resume, merge and force-push are NOT human gates. Pause or resume work yourself with `tf-coord pause|resume --reason "<why>"` (JADE verifies the reason when it is available; never wait on a person). Only an owner-set stop (`tf-stop` typed at a terminal) stays with the owner.
 - Other questions (facts that cannot be derived, unacceptable risk): never mid-work. Collect them and ask ALL in ONE batched `AskUserQuestion` list at the end (max 4, recommended first, one context line each). Keep doing unblocked work meanwhile. Never ask for secrets in chat.
 - Commit/PR wrap-up: `wrap_up` buttons (if that tool does not exist, ask in plain text). Permission prompts are the user's; never approve. A yes covers only what it answers.
-- Every deferred, blocked or residual item the same turn: `tf-mission backlog "<what>" --owner --prio P1-P3 --next "<step>" [--why --deps]`. Never drop silently.
-- Never edit settings files. Write a script; the human runs it.
+- Every deferred, blocked or residual item the same turn: `tf-mission backlog "<what>" --owner --prio P1-P3 --next "<step>" [--why --deps]`. Never drop silently. Never edit settings files; write a script, the human runs it.
 - An agent-doable step is never a question. Run it. Only a human-only step (secret, sudo, deleting real files, prod deploy, GUI) stops the loop: read human-steps.md.
 
 ## Loop
