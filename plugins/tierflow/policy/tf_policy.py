@@ -35,12 +35,19 @@ BUILTIN = {
         "delete-data": {"keywords": [r"\brm\s+(?:-\S+\s+)*-\w*[rR]", r"\bshred\b", r"\bdropdb\b", r"\bDROP\s+(?:TABLE|DATABASE)\b",
                                      r"\bFLUSHALL\b", r"\bterraform\s+destroy\b", r"\bkubectl\s+delete\b", r"\bgh\s+repo\s+delete\b"]},
         "deploy": {"keywords": [r"\bnpm\s+publish\b(?![^\n]*--dry-run)", r"\bdocker\s+push\b", r"\bcargo\s+publish\b", r"\btwine\s+upload\b",
-                                r"\bgem\s+push\b", r"\bterraform\s+apply\b", r"\bkubectl\s+(?:apply|rollout)\b", r"\bhelm\s+(?:install|upgrade)\b",
-                                r"\bwrangler\s+(?:deploy|publish)\b", r"\bgh\s+release\s+create\b", r"\bvercel\b[^\n]*--prod\b",
-                                r"\b(?:npm|pnpm|yarn|bun)\b[^\n;&|]{0,80}?\bpublish(?![-\w.])(?![^\n]*--dry-run)", r"\bkubectl\b[^\n;&|]{0,80}?\b(?:apply|rollout)\b",
+                                r"\bgem\s+push\b", r"\bterraform\s+apply\b", r"\bkubectl\s+(?:apply|rollout)\b(?![^\n]*--dry-run)", r"\bhelm\s+(?:install|upgrade)\b(?![^\n]*--dry-run)",
+                                r"\bwrangler\s+(?:deploy|publish)\b(?![^\n]*--dry-run)", r"\bgh\s+release\s+create\b", r"\bvercel\b[^\n]*--prod\b",
+                                r"\b(?:npm|pnpm|yarn|bun)\b[^\n;&|]{0,80}?\bpublish(?![-\w.])(?![^\n]*--dry-run)", r"\bkubectl\b[^\n;&|]{0,80}?\b(?:apply|rollout)\b(?![^\n]*--dry-run)",
                                 r"\bdocker\b[^\n;&|]{0,60}?\s--push\b", r"\bcap\s+(?:\S+\s+)?deploy(?!:(?:check|test|lint|dry|plan|status|verify|validate)|[\w-])",
-                                r"\b(?:ba|z|da|k)?sh\s+(?:-\S+\s+)*[\w./~$-]*?\b(?:deploy|release|publish)(?![-_.]?(?:check|checks|test|tests|lint|dry|dryrun|plan|status|verify|validate|help|docs?|list|diff|preview|info|notes|changelog)\b)[-\w./]*",
-                                r"(?:^|[\s/])deploy(?![-_.]?(?:check|checks|test|tests|lint|dry|dryrun|plan|status|verify|validate|help|docs?|list|diff|preview|info|notes)\b)[-_.\w]*\.sh\b"]},
+                                r"\b(?:ba|z|da|k)?sh\s+(?!-[a-zA-Z]*n[a-zA-Z]*\s)(?:-\S+\s+)*[\w./~$-]*?\b(?:deploy|release|publish)(?![-_.]?(?:check|checks|test|tests|lint|dry|dryrun|plan|status|verify|validate|help|docs?|list|diff|preview|info|notes|changelog)\b)[-\w./]*",
+                                r"(?:^|[\s/])deploy(?![-_.]?(?:check|checks|test|tests|lint|dry|dryrun|plan|status|verify|validate|help|docs?|list|diff|preview|info|notes)\b)[-_.\w]*\.sh\b",
+                                r"\b(?:uv|hatch|flit)\s+publish\b(?![^\n]*--dry-run)",
+                                r"\bgradlew?\b[^\n;&|]{0,80}?\bpublish(?!ToMavenLocal)",
+                                r"\bhelmfile\b[^\n;&|]{0,80}?\b(?:apply|sync)\b",
+                                r"\boc\b[^\n;&|]{0,60}?\bapply\b(?![^\n]*--dry-run)",
+                                r"\bdocker(?:\s+compose|-compose)\b[^\n;&|]{0,60}?\bpush\b",
+                                r"\bdocker\s+stack\s+deploy\b",
+                                r"\b(?:npm|pnpm|yarn|bun)\s+(?:(?:-{1,2}[\w-]+(?:[= ]\S+)?)\s+)*(?:(?:run|run-script)\s+(?:-{1,2}[\w-]+\s+)*)?(?:deploy|release|publish)(?![A-Za-z0-9])(?![-_:.](?:check|checks|test|tests|lint|dry|dryrun|plan|status|verify|validate|help|docs?|list|diff|preview|info|notes|changelog)(?![A-Za-z0-9]))"]},
         "secrets": {"keywords": [r"(?:^|[\s/='\"])\.env(?:rc(?![\w.-])|\.(?!example|sample|template|dist)[\w.-]+)?(?![\w.-])",
                                  r"\bid_(?:rsa|dsa|ecdsa|ed25519)\b(?!\.pub)", r"\.(?:pem|p12|pfx)\b", r"\.netrc\b",
                                  r"\.git-credentials\b", r"\.pgpass\b", r"\.aws/credentials\b", r"\bsecurity\s+find-generic-password\b",
@@ -377,6 +384,10 @@ def command_hits(base, args):
         out.append(("ad", "runs Active Directory cmdlets through %s" % b))
     sc = cfg["secrets"]
     if b in sc.get("readers", BUILTIN["classes"]["secrets"]["readers"]):
+        if b in ("cp", "mv", "install", "scp", "rsync"):   # the last path is the destination: it is written, not read
+            _pi = [k for k, a in enumerate(args) if not a.startswith("-")]
+            if len(_pi) >= 2 and not any(a in ("-t", "--target-directory") or a.startswith("--target-directory=") for a in args):
+                args = args[:_pi[-1]]
         for a in args:
             x = a.split("=", 1)[1] if a.startswith("-") and "=" in a else a
             x = x.lstrip("@<")

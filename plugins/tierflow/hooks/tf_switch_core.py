@@ -102,6 +102,7 @@ OWNER_PATH = _L(r"(?:\$\{?TF_STATE\}?|\.claude/tierflow|/tierflow)/owner(?![A-Za
 OWNER_FILES = (".tf-test-marker", ".tf-real")
 ASSIGN = _L(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
 VAR_RE = _L(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+DEF_RE = _L(r"\$\{([A-Za-z_][A-Za-z0-9_]*):?-([^}$`\\\n\x00]*)\}")
 SPECIAL = _L(r"[;&|()<>`$'\"\\\n]")
 LOG_RE = _L(r"(\.log(\.\d+|\.gz|\.old)?$|/logs?(/|$)|^logs?/|\bjournal\b)")
 KW = _L(
@@ -1017,8 +1018,21 @@ def expand(w, ctx):
         return w
     bad = []
 
+    def dflt(m):   # ${NAME:-default}: the value when it is known and not empty, else the default text
+        nm = m.group(1)
+        if nm in ctx.vars:
+            if ctx.vars[nm] is None:
+                bad.append(1)
+                return ""
+            return ctx.vars[nm] or m.group(2)
+        return (os.environ.get(nm) if nm in SAFE_ENV else None) or m.group(2)
+    if "${" in w:
+        w = DEF_RE.sub(dflt, w)
+
     def r(m):
         name = m.group(1) or m.group(2)
+        if name == "PWD" and name not in ctx.vars:
+            return ctx.cwd
         if name in ctx.vars:
             if ctx.vars[name] is None:
                 bad.append(1)
@@ -1033,6 +1047,19 @@ def expand(w, ctx):
     if bad or "$" in out:
         return None
     return out
+
+
+def _assign_val(nm, val, ctx):
+    """Value of NAME=VAL. `NAME=$(mktemp -d)` is a fresh path in the temp folder; the rest goes through expand()."""
+    m = re.fullmatch(r"\x00(\d+)\x00", val or "")
+    if m and int(m.group(1)) < len(ctx.subtexts):
+        try:
+            w = _sx().split(ctx.subtexts[int(m.group(1))].strip())
+        except ValueError:
+            w = []
+        if w and w[0] == "mktemp" and all(a in ("-d", "-q", "-t", "--directory", "--quiet") or re.match(r"^(?:/tmp|/var/tmp|/private/tmp)/[\w.X-]+$", a) for a in w[1:]):
+            return "/tmp/tf-mktemp-" + nm
+    return expand(val, ctx)
 
 
 def rp(path, ctx):
@@ -1184,6 +1211,23 @@ def _code_one(p):
     return False
 
 
+SETTINGS_NAME = _L(r"^settings[^/]*\.json$")
+
+
+def is_settings_file(path):
+    """Claude config an agent must never write: settings*.json in a .claude folder, ~/.claude.json, ~/.claude/CLAUDE.md, ~/.claude/hooks/*.
+    A CLAUDE.md inside a project stays editable."""
+    for p in (os.path.normpath(path), os.path.realpath(path)):
+        b = os.path.basename(p)
+        if b == ".claude.json" or (SETTINGS_NAME.match(b) and os.path.basename(os.path.dirname(p)) == ".claude"):
+            return True
+        for h in _home_dirs():
+            ch = os.path.join(h, ".claude")
+            if p == os.path.join(ch, "CLAUDE.md") or p == os.path.join(ch, "hooks") or p.startswith(os.path.join(ch, "hooks") + os.sep):
+                return True
+    return False
+
+
 def is_code(path):
     """True when `path` (or what it resolves to) is the plugin's own code: hooks/, bin/tf_gate.py, the owner tools, the manifests."""
     try:
@@ -1284,6 +1328,43 @@ def code_guard(base, args, raw, body, ctx):
         if is_code(p):
             code_item(ctx, "%s changes plugin code" % base, "path:" + os.path.realpath(p))
             return
+
+
+CFG_TEXT = _L(r"\.claude(?:\.json\b|/(?:settings[^/\s'\"]*\.json|CLAUDE\.md|hooks\b))", re.I)
+CFG_WRITERS = frozenset(("mv", "ln", "tee", "sed", "dd", "truncate", "touch", "chmod", "chown", "rm", "unlink", "shred", "install", "patch",
+                         "ed", "ex", "vi", "vim", "nvim", "nano", "emacs", "code", "cursor", "sponge", "cp", "rsync", "scp"))
+
+
+def cfg_guard(base, args, raw, body, ctx):
+    """Claude config files (see is_settings_file) are HARD for any write route: interpreter text that writes, cp/mv/tee/sed -i/dd/rm and
+    editors. Reads (cat, jq, grep, a cp whose source it is) stay open."""
+    text = raw + "\n" + body
+    if INTERP.match(base):
+        if (CFG_TEXT.search(text) or CFG_TEXT.search(compact(text))) and WRITE_TOK.search(text):
+            ctx.add("floor", "writes a Claude settings or config file through %s text" % base)
+        return
+    if base not in CFG_WRITERS:
+        return
+    if base == "sed" and not any(re.match(r"^-[A-Za-z]*i|^--in-place", a) for a in args):
+        return
+    paths = []
+    if base in ("cp", "rsync", "scp", "install"):
+        pos = [a for a in args if not a.startswith("-")]
+        tdir = None
+        for k, a in enumerate(args):
+            if a in ("-t", "--target-directory") and k + 1 < len(args):
+                tdir = args[k + 1]
+            elif a.startswith("--target-directory="):
+                tdir = a.split("=", 1)[1]
+        for a in ([tdir] if tdir else pos[-1:] if len(pos) >= 2 else []):
+            paths += _cands(a, ctx)
+    else:
+        for a in args:
+            if a.startswith("-") and "=" not in a:
+                continue
+            paths += _cands(a, ctx)
+    if any(is_settings_file(p) for p in paths):
+        ctx.add("floor", "writes a Claude settings or config file (hooks and permissions live there) with %s" % base)
 
 
 def trail_delete_guard(base, raw, body, ctx):
@@ -1484,6 +1565,51 @@ PREFIX = {
 KEYWORDS = ("do", "then", "else", "elif", "if", "while", "until", "!", "{", "}", "(", ")")
 
 
+_RUN_VAL = frozenset(("-p", "--package", "--from", "--with", "-w", "--python", "--spec", "--pip-args", "--index", "--index-url", "--extra-index-url",
+                      "--constraint", "-c", "--call", "--with-requirements", "--with-editable", "--env-file", "--suffix"))
+
+
+def _runner_strip(base, rest):
+    """npx / pnpm dlx / yarn dlx / bunx / bun x / corepack / uvx / uv tool run / pipx run: -> the words of the tool they run (version
+    suffix removed), [] when none, None when `base` is no runner."""
+    if base in ("npx", "bunx", "uvx"):
+        pass
+    elif base in ("pnpm", "yarn") and rest[:1] in (["dlx"], ["exec"]):
+        rest = rest[1:]
+    elif base == "npm" and rest[:1] == ["exec"]:
+        rest = rest[1:]
+    elif base == "bun" and rest[:1] == ["x"]:
+        rest = rest[1:]
+    elif base == "pipx" and rest[:1] == ["run"]:
+        rest = rest[1:]
+    elif base == "uv" and rest[:2] == ["tool", "run"]:
+        rest = rest[2:]
+    elif base == "corepack":
+        while rest and rest[0].startswith("-"):
+            rest = rest[1:]
+        return rest
+    else:
+        return None
+    while rest:
+        x = rest[0]
+        if x == "--":
+            rest = rest[1:]
+            break
+        if x in _RUN_VAL and len(rest) > 1:
+            rest = rest[2:]
+        elif x.startswith("-") and len(x) > 1:
+            rest = rest[1:]
+        else:
+            break
+    if not rest:
+        return []
+    c = rest[0]
+    if c.startswith("@") and "/" in c:   # @scope/pkg@1.2
+        c = c.split("/", 1)[1]
+    c = re.split(r"@|==", c, 1)[0] or rest[0]
+    return [c] + rest[1:]
+
+
 def strip_prefix(words, ctx, pre_env, floor):
     while words:
         if words[0] in KEYWORDS:
@@ -1538,6 +1664,10 @@ def strip_prefix(words, ctx, pre_env, floor):
             return words
         if base in ("sudo", "doas") and not ctx.disk_level:
             ctx.add("sudo", "runs a command with %s" % base)
+        rw = _runner_strip(base, words[1:])
+        if rw is not None:
+            words = rw
+            continue
         if base in PREFIX:
             argflags, npos = PREFIX[base]
             rest = words[1:]
@@ -1639,7 +1769,7 @@ def analyze_seg(seg, prev, ctx, depth, disk):
             nm, val = m.group(1), m.group(2)
             if PROT_ENV.match(nm) and not disk:
                 ctx.add("floor", "sets %s, which can redirect or fake the switch state" % nm)
-            ctx.vars[nm] = expand(val, ctx)
+            ctx.vars[nm] = _assign_val(nm, val, ctx)
         words = []
     words = strip_prefix(words, ctx, pre_env, (lambda m: None) if disk else floor)
     for msg in floor_msgs:
@@ -1680,6 +1810,7 @@ def analyze_seg(seg, prev, ctx, depth, disk):
     hard_text_checks(base, args, raw, seg, prev, ctx, depth, disk)
     if not disk:
         code_guard(base, args, raw, body, ctx)
+        cfg_guard(base, args, raw, body, ctx)
         trail_delete_guard(base, raw, body, ctx)
         data_guard(base, args, ctx)
         state_guard(base, args, ctx)
@@ -1706,6 +1837,9 @@ def handle_redirects(reds, words, body, ctx, disk, raw):
             continue
         if not disk and is_code(path):
             code_item(ctx, "redirects output into plugin code", "path:" + os.path.realpath(path))
+            continue
+        if is_settings_file(path):
+            ctx.add("floor", "redirects output into a Claude settings file")
             continue
         if os.path.basename(path) in (".zshrc", ".bashrc", ".profile", ".zprofile", ".bash_profile", ".zshenv") or path.startswith("/etc/profile") or path.startswith("/etc/environment"):
             text = raw + " " + body
@@ -1751,7 +1885,7 @@ def dispatch(base, cmd0, args, words, seg, body, pipe_in, pre_env, ctx, depth, d
             if m:
                 if PROT_ENV.match(m.group(1)) and not disk:
                     ctx.add("floor", "exports %s, which can redirect or fake the switch state" % m.group(1))
-                ctx.vars[m.group(1)] = expand(m.group(2), ctx)
+                ctx.vars[m.group(1)] = _assign_val(m.group(1), m.group(2), ctx)
             elif PROT_ENV.match(ea) and not disk:
                 pass
         return
@@ -1780,6 +1914,8 @@ def dispatch(base, cmd0, args, words, seg, body, pipe_in, pre_env, ctx, depth, d
         return
     if base == "script":
         return do_script(args, ctx, depth, disk)
+    if base == "bun" and next((a for a in args if not a.startswith("-")), "") in ("publish", "run", "x", "deploy", "release"):
+        do_tools(base, args, body, seg["raw"], ctx)
     if re.match(r"^(python[0-9.]*|node|nodejs|deno|bun|ruby|perl|php|lua|osascript|pwsh)$", base):
         return do_interp(base, args, body, pipe_in, seg, ctx, depth, disk)
     if base == "git":
@@ -1864,7 +2000,7 @@ def dispatch(base, cmd0, args, words, seg, body, pipe_in, pre_env, ctx, depth, d
         return
     if base in ("kubectl", "helm", "terraform", "tofu", "pulumi", "wrangler", "vercel", "netlify", "flyctl", "fly", "firebase",
                "serverless", "sls", "cdk", "sam", "cap", "cap3", "capistrano", "bundle", "bundler", "docker", "podman", "npm", "pnpm", "yarn", "bun", "cargo", "twine", "gem",
-               "poetry", "mvn", "gradle", "dotnet", "make", "gmake", "just", "task", "aws", "gcloud", "az", "doctl", "hcloud",
+               "poetry", "mvn", "mvnw", "gradle", "gradlew", "uv", "hatch", "flit", "helmfile", "oc", "docker-compose", "podman-compose", "dotnet", "make", "gmake", "just", "task", "aws", "gcloud", "az", "doctl", "hcloud",
                "linode-cli", "scw", "oci", "stripe", "ansible-playbook", "curl", "wget", "http", "https", "dropdb", "psql",
                "mysql", "mariadb", "sqlite3", "mongosh", "mongo", "clickhouse-client", "sqlcmd", "duckdb", "redis-cli",
                "valkey-cli", "mysqladmin"):
@@ -1879,6 +2015,7 @@ def dispatch(base, cmd0, args, words, seg, body, pipe_in, pre_env, ctx, depth, d
 
 def do_shell(args, body, pipe_in, seg, ctx, depth, disk):
     i, script, text = 0, None, None
+    noexec = False
     while i < len(args):
         a = args[i]
         if a == "--":
@@ -1894,12 +2031,16 @@ def do_shell(args, body, pipe_in, seg, ctx, depth, disk):
                 if ex is not None:
                     text = ex
             break
+        if re.fullmatch(r"-[a-zA-Z]*n[a-zA-Z]*", a):
+            noexec = True   # `bash -n script`: syntax check only, nothing runs
         if a.startswith("-") or a.startswith("+"):
             i += 1
             continue
         break
     if text is not None:
         analyze_text(text, ctx, depth + 1, disk)
+        return
+    if i < len(args) and noexec:
         return
     if i < len(args):
         if not disk:
@@ -2070,11 +2211,18 @@ def analyze_words(words, ctx, depth, disk):
     analyze_seg(seg, None, ctx, depth, disk)
 
 
-_DEPLOY_SCRIPT = _L(r"^(deploy|release|publish)([-_:].*)?$")
+_DEPLOY_SCRIPT = _L(r"^(deploy|release|publish)(?:[-_:](?!(?:check|checks|test|tests|lint|dry|dryrun|plan|status|verify|validate|help|docs?|list|diff|preview|info|notes|changelog)(?![A-Za-z0-9])).*)?$")
 TOOL_VERBS = {"kubectl": frozenset(("delete", "apply", "create", "replace", "patch", "rollout", "scale", "set", "run", "expose")),
               "helm": frozenset(("install", "upgrade", "rollback", "uninstall", "delete")), "terraform": frozenset(("apply", "destroy")),
               "tofu": frozenset(("apply", "destroy")), "npm": frozenset(("publish",)), "pnpm": frozenset(("publish",)),
-              "yarn": frozenset(("publish",)), "bun": frozenset(("publish",))}
+              "yarn": frozenset(("publish",)), "bun": frozenset(("publish",)),
+              "oc": frozenset(("delete", "apply", "create", "replace", "patch", "rollout", "scale", "set", "run", "expose", "new-app", "start-build")),
+              "helmfile": frozenset(("apply", "sync", "destroy"))}
+
+
+def _dry(args):
+    """--dry-run (client, server or plain): the command changes nothing."""
+    return any(a == "--dry-run" or (a.startswith("--dry-run=") and a.split("=", 1)[1] in ("client", "server", "true")) for a in args)
 CAP_DEPLOY = _L(r"^deploy(?::(?!check|test|lint|dry|plan|status|verify|validate)\S*)?$")
 
 
@@ -2101,13 +2249,22 @@ def do_tools(base, args, body, raw, ctx):
 
     def d(sw, why):
         ctx.add(sw, why, repo=repo, ref="%s %s" % (base, " ".join(pos[:3])), sha=_head_sha(ctx))
-    if base == "kubectl":
+    if base in ("kubectl", "oc") and _dry(args):
+        pass
+    elif base in ("kubectl", "oc"):
         if sub == "delete":
             d("delete", "kubectl delete")
-        elif sub in ("apply", "create", "replace", "patch", "rollout", "scale", "set", "run", "expose"):
+        elif sub in ("apply", "create", "replace", "patch", "rollout", "scale", "set", "run", "expose", "new-app", "start-build"):
             d("deploy", "kubectl %s changes the cluster" % sub)
+    elif base == "helmfile":
+        if sub in ("apply", "sync") and not _dry(args):
+            d("deploy", "helmfile %s" % sub)
+        elif sub == "destroy":
+            d("delete", "helmfile destroy")
     elif base == "helm":
-        if sub in ("install", "upgrade", "rollback"):
+        if _dry(args):
+            pass
+        elif sub in ("install", "upgrade", "rollback"):
             d("deploy", "helm %s" % sub)
         elif sub in ("uninstall", "delete"):
             d("delete", "helm %s" % sub)
@@ -2122,7 +2279,9 @@ def do_tools(base, args, body, raw, ctx):
         elif sub == "destroy":
             d("delete", "pulumi destroy")
     elif base == "wrangler":
-        if sub in ("deploy", "publish") or pos[:2] == ["pages", "deploy"]:
+        if _dry(args):
+            pass
+        elif sub in ("deploy", "publish") or pos[:2] == ["pages", "deploy"]:
             d("deploy", "wrangler deploy")
         elif sub == "delete":
             d("delete", "wrangler delete")
@@ -2137,16 +2296,33 @@ def do_tools(base, args, body, raw, ctx):
     elif base in ("docker", "podman"):
         if sub == "push" or pos[:2] == ["image", "push"]:
             d("deploy", "docker push")
+        elif (sub == "compose" and "push" in pos) or pos[:2] == ["stack", "deploy"]:
+            d("deploy", "docker %s" % (" ".join(pos[:2]) if sub == "stack" else "compose push"))
         elif "--push" in args and any(p in ("build", "buildx", "bake") for p in pos[:3]):
             d("deploy", "docker build --push")
         elif pos[:2] in (["volume", "rm"], ["volume", "prune"]) or (pos[:2] == ["system", "prune"] and "--volumes" in args) \
                 or (sub == "compose" and "down" in pos and ("-v" in args or "--volumes" in args)):
             d("delete", "docker volume delete")
+    elif base in ("docker-compose", "podman-compose"):
+        if "push" in pos:
+            d("deploy", "%s push" % base)
     elif base in ("npm", "pnpm", "yarn", "bun"):
-        if (sub == "publish" and "--dry-run" not in args) or (sub == "run" and len(pos) > 1 and _DEPLOY_SCRIPT.match(pos[1])):
+        ri = next((k for k, p in enumerate(pos[:4]) if p in ("run", "run-script", "rum", "urn")), None)
+        script = pos[ri + 1] if ri is not None and len(pos) > ri + 1 else None
+        if script is None and base in ("yarn", "bun") and pos and pos[0] != "publish":   # `yarn deploy`, `yarn workspace pkg deploy`
+            script = pos[2] if pos[0] == "workspace" and len(pos) > 2 else pos[0]
+        if (sub == "publish" and "--dry-run" not in args) or (script and _DEPLOY_SCRIPT.match(script)):
             d("deploy", "%s publish/deploy" % base)
-    elif base in ("cargo", "poetry", "mvn", "gradle"):
-        if sub in ("publish", "deploy") and "--dry-run" not in args:
+    elif base in ("cargo", "poetry", "mvn", "mvnw", "gradle", "gradlew", "uv", "hatch", "flit"):
+        if base in ("gradle", "gradlew"):
+            hit = any(re.match(r"^(?::[\w-]+)*:?publish(?!ToMavenLocal)", p) for p in pos) and "--dry-run" not in args and "-m" not in args
+        elif base in ("mvn", "mvnw"):
+            hit = "deploy" in pos
+        elif base in ("uv", "hatch", "flit"):
+            hit = sub == "publish" and "--dry-run" not in args
+        else:
+            hit = sub in ("publish", "deploy") and "--dry-run" not in args
+        if hit:
             d("deploy", "%s %s" % (base, sub))
     elif base == "twine" and sub == "upload":
         d("deploy", "twine upload")
@@ -2618,6 +2794,9 @@ def classify_edit(ti, cwd, ctx):
             full = os.path.normpath(os.path.join(cwd, os.path.expanduser(p)))
             if is_trail(full) or is_trail(os.path.realpath(full)):
                 ctx.add("floor", "edits the switch files or TierFlow's audit trail")
+                return
+            if is_settings_file(full):
+                ctx.add("floor", "edits a Claude settings file (hooks and permissions live there)")
                 return
             if is_code(full):
                 code_item(ctx, "edits plugin code", "path:" + os.path.realpath(full))
