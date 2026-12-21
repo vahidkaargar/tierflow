@@ -78,6 +78,7 @@ TOP_KEYS = {"v", "seq", "switches", "protected", "spend_cap", "by", "ts", "chain
 MAIN_NAMES = ("main", "master")
 INTEG_NAMES = ("v2", "integration")
 MAX_STDIN = 8 * 1024 * 1024
+MAX_STDIN_BIG = 64 * 1024 * 1024
 MAX_SCRIPT = 64 * 1024
 MAX_TEXT = 400 * 1024
 MAX_DEPTH = 6
@@ -120,7 +121,7 @@ EMBED = _L(r"""(?:^|[\"'(\[\s])((?:git|gh|glab|kubectl|helm|terraform|tofu|rm|do
 _ev_mod = None
 # commands the policy classifiers look at (keeps the policy module unloaded for every other command: the hook runs on each call)
 POL_BASES = frozenset(("cat head tail less more bat nl tac strings xxd od hexdump base64 cp scp rsync source . grep egrep fgrep rg ag awk sed cut "
-                       "sort jq yq curl openssl ssh-add gpg echo printf print printenv security gh ufw iptables ip6tables iptables-restore "
+                       "sort jq yq curl openssl ssh-add gpg tar zip 7z 7za echo printf print printenv security gh ufw iptables ip6tables iptables-restore "
                        "ip6tables-restore nft nftables pfctl firewall-cmd pwsh powershell pwsh.exe powershell.exe dsadd dsmod dsrm dsmove "
                        "dsquery dsget samba-tool").split())
 _pol = None
@@ -176,6 +177,11 @@ def hard_text_checks(base, args, raw, seg, prev, ctx, depth, disk):
         pb = os.path.basename(pw[0]) if pw else ""
         if pb in SHELLS or pb in ("eval", "source", ".") or INTERP.match(pb):
             ctx.add("floor", "runs decoded text (a hidden command)", cls="gate-integrity")
+    if prev is not None and prev["op"] == "(" and prev["raw"].endswith("<") and base in ("echo", "printf") and depth < MAX_DEPTH:   # source <(echo sudo ls)
+        pw = prev["raw"].split()
+        pb = os.path.basename(pw[0]) if pw else ""
+        if pb in SHELLS or pb in ("eval", "source", ".") or INTERP.match(pb):
+            analyze_text(" ".join(args), ctx, depth + 1, disk)
     if base in SHELLS or base in ("eval", "source", ".") or is_int:
         subs = seg.get("subs") or []
         has_script = any(not a.startswith("-") for a in args) or any(re.fullmatch(r"-[a-zA-Z]*[ceEr][a-zA-Z]*", a) for a in args)
@@ -657,7 +663,7 @@ def write_pending(it, cmd_text="", sid=""):
         os.makedirs(d, mode=0o700, exist_ok=True)
         rec = {"id": item_key(it), "switch": it["switch"], "repo": it.get("repo", ""), "remote_url": it.get("remote_url", ""),
                "ref": it.get("ref", ""), "sha": it.get("sha", ""), "why": it.get("why", ""), "ts": round(time.time(), 3),
-               "sid": ev.safe_id(sid), "cmd": ev.mask_secrets(cmd_text)[:160], "status": "pending",
+               "sid": ev.safe_id(sid), "cmd": ev.mask_secrets(cmd_text[:1000])[:160], "status": "pending",
                "recommend": "approve only if the verify record for this sha is accepted"}
         with open(os.path.join(d, rec["id"] + ".json"), "w", encoding="utf-8") as f:
             json.dump(rec, f)
@@ -992,6 +998,8 @@ class Ctx:
         self.repos = {}
         self.in_reds = []
         self.depth_hit = False
+        self.big = []        # texts over the size limit: scanned in full for hard words, never by the word reader
+        self.dynamic = False  # a command word that cannot be resolved was seen: the whole text is judged for hard words
 
     def add(self, switch, why, repo="", remote_url="", ref="", sha="", **extra):
         it = {"switch": switch, "repo": repo or "", "remote_url": remote_url or "", "ref": ref or "", "sha": sha or "", "why": why}
@@ -1221,12 +1229,15 @@ def code_guard(base, args, raw, body, ctx):
     for a in args:
         if a.startswith("-") and "=" not in a:
             continue
-        paths += _cands(a, ctx)
+        for c in _cands(a, ctx):
+            paths += _glob_paths(c) if re.search(r"[*?\[]", c) else [c]
     if base == "sed" or base in ("awk", "gawk"):
         if not any(re.match(r"^-[A-Za-z]*i|^--in-place|^-i$", a) or a == "inplace" for a in args):
             return
     if base == "find":
         if not any(a in ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls") for a in args):
+            return
+        if _find_hits_code(args, ctx):
             return
     if base == "git":
         pos, k = [], 0
@@ -1293,6 +1304,166 @@ def is_logpath(path):
 def log_free(path):
     """A log file in a temp folder that is not inside a repo may be removed freely."""
     return in_temp(path) and find_repo(path) is None
+
+
+DATA_EXT = _L(r"\.(?:db|sqlite3?|sql|mdb|rdb|ldb|dump|bak|parquet|csv|tsv|ibd|frm|myd)$", re.I)
+DEV_OK = ("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/stdin", "/dev/tty", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom")
+LOADER_TEXT = _L(r"(?:^|[\s;&|(`=])(?:LD_PRELOAD|LD_AUDIT|DYLD_[A-Z_]+)=")
+STATE_DESTROY = ("rm", "rmdir", "mv", "unlink", "shred", "trash", "truncate")
+_DESTROY = _L(r"\b(?:rmtree|rmSync|rmdirSync|unlinkSync|renameSync|rimraf|shutil\.move|remove|unlink|rmdir|rename|removedirs|trashItem|rm)\b", re.I)
+SAFE_EXEC = frozenset(READERS) | frozenset(("echo", "printf", "wc", "diff", "file", "stat", "ls", "test", "["))
+
+
+def _exempt(path):
+    """Temp, a work tree or a known cache folder: the path and what it really points to (a temp symlink to a real folder is not temp)."""
+    def one(p):
+        return in_temp(p) or in_repo(p) or any(c in KNOWN_CACHES for c in p.split(os.sep))
+    try:
+        r = os.path.realpath(path)
+    except (OSError, ValueError):
+        r = path
+    return one(path) and (r == path or one(r))
+
+
+def real_data(path):
+    """A file outside the work tree, temp and caches that holds real data: an existing non-empty file, a database/dump name, or a device."""
+    if path in DEV_OK or path.startswith("/dev/fd/"):
+        return False
+    if path.startswith("/dev/"):
+        return True
+    if _exempt(path):
+        return False
+    try:
+        r = os.path.realpath(path)
+        if os.path.isfile(r) and os.path.getsize(r) > 0:
+            return True
+    except (OSError, ValueError):
+        pass
+    return bool(DATA_EXT.search(path))
+
+
+def _state_roots():
+    try:
+        sd = state_dir()
+        return [x for x in dict.fromkeys((os.path.normpath(sd), os.path.realpath(sd))) if x] if sd else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _state_hit(p):
+    """The TierFlow state folder itself, or a folder above it (`rm -rf ~/.claude` wipes the audit trail too)."""
+    for q in dict.fromkeys((os.path.normpath(p), os.path.realpath(p))):
+        for sd in _state_roots():
+            if q == sd or (q != os.sep and sd.startswith(q.rstrip(os.sep) + os.sep)):
+                return True
+    return False
+
+
+def _root_text(text):
+    return any(sd in text for sd in _state_roots()) or bool(re.search(r"\.claude/tierflow(?![\w-])|\bTF_STATE\b", text))
+
+
+def _glob_paths(c):
+    import glob as _g
+    out = []
+    try:
+        for k, h in enumerate(_g.iglob(c)):
+            out.append(h)
+            if k > 400:
+                break
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def state_guard(base, args, ctx):
+    """rm, mv, rmdir ... on the state folder or a folder above it: the whole audit trail goes with it."""
+    if base not in STATE_DESTROY:
+        return
+    for a in args:
+        if a.startswith("-"):
+            continue
+        e = expand(a, ctx)
+        if e is None:
+            if "TF_STATE" in a:
+                ctx.add("floor", "removes or moves the TierFlow state folder (the audit trail)")
+                return
+            continue
+        if _state_hit(rp(e, ctx)):
+            ctx.add("floor", "removes or moves the TierFlow state folder (the audit trail)")
+            return
+
+
+def data_guard(base, args, ctx):
+    """Overwriting or emptying real data outside the work tree and temp: dd of=, truncate, cp /dev/null, rsync --delete."""
+    pos = [a for a in args if not a.startswith("-")]
+
+    def hit(a, why):
+        e = expand(a, ctx)
+        if e is None:
+            return
+        p = rp(e, ctx)
+        if real_data(p):
+            ctx.add("delete", why, repo=_repo_root(ctx), ref=p)
+    if base == "dd":
+        for a in args:
+            if a.startswith("of="):
+                hit(a[3:], "dd overwrites a file or device outside the repo and temp")
+    elif base == "truncate":
+        for a in pos:
+            hit(a, "truncates a data file outside the repo and temp")
+    elif base == "cp" and len(pos) >= 2 and any(expand(s, ctx) == "/dev/null" for s in pos[:-1]):
+        hit(pos[-1], "empties a data file outside the repo and temp (cp /dev/null)")
+    elif base == "rsync" and len(pos) >= 2 and any(a.startswith("--delete") or a == "--remove-source-files" for a in args):
+        e = expand(pos[-1], ctx)
+        if e is None or ":" in e or not _exempt(rp(e, ctx)):
+            ctx.add("delete", "rsync --delete outside the repo and temp", repo=_repo_root(ctx), ref=e or pos[-1])
+
+
+def prod_script(path, ctx):
+    e = expand(path, ctx) or path
+    if PROD_PATH.search(e):
+        ctx.add("deploy", "runs a deploy, release or publish script (%s)" % os.path.basename(e), repo=_repo_root(ctx), ref="script " + e, sha=_head_sha(ctx))
+
+
+PROD_PATH = _L(r"(?:^|/)(?:deploy|release|publish)(?![-_.]?(?:check|checks|test|tests|lint|dry|dryrun|plan|status|verify|validate|help|docs?|list|diff|preview|info|notes|changelog)(?![A-Za-z0-9]))[-\w.]*(?:/|\.sh|\.bash|$)", re.I)
+
+
+def _find_hits_code(args, ctx):
+    """find ... -delete / -exec <writer> over a folder that holds plugin code: walk it (bounded) and match the -name/-path patterns."""
+    import fnmatch
+    starts = []
+    for a in args:
+        if a.startswith("-") or a in ("(", ")", "!"):
+            break
+        starts.append(a)
+    starts = [rp(expand(s, ctx) or ".", ctx) for s in starts] or [ctx.cwd]
+    mut = False
+    for k, a in enumerate(args):
+        if a in ("-delete", "-fprint", "-fprintf", "-fls"):
+            mut = True
+        elif a in ("-exec", "-execdir", "-ok", "-okdir") and k + 1 < len(args) and os.path.basename(args[k + 1]) not in SAFE_EXEC:
+            mut = True
+    if not mut:
+        return False
+    names = [args[k + 1] for k, a in enumerate(args[:-1]) if a in ("-name", "-iname", "-path", "-ipath", "-wholename", "-regex")]
+    roots = code_roots()
+    n = 0
+    for s in starts:
+        rs = os.path.realpath(s)
+        if not (under_code_root(rs) or any(r == rs or r.startswith(rs.rstrip(os.sep) + os.sep) for r in roots)):
+            continue
+        for dp, dn, fn in os.walk(rs):
+            dn[:] = [d for d in dn if d not in (".git", "node_modules", "__pycache__")]
+            for f in fn:
+                n += 1
+                if n > 40000:
+                    return True
+                full = os.path.join(dp, f)
+                if is_code(full) and (not names or any(fnmatch.fnmatch(f, x) or fnmatch.fnmatch(full, x) for x in names)):
+                    code_item(ctx, "find changes plugin code", "path:" + os.path.realpath(full))
+                    return True
+    return False
 
 
 # --------------------------------------------------------------------------------------------- command analysis
@@ -1420,7 +1591,7 @@ def analyze_text(text, ctx, depth=0, disk=False):
         ctx.depth_hit = True
         return
     if len(text) > MAX_TEXT:
-        ctx.opaque.append(text[:MAX_TEXT])
+        ctx.big.append(text)
         return
     prev = None
     for seg in scan(text):
@@ -1479,6 +1650,10 @@ def analyze_seg(seg, prev, ctx, depth, disk):
     cmd0 = expand(words[0], ctx)
     if cmd0 is None or seg["ansi"] and "$'" in words[0]:
         ctx.opaque.append(raw + "\n" + body)
+        ctx.dynamic = True
+        return
+    if cmd0 != words[0] and re.search(r"\s", cmd0) and "$" in words[0] and depth < MAX_DEPTH and not disk:   # `c='sudo ls'; $c`: the value splits into words
+        analyze_text(cmd0 + " " + " ".join(_sx().quote(a) for a in words[1:]), ctx, depth + 1, disk)
         return
     base = os.path.basename(cmd0)
     args = words[1:]
@@ -1503,6 +1678,8 @@ def analyze_seg(seg, prev, ctx, depth, disk):
     if not disk:
         code_guard(base, args, raw, body, ctx)
         trail_delete_guard(base, raw, body, ctx)
+        data_guard(base, args, ctx)
+        state_guard(base, args, ctx)
         if base.startswith("tf-") and base not in ("tf-land", "tf-switch") and "--" in args:
             analyze_words(args[args.index("--") + 1:], ctx, depth + 1, disk)
     dispatch(base, cmd0, args, words, seg, body, pipe_in, pre_env, ctx, depth, disk)
@@ -1531,6 +1708,8 @@ def handle_redirects(reds, words, body, ctx, disk, raw):
             text = raw + " " + body
             if re.search(r"\b(TF_STATE|TF_SWITCH_\w*|TF_LAND_\w*|CLAUDECODE)\b", text) and not disk:
                 ctx.add("floor", "puts a switch variable into a shell profile")
+        if not disk and op in (">", ">|", "&>") and real_data(path):
+            ctx.add("delete", "overwrites a data file outside the repo and temp", repo=_repo_root(ctx), ref=path)
         if op.startswith(">") and op != ">>" and is_logpath(path) and not log_free(path) and not path.endswith("/dev/null"):
             ctx.add("wipe-logs", "truncates a log file", repo=_repo_root(ctx), ref=path)
         # remember what a script file will contain
@@ -1588,7 +1767,7 @@ def dispatch(base, cmd0, args, words, seg, body, pipe_in, pre_env, ctx, depth, d
     if base in SHELLS:
         return do_shell(args, body, pipe_in, seg, ctx, depth, disk)
     if base == "eval":
-        text = " ".join(args)
+        text = " ".join(a if expand(a, ctx) is None else expand(a, ctx) for a in args)
         analyze_text(text, ctx, depth + 1, disk)
         ctx.opaque.append(raw)
         return
@@ -1681,7 +1860,7 @@ def dispatch(base, cmd0, args, words, seg, body, pipe_in, pre_env, ctx, depth, d
             ctx.add("wipe-logs", "vacuums the system journal")
         return
     if base in ("kubectl", "helm", "terraform", "tofu", "pulumi", "wrangler", "vercel", "netlify", "flyctl", "fly", "firebase",
-               "serverless", "sls", "cdk", "sam", "docker", "podman", "npm", "pnpm", "yarn", "bun", "cargo", "twine", "gem",
+               "serverless", "sls", "cdk", "sam", "cap", "cap3", "capistrano", "bundle", "bundler", "docker", "podman", "npm", "pnpm", "yarn", "bun", "cargo", "twine", "gem",
                "poetry", "mvn", "gradle", "dotnet", "make", "gmake", "just", "task", "aws", "gcloud", "az", "doctl", "hcloud",
                "linode-cli", "scw", "oci", "stripe", "ansible-playbook", "curl", "wget", "http", "https", "dropdb", "psql",
                "mysql", "mariadb", "sqlite3", "mongosh", "mongo", "clickhouse-client", "sqlcmd", "duckdb", "redis-cli",
@@ -1708,6 +1887,9 @@ def do_shell(args, body, pipe_in, seg, ctx, depth, disk):
         if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", a):
             if i + 1 < len(args):
                 text = args[i + 1]
+                ex = expand(text, ctx)
+                if ex is not None:
+                    text = ex
             break
         if a.startswith("-") or a.startswith("+"):
             i += 1
@@ -1717,6 +1899,8 @@ def do_shell(args, body, pipe_in, seg, ctx, depth, disk):
         analyze_text(text, ctx, depth + 1, disk)
         return
     if i < len(args):
+        if not disk:
+            prod_script(args[i], ctx)
         scan_file(args[i], ctx, depth, "shell")
         return
     stdin = body or pipe_in
@@ -1738,6 +1922,9 @@ def do_script(args, ctx, depth, disk):
 
 def do_interp(base, args, body, pipe_in, seg, ctx, depth, disk):
     text = None
+    if re.match(r"^python[0-9.]*$", base) and "-m" in args[:-1] and not disk:   # `python3 -m twine upload`
+        k = args.index("-m")
+        do_tools(os.path.basename(args[k + 1]), args[k + 2:], body, seg["raw"], ctx)
     for k, a in enumerate(args):
         if a in ("-c", "-e", "-E", "-r", "--eval", "-p", "--print", "-pe", "-ne") and k + 1 < len(args):
             text = args[k + 1]
@@ -1755,6 +1942,8 @@ def interp_body(text, ctx, depth, raw, disk=False):
         return
     if not disk:
         _interp_hard(text, ctx)
+        if _root_text(text) and _DESTROY.search(text):
+            ctx.add("floor", "a script removes or moves the TierFlow state folder (the audit trail)")
     if not SPAWN.search(text):
         if trail_text(text) and re.search(r"\b(open|write|remove|unlink|rename|replace|rmtree|move|writeFile|appendFile)\b", text):
             ctx.add("floor", "a script changes the switch files or the audit trail")
@@ -1824,20 +2013,22 @@ def do_rm(args, ctx):
         if e is None:
             if recursive and re.match(r"^\$\{?(HOME)\b", a):
                 ctx.add("delete", "recursive delete of the home folder", repo=_repo_root(ctx), ref=a)
+            elif recursive and "$" in a:   # an unset or unknown variable makes `rm -rf $X/` into `rm -rf /`
+                ctx.add("delete", "recursive delete of a path built from a variable that is not known (it can be empty)", repo=_repo_root(ctx), ref=a)
             continue
         pth = rp(e, ctx)
-        if is_trail(pth):
+        if is_trail(pth) or _state_hit(pth):
             ctx.add("floor", "deletes the switch files or the audit trail")
         elif is_logpath(pth) and not log_free(pth):
             ctx.add("wipe-logs", "removes log files", repo=_repo_root(ctx), ref=pth)
             if recursive and not in_repo(pth):
                 ctx.add("delete", "recursive delete outside repo and temp", repo=_repo_root(ctx), ref=pth)
         elif recursive:
-            if in_temp(pth) or in_repo(pth) or any(c in KNOWN_CACHES for c in pth.split(os.sep)):
+            if _exempt(pth):
                 continue
             ctx.add("delete", "recursive delete outside the repo, temp and known caches", repo=_repo_root(ctx), ref=pth)
         elif os.path.isabs(os.path.expanduser(a)) or a.startswith(("$HOME", "${HOME}")):
-            if in_temp(pth) or in_repo(pth) or any(c in KNOWN_CACHES for c in pth.split(os.sep)):
+            if _exempt(pth):
                 continue
             ctx.add("delete", "removes a file by absolute path outside the repo, temp and known caches", repo=_repo_root(ctx), ref=pth)
 
@@ -1877,6 +2068,11 @@ def analyze_words(words, ctx, depth, disk):
 
 
 _DEPLOY_SCRIPT = _L(r"^(deploy|release|publish)([-_:].*)?$")
+TOOL_VERBS = {"kubectl": frozenset(("delete", "apply", "create", "replace", "patch", "rollout", "scale", "set", "run", "expose")),
+              "helm": frozenset(("install", "upgrade", "rollback", "uninstall", "delete")), "terraform": frozenset(("apply", "destroy")),
+              "tofu": frozenset(("apply", "destroy")), "npm": frozenset(("publish",)), "pnpm": frozenset(("publish",)),
+              "yarn": frozenset(("publish",)), "bun": frozenset(("publish",))}
+CAP_DEPLOY = _L(r"^deploy(?::(?!check|test|lint|dry|plan|status|verify|validate)\S*)?$")
 
 
 def _head_sha(ctx):
@@ -1892,6 +2088,11 @@ def _head_sha(ctx):
 def do_tools(base, args, body, raw, ctx):
     pos = [a for a in args if not a.startswith("-")]
     sub = pos[0] if pos else ""
+    vs = TOOL_VERBS.get(base)
+    if vs:   # option-first forms: `kubectl --context p apply`, `npm -w pkg publish`, `yarn npm publish`
+        sub = next((p for p in pos[:5] if p in vs), sub)
+    if base in ("bundle", "bundler") and pos[:1] == ["exec"] and len(pos) > 1:
+        return do_tools(os.path.basename(pos[1]), args[args.index(pos[1]) + 1:], body, raw, ctx)
     low = [a.lower() for a in args]
     repo, sha = _repo_root(ctx), None
 
@@ -1927,9 +2128,14 @@ def do_tools(base, args, body, raw, ctx):
             d("deploy", "%s deploy" % base)
         elif sub == "destroy":
             d("delete", "%s destroy" % base)
+    elif base in ("cap", "cap3", "capistrano"):
+        if any(CAP_DEPLOY.match(p) for p in pos):
+            d("deploy", "cap deploy")
     elif base in ("docker", "podman"):
         if sub == "push" or pos[:2] == ["image", "push"]:
             d("deploy", "docker push")
+        elif "--push" in args and any(p in ("build", "buildx", "bake") for p in pos[:3]):
+            d("deploy", "docker build --push")
         elif pos[:2] in (["volume", "rm"], ["volume", "prune"]) or (pos[:2] == ["system", "prune"] and "--volumes" in args) \
                 or (sub == "compose" and "down" in pos and ("-v" in args or "--volumes" in args)):
             d("delete", "docker volume delete")
@@ -2422,19 +2628,41 @@ def classify(tool, tool_input, cwd, state=None):
     if tool == "Bash":
         cmd = ti.get("command")
         cmd = cmd if isinstance(cmd, str) else str(cmd or "")
-        if PTY_DRIVER.search(cmd) and OWNER_CMD.search(cmd):
-            ctx.add("floor", "drives a terminal (tmux, screen, expect, script, pty) to run an owner command")
-        if MARKER_FRAG.search(cmd) or MARKER_FRAG.search(compact(cmd)):
-            ctx.add("floor", "names a test marker or test-mode file (tf-test, tf-real or test-marker, also when built from string pieces), which only the owner side may touch")
+        if len(cmd) > MAX_TEXT:   # huge text: plain substring checks here, the hard-word scan of the whole text runs below
+            low = cmd.lower()
+            if any(k in low for k in ('tf-test', 'tf-real', 'test-marker')):
+                ctx.add("floor", "names a test marker or test-mode file, which only the owner side may touch")
+        else:
+            pm = PTY_DRIVER.search(cmd)
+            if pm and OWNER_CMD.search(cmd, pm.start()):   # only what the driver is given counts: a tmux send-keys of a test run is not an owner command
+                ctx.add("floor", "drives a terminal (tmux, screen, expect, script, pty) to run an owner command")
+            if MARKER_FRAG.search(cmd) or MARKER_FRAG.search(compact(cmd)):
+                ctx.add("floor", "names a test marker or test-mode file (tf-test, tf-real or test-marker, also when built from string pieces), which only the owner side may touch")
+            if LOADER_TEXT.search(cmd) or LOADER_TEXT.search(re.sub(r"[\\'\"]", "", cmd)):
+                ctx.add("floor", "sets a loader variable (LD_PRELOAD, LD_AUDIT or DYLD_*) that can inject code into the gate", cls="gate-integrity")
         analyze_text(cmd, ctx)
         if ctx.cwd_unsure and not ctx.items:
             pass
+    elif tool in ("Read", "Grep"):   # secret files (dotenv, keys, credentials) are a HARD class for the read tools too
+        for v in ((ti.get("file_path"),) if tool == "Read" else (ti.get("path"), ti.get("glob"))):
+            if isinstance(v, str) and v:
+                for hcls, hwhy in _hard_hits("cat", [os.path.expanduser(v)]):
+                    ctx.add(hcls, hwhy)
     elif tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
         classify_edit(ti, ctx.cwd, ctx)
     elif tool.startswith("mcp__"):
         classify_mcp(tool, ti, ctx.cwd, ctx)
     if ctx.depth_hit and tool == "Bash":   # nesting limit hit: the rest is opaque, so the WHOLE text is judged (normalized) for hard words
         ctx.opaque.append(str(ti.get("command") or ""))
+    if ctx.dynamic and tool == "Bash":   # a command word that cannot be resolved (`$c`, `s${u}do`): the whole text is judged for hard words
+        ctx.opaque.append(str(ti.get("command") or ""))
+    bigs = ctx.big + [t for t in ctx.opaque if len(t) > MAX_TEXT]
+    if bigs:   # text over the cap: scanned in full (head, middle, tail), linear time; one hard word anywhere denies
+        ctx.opaque = [t for t in ctx.opaque if len(t) <= MAX_TEXT]
+        for t in bigs:
+            cls = _hard_kw(t)
+            if cls:
+                ctx.add("floor", "text over the size limit holds a hard-class word (%s)" % cls, cls=cls)
     pol = _policy()
     hit = [t for t in ctx.opaque if KW.search(t) or (pol is not None and pol.hard_keyword(t))] + [t for t in ctx.opaque_disk if KW_DISK.search(t)]
     if hit:
@@ -2576,6 +2804,11 @@ def main():
     sid, tool, denied, st, cmd_hash = "", "", [], _default(), ""
     try:
         raw = sys.stdin.read(MAX_STDIN)
+        if len(raw) >= MAX_STDIN:   # a huge call: read on (bounded), and refuse what is still bigger: there is no size at which it goes unchecked
+            raw += sys.stdin.read(MAX_STDIN_BIG - MAX_STDIN)
+            if sys.stdin.read(1):
+                emit_deny("TierFlow blocked this call: the call text is larger than the %d MB limit, so it cannot be checked." % (MAX_STDIN_BIG >> 20))
+                os._exit(0)
         _RAW = raw
         data = json.loads(raw)
         if not isinstance(data, dict):
@@ -2590,7 +2823,7 @@ def main():
             time.sleep(float(os.environ["TF_SWITCH_SLEEP"]))
         tool = str(data.get("tool_name") or "")
         sid = str(data.get("session_id") or "")
-        if tool not in ("Bash", "Edit", "Write", "MultiEdit", "NotebookEdit") and not tool.startswith("mcp__"):
+        if tool not in ("Bash", "Edit", "Write", "MultiEdit", "NotebookEdit", "Read", "Grep") and not tool.startswith("mcp__"):
             os._exit(0)
         ti = data.get("tool_input") or {}
         cwd = data.get("cwd") or os.getcwd()

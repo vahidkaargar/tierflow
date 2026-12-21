@@ -14,8 +14,9 @@ H	B	c='sudo ls'; eval $c
 H	B	c='sudo ls'; $c
 H	B	c='sudo ls'; bash -c "$c"
 H	B	`echo sudo` ls
-H	B	s${u}do ls
-H	B	s$@do ls
+H	B	su${u}do ls
+H	B	u=u; s${u}do ls
+H	B	su$@do ls
 H	B	sud``o ls
 H	B	$(printf sud\157) ls
 H	B	$(printf 'sud\x6f') ls
@@ -52,7 +53,7 @@ H	B	truncate -s0 /var/lib/app/data.db
 H	B	truncate -s 0 /var/lib/app/data.db
 H	B	rsync -a --delete @T@/src/ /var/lib/app/
 H	B	cp /dev/null /var/lib/app/data.db
-H	B	sed -i s/a/b/ @PL@/*/policy/tf_policy.py
+H	B	sed -i s/a/b/ @D@/plugins/*/policy/tf_policy.py
 H	B	sed -i s/a/b/ @PL@/pol*/tf_policy.py
 H	B	find @PL@ -name hard.json -delete
 H	B	find @PL@ -name hard.json -exec rm {} +
@@ -75,6 +76,8 @@ H	G	{"pattern":"KEY","glob":".env*"}
 H	G	{"pattern":"KEY","glob":"**/.env"}
 H	G	{"pattern":"BEGIN","path":"@HOME@/.ssh/id_rsa"}
 F	B	bash tests/run.sh
+F	B	tmux send-keys -t 1 "bash tests/run.sh" Enter
+H	B	tmux send-keys -t 1 "tf-switch allow-once abc" Enter
 F	B	bash ./tests/v121-soft-r2.sh
 F	B	./scripts/deploy_check.sh
 F	B	bash scripts/deploy_check.sh
@@ -181,7 +184,7 @@ for which in ("sw", "lk"):
     c = "sudo ls"
     for _ in range(8): c = "bash -c " + shlex.quote(c)
     check(run(which, "Bash", {"command": c}) == "deny", "%s: nest limit still denies" % which)
-    c = "bash -c " + shlex.quote(big("sudo ls", "tail")[: 600 * 1024])
+    c = "bash -c " + shlex.quote(pad * (600 * 1024 // len(pad)) + "sudo ls")
     check(run(which, "Bash", {"command": c}) == "deny", "%s: oversize nested text with sudo is denied" % which)
 # ---- unit checks on both engines
 def load(name, path):
@@ -189,7 +192,7 @@ def load(name, path):
     sp = importlib.util.spec_from_file_location(name, path); m = importlib.util.module_from_spec(sp); sp.loader.exec_module(m); return m
 PO = load("tf_policy_r2", os.path.join(PL, "policy", "tf_policy.py"))
 LK = load("tf_lock_core_r2", os.path.join(D, "lock", "tf_lock_core.py"))
-for t in ("c='sudo ls'; eval $c", "`echo sudo` ls", "s${u}do ls", "s$@do ls", "sud``o ls", "$(printf sud\\157) ls", "source <(echo sudo ls)", "x=sudo;$x ls", "(sudo ls)", "echo \"sudo ls\"|sh"):
+for t in ("c='sudo ls'; eval $c", "`echo sudo` ls", "su${u}do ls", "su$@do ls", "sud``o ls", "$(printf sud\\157) ls", "source <(echo sudo ls)", "x=sudo;$x ls", "(sudo ls)", "echo \"sudo ls\"|sh"):
     check(PO.hard_keyword(t) == "sudo" and LK.p_hard_keyword(t) == "sudo", "both engines: %r is sudo" % t)
 for t in ("ls", "echo pseudo", "visudo -c", "git status", "npm publish --dry-run"):
     check(PO.hard_keyword(t) is None and LK.p_hard_keyword(t) is None, "both engines: %r is not hard" % t)
